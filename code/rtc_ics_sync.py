@@ -175,15 +175,18 @@ def _shadow_to_ics(ev: dict[str, Any], existing: dict[str, Any] | None) -> dict[
 
 
 def sync_envelope_to_ics(workspace: Path, envelope: dict[str, Any]) -> int:
-    """事件命令落账后，把影子信封合并进 ``.ics``；返回 ``.ics`` 事件条数。
+    """事件命令落账后刷新派生索引；返回事件定义条数。
 
-    已迁移（#182 P4）后 ``.ics`` 只是导出出口，运行时不再双写真相层；这里 no-op，
-    导出由 ``export`` 命令按需从 JSC 账本生成。
+    已迁移（#182 P4）后 JSC 账本是事件定义真相，``.ics`` 只是按需再生成的出口，
+    运行时不再双写真相层；这里从 JSC 账本重建日历索引（派生缓存），不写 ``.ics``。
+    未迁移工作区沿用旧口径：把信封合并进 ``.ics`` 真相层再重建索引。
     """
     import rtc_jscalendar_store as store
 
     if store.is_migrated(workspace):
-        return 0
+        catalog = store.load_catalog(workspace)
+        calindex.rebuild(workspace)
+        return len(catalog)
     existing, snapshot = ics.load_all_events_with_snapshot(workspace)
     by_uid = {str(e["uid"]): e for e in existing}
     merged = [_shadow_to_ics(ev, by_uid.get(str(ev["uid"]))) for ev in events.all_events(envelope)]

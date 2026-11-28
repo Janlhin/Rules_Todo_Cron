@@ -365,9 +365,9 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 
 ### 5d.5 边界与缺口
 
-- 本阶段不写 `.ics`；`events.json` 仍是影子账本，`create` 落库时标注「待 P2 接管」。
-- 不做 occurrence 展开；`recurring` 事件的 `complete` / `cancel` 只改事件级状态，后续 occurrence 不受影响（P3 接线后再分粒度）。
-- NLU 短语经 `create --when` 接入（P4）；事件命令层不做 occurrence 展开，`recurring` 事件的 plan/due 联动待 P3 接线。
+- `create` 会把新事件并入 `calendar/<YYYY>.ics` 源真相并刷新索引；`edit` / `complete` / `cancel` 目前仍只改影子账本，写侧同步边界待后续收敛。
+- `once` 与 `recurring` 事件均由 occurrence 适配层投影进当天 plan；`complete` / `cancel` 仍是事件级状态，后续 occurrence 分粒度待接线。
+- NLU 短语经 `create --when` 接入（P4）；事件命令层不做 occurrence 展开，`recurring` 事件的 plan/due 联动由 P3 适配层负责。
 - 不做 year / range 查询与 `.ics` 导出（P6）。
 
 ## 5d. L2 P6 查询契约（`list` / `show` / `export`）
@@ -395,46 +395,6 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 - **同日重试幂等**：`tasks-prep` 在 `tasks.md` 与 `tasks-completed.md` 里查实例 ID；已存在（含当天已勾完归档）就不再生成。`[x]` / `[~]` 的模板视为人对模板本身的处置，不生成当天实例。
 - **漏日**：只生成“当天”实例，不补昨天或更早；`tasks-prep --date` 只用于显式补当天/测试，不批量回填。
 - **不是提醒**：每日固定项只进任务清单，不建 `routines.json` 窗口；需要固定时刻响铃的，仍走 `add-window`。
-
-## 5d. L2 事件 CRUD 与提醒策略契约（P5）
-
-> 状态：P5 落地事件级写命令；occurrence 粒度完成 / 平移留 P3，`.ics` 真相源留 P2，自然语言短语解析经 P4 `create --when` 接入。本章节命令面在后续 phase 只增不改旧语义。
-
-### 5d.1 命令面（事件级，结构化参数）
-
-- `create`：新建一条事件。两条参数路径二选一：① 结构化参数 `--start` / `--end`（带偏移 ISO 8601）、`--rrule`（RFC 5545 字符串，省略 = 一次性）；② `--when "<中文短语>"`（交 `rtc_nlu` 确定性解析，零模型）。两条路径同时给退出 `3`，不静默取其一。其余参数：`--title`（必填）、`--owner`（默认 `self`，替别人记 `other:<name>`）、`--deadline`（`YYYY-MM-DD`，可空）、`--pre-remind N`、`--ddl-ladder N`（可重复）、`--snooze N`、`--uid`（幂等重放用，缺省自动生成）、`--now`。校验不通过退出 `3`；同 uid 已存在则幂等返回 `0`，不产生第二条、不涨审计 / history。
-- 解析器映射口径（P4 接 create）：解析器输出 `dtstart`（tz-aware datetime），落账为 `event.start = parsed.dtstart.isoformat()`；`end` 按默认窗口宽度（4 分钟）派生，结构化路径仍以入参为准。`dtstart` 与契约字段 `start` 是命名差异、不是语义冲突；契约不迁就解析器改名，解析器也不反改影子账本字段。不支持 / 词表外短语沿用解析器既有出口，退出 `2`，不接 LLM、不偷偷降级。
-- `edit`：按 `--uid` 或 `--alias`（旧 id / 别名）局部更新；只改给了的参数，未给的字段保持原样。改完整包过事件契约；找不到事件退出 `4`。
-- `complete`：`--uid` / `--alias` 把事件标 `done`；已是 `done` 时幂等返回 `0`，不重复留痕。occurrence 粒度的「只完成这一次」留 P3 接线。
-- `cancel`：窗口级取消行为一字不变；`--uid` / `--alias` 取消事件，`done` / `missed` 终态不可再取消（退出 `4`）。`--undo` 撤销当天的事件取消（见 5d.3）。
-- 旧子命令与退出码语义不变：窗口级 `cancel --window` / `complete --window` 走原路径；窗口级撤销（#113）与窗口级 snooze（#114）未在本 lane 接线。
-
-### 5d.2 写操作留痕与并发
-
-- 每个写命令成功后落一条审计（`action` + `target` + `old` / `new` + `actor` + `source`），并写一条 history 事件；审计 / history 失败不阻断主流程，只在 stderr 打一行（沿用 #110 口径）。
-- 并发守卫：读账本时记内容摘要，写盘前在排他锁内复核摘要；被别人改过就抛 `Conflict`（退出 `2`），磁盘内容不被静默覆盖。`events.json` 写临时文件后原子替换，半写 / 坏写可由加载层兜底识别。
-- 审计动作名：`create` / `edit` / `complete` / `cancel` / `cancel-undo`；`source` 前缀 `event:`。
-
-### 5d.3 撤销（undo）口径
-
-- `cancel --uid <uid> --undo` 按当天审计快照逐字段还原取消前状态；`uid` / `aliases` / `createdAt` 保持不变。
-- 只当天有效：痕迹时间戳换算到运行时区日历日，跨日拒绝（退出 `4`）；跨日恢复走后续 `enable` 口径，本版本不提供。
-- 无痕迹 / 事件当前不是 `cancelled`：无痕迹失败，退出 `4`，账本与审计不新增条目。
-
-### 5d.4 提醒策略（`reminderPolicy`）
-
-- `preRemind`：`{ "minutesBefore": N }`，锚点为事件 `start`；到点单独一档，不与到点提醒合并。
-- `ddlLadder`：截止阶梯提前量分钟数数组（`≥0`，去重升序）；以 `deadline` 为锚点。
-- `snooze`：`{ "minutes": N }` 默认 snooze 时长（`≥1`）。
-- 同 tick 档位优先级：阶梯预警 > 提前提醒 > 到点提醒；同一时刻重合只取最早一条。实际档位计算与 occurrence 平移由 P3 / due lane 落地；本版本只把策略形状落进事件记录。
-- 事件级 occurrence snooze 的幂等键 =（事件 uid，日期，目标时刻）；只往后推、同一天，occurrence 粒度实现留 P3，届时与窗口级 #114 收敛去重。
-
-### 5d.5 边界与缺口
-
-- 本阶段不写 `.ics`；`events.json` 仍是影子账本，`create` 落库时标注「待 P2 接管」。
-- 不做 occurrence 展开；`recurring` 事件的 `complete` / `cancel` 只改事件级状态，后续 occurrence 不受影响（P3 接线后再分粒度）。
-- NLU 短语经 `create --when` 接入（P4）；事件命令层不做 occurrence 展开，`recurring` 事件的 plan/due 联动待 P3 接线。
-- 不做 year / range 查询与 `.ics` 导出（P6）。
 
 ## 6. 三条硬规矩（跨类型）
 
