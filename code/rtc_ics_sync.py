@@ -113,8 +113,11 @@ def diff_shadow_vs_ics(workspace: Path) -> list[str]:
                 issues.append(
                     f"事件 {uid} {label} 时刻不一致：影子 {shadow_ev.get(key)} / .ics {truth_ev.get(key)}"
                 )
-        if _title(shadow_ev) != _title(truth_ev):
-            issues.append(f"事件 {uid} 标题不一致：影子 {_title(shadow_ev)} / .ics {_title(truth_ev)}")
+        # 旧工作区的影子账本（2026-12 之前）没有 title/summary：标题只存在 .ics 的
+        # SUMMARY 里。空影子标题视为 legacy，交给 rebuild-ics 回填，不当漂移报错。
+        shadow_title = _title(shadow_ev)
+        if shadow_title and shadow_title != _title(truth_ev):
+            issues.append(f"事件 {uid} 标题不一致：影子 {shadow_title} / .ics {_title(truth_ev)}")
         if str(shadow_ev.get("kind") or "once") != str(truth_ev.get("kind") or "once"):
             issues.append(
                 f"事件 {uid} kind 不一致：影子 {shadow_ev.get('kind')} / .ics {truth_ev.get('kind')}"
@@ -219,6 +222,24 @@ def _project_routine(workspace: Path, ref_day: date) -> tuple[list[dict[str, Any
     return merged, snapshot
 
 
+def _backfill_titles(envelope: dict[str, Any], truth_by_uid: dict[str, dict[str, Any]]) -> int:
+    """把 ``.ics`` 的 SUMMARY 回填进 legacy 影子事件的 ``title``；返回回填条数。
+
+    12-05 之前的影子账本不存标题，标题只在 ``.ics`` 的 SUMMARY 里。不同步回来，
+    ``list`` 会长期空白，标题对账也没得比。只补空标题，已有标题一律不动。
+    """
+    filled = 0
+    for ev in events.all_events(envelope):
+        if ev.get("title") or ev.get("summary"):
+            continue
+        prior = truth_by_uid.get(str(ev.get("uid") or ""))
+        summary = str((prior or {}).get("summary") or "").strip()
+        if summary:
+            ev["title"] = summary
+            filled += 1
+    return filled
+
+
 def rebuild_ics_from_shadow(workspace: Path) -> int:
     """幂等：从影子账本整份重建 ``calendar/<YYYY>.ics``，清掉没有事件的陈旧年份文件。
 
@@ -230,6 +251,9 @@ def rebuild_ics_from_shadow(workspace: Path) -> int:
     envelope = events.load_events(workspace)
     existing, snapshot = ics.load_all_events_with_snapshot(workspace)
     by_uid = {str(e["uid"]): e for e in existing}
+    backfilled = _backfill_titles(envelope, by_uid)
+    if backfilled:
+        events.save_events(workspace, envelope)
     merged = [_shadow_to_ics(ev, by_uid.get(str(ev["uid"]))) for ev in events.all_events(envelope)]
     written = ics.write_events(workspace, merged, expected_snapshot=snapshot)
     written_names = {p.name for p in written}

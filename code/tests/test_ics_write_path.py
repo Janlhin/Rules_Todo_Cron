@@ -477,5 +477,48 @@ class TestCalindexConsistency(_WorkspaceCase):
         self.assertEqual(calindex.diff_with_source(self.ws), [])
 
 
+class TestLegacyShadowTitles(_WorkspaceCase):
+    """12-05 之前的影子账本没有 title/summary：标题只存在于 .ics 的 SUMMARY。
+
+    真实边界（27 条 legacy 事件）：影子标题为空时，``export`` 不该把「影子空 vs
+    .ics 起床」当漂移直接 exit 3；``rebuild-ics`` 应把 SUMMARY 回填进影子 title，
+    让 ``list`` 不再长期空白。
+    """
+
+    UID = "bbbbbbbb-2222-4bbb-8bbb-000000000002@rtc-kit"
+
+    def _seed(self) -> None:
+        self.write_routine()
+        ics.write_events(self.ws, [_event(uid=self.UID, summary="起床")])
+        events.save_events(self.ws, {"version": 1, "events": [_event(uid=self.UID)], "aliases": {}})
+
+    def test_export_ignores_empty_shadow_title(self):
+        self._seed()
+        rc, out, err = self.cli("export")
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("标题不一致", err)
+        self.assertIn("SUMMARY:起床", out)
+
+    def test_rebuild_backfills_title_into_shadow(self):
+        self._seed()
+        rc, out, err = self.cli("rebuild-ics")
+        self.assertEqual(rc, 0, err)
+        stored = events.all_events(events.load_events(self.ws))
+        self.assertEqual(len(stored), 1)
+        self.assertEqual(stored[0].get("title"), "起床")
+        self.assertEqual(sync.diff_shadow_vs_ics(self.ws), [])
+
+    def test_existing_title_never_overwritten(self):
+        self.write_routine()
+        ics.write_events(self.ws, [_event(uid=self.UID, summary="旧标题")])
+        events.save_events(
+            self.ws, {"version": 1, "events": [_event(uid=self.UID, title="新标题")], "aliases": {}}
+        )
+        rc, _, err = self.cli("rebuild-ics")
+        self.assertEqual(rc, 0, err)
+        stored = events.all_events(events.load_events(self.ws))
+        self.assertEqual(stored[0].get("title"), "新标题")
+
+
 if __name__ == "__main__":
     unittest.main()
