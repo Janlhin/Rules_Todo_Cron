@@ -37,6 +37,7 @@ import rtc_core as core
 import rtc_events as events
 import rtc_history as history
 import rtc_ics as ics
+import rtc_ics_sync as sync
 import rtc_rrule as rrule
 
 __all__ = ["cmd_list", "cmd_show", "cmd_export"]
@@ -281,9 +282,8 @@ def _gather_items(
     scope: Scope, query: str | None, kind: str | None, owner: str | None
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
     errors: list[str] = []
-    envelope = events.load_events(core.WORKSPACE)
     event_items: list[dict[str, Any]] = []
-    for ev in events.all_events(envelope):
+    for ev in sync.load_view(core.WORKSPACE):
         # 筛选在事件定义层做；命中后再交引擎展开成区间内的 occurrence 实例。
         if not _event_matches(ev, query, kind, owner):
             continue
@@ -416,12 +416,8 @@ def cmd_show(args: argparse.Namespace) -> int:
 
 
 def _export_events() -> list[dict[str, Any]]:
-    """导出事件清单：P2 真相优先（直扫 ``calendar/*.ics``），无 .ics 时回退 P1 影子账本。"""
-    source = ics.load_all_events(core.WORKSPACE)
-    if source:
-        return source
-    envelope = events.load_events(core.WORKSPACE)
-    return events.all_events(envelope)
+    """导出事件清单：与 list 同一条读路径（真相层在就直扫 ``.ics``，否则回退影子账本）。"""
+    return sync.load_view(core.WORKSPACE)
 
 
 def _event_year(event: dict[str, Any]) -> int:
@@ -446,6 +442,13 @@ def cmd_export(args: argparse.Namespace) -> int:
       先落临时目录再复制到目标目录，不写工作区真相目录。
     """
     target = str(getattr(args, "ics", "") or "").strip()
+    # 条数 / 字段对账：真相层与影子账本对不上时显式报错，不静默少导或导旧值。
+    drift = sync.diff_shadow_vs_ics(core.WORKSPACE)
+    if drift:
+        print("export: .ics 与影子账本对账不一致，已拒绝导出（可先跑 rebuild-ics 重建）：", file=sys.stderr)
+        for note in drift:
+            print(f"  - {note}", file=sys.stderr)
+        return 3
     evs = _export_events()
     if not evs:
         print("export: 没有可导出的事件", file=sys.stderr)

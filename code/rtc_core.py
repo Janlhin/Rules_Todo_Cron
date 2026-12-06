@@ -5248,6 +5248,17 @@ def _now_allowed(args: argparse.Namespace) -> bool:
     )
 
 
+def cmd_rebuild_ics(args: argparse.Namespace) -> int:
+    """从影子账本幂等重建 ``calendar/<YYYY>.ics``；对账漂移或陈旧年份文件都用它收口。"""
+    try:
+        count = ics_sync.rebuild_ics_from_shadow(WORKSPACE)
+    except (ics.IcsError, ics.IcsConflict, OSError) as e:
+        print(f"rebuild-ics: 重建失败（{type(e).__name__}: {e}）", file=sys.stderr)
+        return 3
+    print(f"rebuild-ics: 已从影子账本重建 {count} 条事件到 calendar/*.ics")
+    return 0
+
+
 # 时刻表写命令：成功落账后把窗口投影同步进 .ics 真相层（事件级命令由 event_cmd
 # 自己同步信封，这里只兜窗口级）。
 _ROUTINE_TRUTH_WRITERS = (
@@ -5600,6 +5611,12 @@ def main(argv: list[str] | None = None) -> int:
         help="输出目录或 .ics 文件路径；不填写走 stdout",
     )
     sexp.set_defaults(func=query.cmd_export)
+
+    srb = sub.add_parser(
+        "rebuild-ics",
+        help="从影子账本幂等重建 calendar/<YYYY>.ics（对账漂移 / 陈旧年份文件收口）",
+    )
+    srb.set_defaults(func=cmd_rebuild_ics)
 
     sb = sub.add_parser("brief")
     sb.add_argument("--now")
