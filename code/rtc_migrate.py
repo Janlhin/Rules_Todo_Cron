@@ -436,6 +436,7 @@ def _shadow_event_from_ics(ev: dict[str, Any]) -> dict[str, Any]:
     stamp = datetime.now().astimezone().isoformat()
     event: dict[str, Any] = {
         "uid": str(ev["uid"]),
+        "title": ev.get("title") or ev.get("summary"),
         "kind": kind,
         "start": str(ev["start"]),
         "end": str(ev.get("end") or ev["start"]),

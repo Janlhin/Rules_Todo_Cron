@@ -41,6 +41,8 @@ import rtc_audit as audit
 import rtc_brief as brief
 import rtc_event_cmd as event_cmd
 import rtc_history as hist
+import rtc_ics as ics
+import rtc_ics_sync as ics_sync
 import rtc_metrics as metrics
 import rtc_occurrence as occurrence
 import rtc_query as query
@@ -5246,6 +5248,34 @@ def _now_allowed(args: argparse.Namespace) -> bool:
     )
 
 
+# 时刻表写命令：成功落账后把窗口投影同步进 .ics 真相层（事件级命令由 event_cmd
+# 自己同步信封，这里只兜窗口级）。
+_ROUTINE_TRUTH_WRITERS = (
+    cmd_set_time,
+    cmd_add_window,
+    cmd_disable,
+    cmd_enable,
+    cmd_postpone,
+    cmd_cancel,
+)
+
+
+def _sync_routine_truth_if_writer(func: Callable[..., int], args: argparse.Namespace) -> None:
+    """时刻表写命令成功后同步 .ics；失败不回滚时刻表，下一次写命令自愈。
+
+    ``cancel`` / ``complete`` 同时挂窗口级与事件级：带 ``--uid`` / ``--alias`` 走
+    事件级，信封已由 ``event_cmd`` 自己同步，这里不再按窗口投影重建影子账本。
+    """
+    if func not in _ROUTINE_TRUTH_WRITERS:
+        return
+    if func in (cmd_cancel, cmd_complete) and (getattr(args, "uid", None) or getattr(args, "alias", None)):
+        return
+    try:
+        ics_sync.sync_routine_windows_to_ics(WORKSPACE)
+    except (ics.IcsError, ics.IcsConflict, OSError) as e:
+        print(f"routine: .ics 同步失败（{type(e).__name__}: {e}），下次写命令自愈", file=sys.stderr)
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="rtc", description="Rules_Todo_Cron 确定性核心")
     p.add_argument("--workspace", default=None)
@@ -5609,7 +5639,10 @@ def main(argv: list[str] | None = None) -> int:
             if not _now_allowed(args):
                 print(FAKE_TIME_DENIED_MSG, file=sys.stderr)
                 return 3
-        return cast(int, args.func(args))
+        rc = cast(int, args.func(args))
+        if rc == 0 and not getattr(args, "dry_run", False):
+            _sync_routine_truth_if_writer(args.func, args)
+        return rc
     except Validation as e:
         print(f"校验失败：{e}", file=sys.stderr)
         return 3
