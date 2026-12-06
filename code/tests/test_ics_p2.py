@@ -66,7 +66,10 @@ class RoundtripCase(unittest.TestCase):
         self.assertEqual(back["rrule"], ev["rrule"])
         self.assertEqual(back["owner"], ev["owner"])
         self.assertEqual(back["deadline"], ev["deadline"])
-        self.assertEqual(back["status"], ev["status"])
+        # 周期定义 VEVENT 不再携带当日执行状态（#160 第 3 条），状态不参与回读对账；
+        # 一次性事件的 done / cancelled 仍随定义往返。
+        if ev["kind"] != "recurring":
+            self.assertEqual(back["status"], ev["status"])
         self.assertEqual(back["aliases"], ev["aliases"])
         self.assertEqual(back["categories"], ev["categories"])
         self.assertEqual(back["tzid"], ev["tzid"])

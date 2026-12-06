@@ -300,6 +300,31 @@ class TestEventDoubleWrite(_WorkspaceCase):
         self.assertEqual(len(self.ics_events()), 1)
 
 
+class TestRecurringSemantics(_WorkspaceCase):
+    """D：周期定义不带当日状态；一次性事件 done / cancelled 语义保留。"""
+
+    def test_recurring_done_definition_has_no_status_lines(self):
+        ve = ics.event_to_vevent(_event(kind="recurring", rrule="FREQ=WEEKLY;BYDAY=MO", status="done"))
+        self.assertFalse(any(line.startswith("STATUS:") for line in ve), ve)
+        self.assertFalse(any(line.startswith("X-RTC-STATUS:") for line in ve), ve)
+        self.assertIn("X-RTC-KIND:recurring", ve)
+
+    def test_recurring_cancelled_definition_has_no_status_lines(self):
+        ve = ics.event_to_vevent(_event(kind="recurring", rrule="FREQ=DAILY", status="cancelled"))
+        self.assertFalse(any(line.startswith("STATUS:") for line in ve), ve)
+        self.assertFalse(any(line.startswith("X-RTC-STATUS:") for line in ve), ve)
+
+    def test_once_cancelled_keeps_status_lines(self):
+        ve = ics.event_to_vevent(_event(kind="once", status="cancelled"))
+        self.assertIn("STATUS:CANCELLED", ve)
+        self.assertIn("X-RTC-STATUS:cancelled", ve)
+
+    def test_once_done_keeps_status_lines(self):
+        ve = ics.event_to_vevent(_event(kind="once", status="done"))
+        self.assertIn("STATUS:CONFIRMED", ve)
+        self.assertIn("X-RTC-STATUS:done", ve)
+
+
 class TestWindowDoubleWrite(_WorkspaceCase):
     """A：窗口级时刻表改动后 .ics 立即反映，沿用原 uid / 别名。"""
 

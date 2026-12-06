@@ -575,8 +575,13 @@ def event_to_vevent(event: dict[str, Any]) -> list[str]:
         lines.append(_prop("RRULE", str(rrule)))
 
     status = str(event.get("status") or "scheduled")
-    lines.append(_prop("STATUS", _STATUS_TO_ICS.get(status, "CONFIRMED")))
-    lines.append(_prop("X-RTC-STATUS", escape_text(status)))
+    kind = str(event.get("kind") or "once")
+    # 语义分离（#160 第 3 条）：周期事件的 VEVENT 只表达「定义」，当天做没做完是
+    # 执行状态，留在 alarms.json / history，不写进日程定义；一次性事件的
+    # done / cancelled 仍允许表达。
+    if kind != "recurring":
+        lines.append(_prop("STATUS", _STATUS_TO_ICS.get(status, "CONFIRMED")))
+        lines.append(_prop("X-RTC-STATUS", escape_text(status)))
 
     categories = event.get("categories") or []
     if categories:
