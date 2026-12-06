@@ -538,7 +538,10 @@ def event_to_vevent(event: dict[str, Any]) -> list[str]:
     lines.append(end_line)
     used_tz = used_tz or end_tz
 
-    summary = str(event.get("summary") or event.get("uid"))
+    # 标题取值顺序：CLI 落账的 ``title`` → 真相层扩展字段 ``summary`` → 最后才退 uid。
+    # 旧投影窗口只带 ``summary``，CLI 新事件只带 ``title``；直接退 uid 会把 SUMMARY
+    # 写成一串 UUID（issue #160 之一）。
+    summary = str(event.get("title") or event.get("summary") or event.get("uid"))
     lines.append(_prop("SUMMARY", escape_text(summary)))
 
     rrule = event.get("rrule")
