@@ -300,6 +300,80 @@ class TestEventDoubleWrite(_WorkspaceCase):
         self.assertEqual(len(self.ics_events()), 1)
 
 
+class TestReconcileAndRebuild(_WorkspaceCase):
+    """E：条数对账（不漏不旧）+ 幂等重建 .ics。"""
+
+    def _append_shadow_event(self, ev: dict[str, object]) -> None:
+        envelope = events.load_events(self.ws)
+        events.upsert_event(envelope, ev)
+        events.save_events(self.ws, envelope)
+
+    def test_list_and_export_consistent_after_create(self):
+        rc, _, err, _ = self.create_once()
+        self.assertEqual(rc, 0, err)
+        rc, out, err = self.cli("list", "--date", "2026-12-01", "--json")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("看牙", out)
+        rc, _, err = self.cli("export")
+        self.assertEqual(rc, 0, err)
+
+    def test_export_rejects_event_missing_in_ics(self):
+        rc, _, err, _ = self.create_once()
+        self.assertEqual(rc, 0, err)
+        extra = _event(
+            uid="bbbb-2222-4bbb-9bbb-000000000002@rtc-kit",
+            title="第二件事",
+            start="2026-12-03T10:00:00+08:00",
+            end="2026-12-03T10:30:00+08:00",
+        )
+        self._append_shadow_event(extra)
+        rc, _, err = self.cli("export")
+        self.assertEqual(rc, 3)
+        self.assertIn("对账不一致", err)
+        self.assertIn("bbbb", err)
+
+    def test_diff_detects_stale_field(self):
+        rc, _, err, uid = self.create_once()
+        self.assertEqual(rc, 0, err)
+        envelope = events.load_events(self.ws)
+        for ev in events.all_events(envelope):
+            if ev["uid"] == uid:
+                ev["start"] = "2026-12-05T09:00:00+08:00"
+                ev["end"] = "2026-12-05T09:30:00+08:00"
+        events.save_events(self.ws, envelope)
+        issues = sync.diff_shadow_vs_ics(self.ws)
+        self.assertTrue(any("时刻不一致" in i for i in issues), issues)
+
+    def test_rebuild_idempotent_bytes(self):
+        rc, _, err, _ = self.create_once()
+        self.assertEqual(rc, 0, err)
+        sync.rebuild_ics_from_shadow(self.ws)
+        cal = ics.calendar_dir(self.ws)
+        first = {p.name: p.read_bytes() for p in cal.glob("*.ics")}
+        sync.rebuild_ics_from_shadow(self.ws)
+        second = {p.name: p.read_bytes() for p in cal.glob("*.ics")}
+        self.assertEqual(first, second)
+
+    def test_rebuild_matches_direct_scan(self):
+        rc, _, err, uid = self.create_once()
+        self.assertEqual(rc, 0, err)
+        sync.rebuild_ics_from_shadow(self.ws)
+        truth = {e["uid"] for e in ics.load_all_events(self.ws)}
+        shadow = {e["uid"] for e in events.all_events(events.load_events(self.ws))}
+        self.assertEqual(truth, shadow)
+        self.assertIn(uid, truth)
+
+    def test_rebuild_removes_stale_year_file(self):
+        rc, _, err, _ = self.create_once()
+        self.assertEqual(rc, 0, err)
+        cal = ics.calendar_dir(self.ws)
+        stale = cal / "2025.ics"
+        stale.write_text("BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n", encoding="utf-8", newline="")
+        sync.rebuild_ics_from_shadow(self.ws)
+        self.assertFalse(stale.exists())
+        self.assertEqual(len(list(cal.glob("*.ics"))), 1)
+
+
 class TestRecurringSemantics(_WorkspaceCase):
     """D：周期定义不带当日状态；一次性事件 done / cancelled 语义保留。"""
 

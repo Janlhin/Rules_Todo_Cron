@@ -21,8 +21,9 @@
 
 from __future__ import annotations
 
+import json
 import sys
-from datetime import date, datetime
+from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -30,15 +31,99 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import rtc_calindex as calindex  # noqa: E402
 import rtc_events as events  # noqa: E402
 import rtc_ics as ics  # noqa: E402
-import rtc_migrate as migrate  # noqa: E402
 
-ROUTINE_REL = migrate.ROUTINE_REL
-STATE_REL = migrate.STATE_REL
+# 与 ``rtc_migrate`` 保持一致的相对路径；不在模块级 import migrate，避免
+# migrate → calindex → ics → core → event_cmd → sync 的环。
+ROUTINE_REL = Path("rules") / "routines.json"
+STATE_REL = Path("state") / "alarms.json"
+
+
+def _read_json(path: Path) -> dict[str, Any] | None:
+    if not path.exists():
+        return None
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return data if isinstance(data, dict) else None
+
+
+def _ledger_index(state: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    for w in (state or {}).get("windows") or []:
+        if isinstance(w, dict) and w.get("id"):
+            out[str(w["id"])] = w
+    return out
 
 
 def _truth_layer_present(workspace: Path) -> bool:
     """工作区是否已经进入 .ics 真相层（迁移过，或已有影子账本）。"""
     return ics.calendar_dir(workspace).exists() or events.events_path(workspace).exists()
+
+
+def _calendar_present(workspace: Path) -> bool:
+    """``calendar/`` 下确实有至少一个 ``.ics`` 文件；空目录不算真相层在。"""
+    cal = ics.calendar_dir(workspace)
+    return cal.exists() and any(cal.glob("*.ics"))
+
+
+def load_view(workspace: Path) -> list[dict[str, Any]]:
+    """list / export 共用读路径：真相层在就直扫 ``.ics``，否则回退影子账本。"""
+    if _calendar_present(workspace):
+        return ics.load_all_events(workspace)
+    return events.all_events(events.load_events(workspace))
+
+
+def _instant(raw: Any) -> datetime | None:
+    """把 ISO 时刻钉到 UTC 瞬时；裸墙钟按 +08:00 兜住。解析不了返回 None。"""
+    try:
+        dt = datetime.fromisoformat(str(raw))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone(timedelta(hours=8)))
+    return dt.astimezone(UTC)
+
+
+def _title(ev: dict[str, Any]) -> str:
+    return str(ev.get("title") or ev.get("summary") or "")
+
+
+def diff_shadow_vs_ics(workspace: Path) -> list[str]:
+    """影子账本与 ``.ics`` 真相层逐条对账；返回漂移说明清单，空清单表示一致。
+
+    只在真相层已落地（``calendar/*.ics`` 存在）时对账；纯旧工作区回退影子账本，
+    不制造假漂移。比较口径：uid 集合、起止瞬时、标题、kind、别名；周期事件的
+    当日状态不进定义，不参与对账。
+    """
+    if not _calendar_present(workspace):
+        return []
+    shadow = {str(e["uid"]): e for e in events.all_events(events.load_events(workspace))}
+    truth = {str(e["uid"]): e for e in ics.load_all_events(workspace)}
+    issues: list[str] = []
+
+    for uid in sorted(set(shadow) - set(truth)):
+        issues.append(f".ics 缺事件 {uid}（影子账本有 {_title(shadow[uid])}）")
+    for uid in sorted(set(truth) - set(shadow)):
+        issues.append(f"影子账本缺事件 {uid}（.ics 有 {_title(truth[uid])}）")
+
+    for uid in sorted(set(shadow) & set(truth)):
+        shadow_ev, truth_ev = shadow[uid], truth[uid]
+        for label, key in (("start", "start"), ("end", "end")):
+            s_inst = _instant(shadow_ev.get(key))
+            t_inst = _instant(truth_ev.get(key))
+            if s_inst and t_inst and s_inst != t_inst:
+                issues.append(
+                    f"事件 {uid} {label} 时刻不一致：影子 {shadow_ev.get(key)} / .ics {truth_ev.get(key)}"
+                )
+        if _title(shadow_ev) != _title(truth_ev):
+            issues.append(f"事件 {uid} 标题不一致：影子 {_title(shadow_ev)} / .ics {_title(truth_ev)}")
+        if str(shadow_ev.get("kind") or "once") != str(truth_ev.get("kind") or "once"):
+            issues.append(
+                f"事件 {uid} kind 不一致：影子 {shadow_ev.get('kind')} / .ics {truth_ev.get('kind')}"
+            )
+        shadow_aliases = sorted(map(str, shadow_ev.get("aliases") or []))
+        truth_aliases = sorted(map(str, truth_ev.get("aliases") or []))
+        if shadow_aliases != truth_aliases:
+            issues.append(f"事件 {uid} 别名不一致：影子 {shadow_aliases} / .ics {truth_aliases}")
+    return issues
 
 
 def _shadow_to_ics(ev: dict[str, Any], existing: dict[str, Any] | None) -> dict[str, Any]:
@@ -82,9 +167,9 @@ def sync_envelope_to_ics(workspace: Path, envelope: dict[str, Any]) -> int:
 
 def _project_routine(workspace: Path, ref_day: date) -> tuple[list[dict[str, Any]], ics.CalendarSnapshot]:
     """把当前 routine 窗口投影合并进现有 ``.ics``；返回 (待写事件列表, 读取时快照)。"""
-    routine = migrate._read_json(workspace / ROUTINE_REL)
-    state = migrate._read_json(workspace / STATE_REL)
-    ledger = migrate._ledger_index(state)
+    routine = _read_json(workspace / ROUTINE_REL)
+    state = _read_json(workspace / STATE_REL)
+    ledger = _ledger_index(state)
     tz_offset = str((routine or {}).get("tzOffset") or events.DEFAULT_OFFSET)
     tzid_raw = str((routine or {}).get("timezone") or "").strip() or None
     effective_tzid = tzid_raw if events._load_zone(tzid_raw) is not None else None
@@ -134,6 +219,28 @@ def _project_routine(workspace: Path, ref_day: date) -> tuple[list[dict[str, Any
     return merged, snapshot
 
 
+def rebuild_ics_from_shadow(workspace: Path) -> int:
+    """幂等：从影子账本整份重建 ``calendar/<YYYY>.ics``，清掉没有事件的陈旧年份文件。
+
+    - 沿用既有 ``uid`` / 别名 / 扩展字段（按 uid 命中旧记录保留身份），不重生。
+    - 序列化仍走 ``write_events``：临时文件 + ``os.replace`` + 快照 CAS；中途失败
+      不留半截 ``.ics``。
+    - 重建后刷新索引；连跑两次产出的年份文件字节完全一致。
+    """
+    envelope = events.load_events(workspace)
+    existing, snapshot = ics.load_all_events_with_snapshot(workspace)
+    by_uid = {str(e["uid"]): e for e in existing}
+    merged = [_shadow_to_ics(ev, by_uid.get(str(ev["uid"]))) for ev in events.all_events(envelope)]
+    written = ics.write_events(workspace, merged, expected_snapshot=snapshot)
+    written_names = {p.name for p in written}
+    cal = ics.calendar_dir(workspace)
+    for stale in cal.glob("*.ics"):
+        if stale.name not in written_names:
+            stale.unlink()
+    calindex.rebuild(workspace)
+    return len(merged)
+
+
 def sync_routine_windows_to_ics(workspace: Path, *, as_of: date | None = None) -> int:
     """窗口级时刻表改动后，把当前窗口投影同步进 ``.ics``；返回事件条数。
 
@@ -145,5 +252,9 @@ def sync_routine_windows_to_ics(workspace: Path, *, as_of: date | None = None) -
     merged, snapshot = _project_routine(workspace, ref_day)
     ics.write_events(workspace, merged, expected_snapshot=snapshot)
     calindex.rebuild(workspace)
+    # 函数内懒加载 migrate：模块级 import 会走 migrate → calindex → ics → core →
+    # event_cmd → sync 的环。
+    import rtc_migrate as migrate  # noqa: PLC0415
+
     migrate.rebuild_shadow_from_ics(workspace)
     return len(merged)
