@@ -21,22 +21,19 @@
 
 from __future__ import annotations
 
-import json
 import os
 import shutil
 import sys
 import tempfile
 import unittest
-from datetime import date
 from pathlib import Path
 from unittest import mock
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "code"))
 
-import rtc_calindex as calindex  # noqa: E402
 import rtc_core as core  # noqa: E402
-import rtc_events as events  # noqa: E402
 import rtc_ics as ics  # noqa: E402
 
 RTC = REPO / "code" / "rtc.py"
@@ -66,6 +63,21 @@ def _summary_line(vevent: list[str]) -> str:
         if line.startswith("SUMMARY:"):
             return line[len("SUMMARY:") :]
     raise AssertionError("VEVENT 里没有 SUMMARY 行")
+
+
+def _prop_line(vevent: list[str], prefix: str) -> str:
+    for line in vevent:
+        if line.startswith(prefix + ":") or line.startswith(prefix + ";"):
+            return line
+    raise AssertionError(f"VEVENT 里没有 {prefix} 行")
+
+
+def _zone_loadable(name: str) -> bool:
+    try:
+        ZoneInfo(name)
+    except ZoneInfoNotFoundError:
+        return False
+    return True
 
 
 class _WorkspaceCase(unittest.TestCase):
@@ -98,6 +110,55 @@ class TestSummaryOrder(_WorkspaceCase):
             _summary_line(ics.event_to_vevent(ev)),
             "aaaaaaaa-1111-4aaa-8aaa-000000000001@rtc-kit",
         )
+
+
+class TestTimezoneWrite(_WorkspaceCase):
+    """C：时区写出两条路径——可加载 IANA 写 TZID；加载不了按偏移正确换算 UTC Z。"""
+
+    def test_loadable_zone_emits_tzid(self):
+        if not _zone_loadable("Asia/Shanghai"):
+            self.skipTest("本机缺 tzdata，跳过 TZID 路径")
+        ev = _event(
+            start="2026-12-01T15:00:00+08:00",
+            end="2026-12-01T15:30:00+08:00",
+            tzid="Asia/Shanghai",
+        )
+        ve = ics.event_to_vevent(ev)
+        self.assertEqual(_prop_line(ve, "DTSTART"), "DTSTART;TZID=Asia/Shanghai:20261201T150000")
+        self.assertEqual(_prop_line(ve, "DTEND"), "DTEND;TZID=Asia/Shanghai:20261201T153000")
+
+    def test_unloadable_zone_aware_event_converts_to_utc_z(self):
+        ev = _event(
+            start="2026-12-01T15:00:00+08:00",
+            end="2026-12-01T15:30:00+08:00",
+            tzid="Mars/Olympus",
+        )
+        with mock.patch.object(core, "_load_zoneinfo", return_value=None):
+            ve = ics.event_to_vevent(ev)
+        # 15:00 +08:00 = 07:00Z，不能落墙钟 150000Z。
+        self.assertEqual(_prop_line(ve, "DTSTART"), "DTSTART:20261201T070000Z")
+        self.assertEqual(_prop_line(ve, "DTEND"), "DTEND:20261201T073000Z")
+
+    def test_naive_wall_clock_pinned_by_offset_then_utc(self):
+        ev = _event(
+            start="2026-12-01T15:00:00",
+            end="2026-12-01T15:30:00",
+            tzOffset="+08:00",
+        )
+        ve = ics.event_to_vevent(ev)
+        self.assertEqual(_prop_line(ve, "DTSTART"), "DTSTART:20261201T070000Z")
+        self.assertEqual(_prop_line(ve, "DTEND"), "DTEND:20261201T073000Z")
+
+    def test_unloadable_zone_naive_uses_offset_not_wall_clock(self):
+        ev = _event(
+            start="2026-12-01T15:00:00",
+            end="2026-12-01T15:30:00",
+            tzid="Mars/Olympus",
+            tzOffset="+08:00",
+        )
+        with mock.patch.object(core, "_load_zoneinfo", return_value=None):
+            ve = ics.event_to_vevent(ev)
+        self.assertEqual(_prop_line(ve, "DTSTART"), "DTSTART:20261201T070000Z")
 
 
 if __name__ == "__main__":
