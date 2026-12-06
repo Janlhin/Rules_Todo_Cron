@@ -35,6 +35,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "code"))
 
+import rtc_calindex as calindex  # noqa: E402
 import rtc_core as core  # noqa: E402
 import rtc_events as events  # noqa: E402
 import rtc_ics as ics  # noqa: E402
@@ -271,6 +272,24 @@ class TestEventDoubleWrite(_WorkspaceCase):
         self.assertEqual(rc, 0, err)
         self.assertEqual(self.ics_events()[0]["status"], "scheduled")
 
+    def test_cross_year_segment_written_to_next_year_file(self):
+        rc, _, err = self.cli(
+            "create",
+            "--title",
+            "跨年夜",
+            "--start",
+            "2026-12-31T23:00:00+08:00",
+            "--end",
+            "2027-01-01T00:30:00+08:00",
+            "--now",
+            NOW,
+        )
+        self.assertEqual(rc, 0, err)
+        cal = ics.calendar_dir(self.ws)
+        self.assertTrue((cal / "2026.ics").exists())
+        next_year = (cal / "2027.ics").read_text(encoding="utf-8")
+        self.assertIn("X-RTC-CROSS-YEAR:2026", next_year)
+
     def test_sync_rerun_bytes_identical(self):
         rc, _, err, _ = self.create_once()
         self.assertEqual(rc, 0, err)
@@ -425,6 +444,37 @@ class TestWindowDoubleWrite(_WorkspaceCase):
         stored = self.ics_events()
         self.assertEqual(len(stored), 1)
         self.assertEqual(stored[0]["uid"], old_uid)
+
+
+class TestCalindexConsistency(_WorkspaceCase):
+    """G：索引可删可重建，重建后与直扫 ``calendar/*.ics`` 逐条一致。"""
+
+    def test_index_refreshed_after_event_create(self):
+        rc, _, err, _ = self.create_once()
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(calindex.diff_with_source(self.ws), [])
+        indexed = {e["uid"] for e in calindex.all_events(self.ws)}
+        truth = {e["uid"] for e in ics.load_all_events(self.ws)}
+        self.assertEqual(indexed, truth)
+
+    def test_deleted_index_rebuild_matches_source(self):
+        rc, _, err, _ = self.create_once()
+        self.assertEqual(rc, 0, err)
+        for side in calindex.index_path(self.ws).parent.glob("calendar-index.db*"):
+            side.unlink()
+        self.assertFalse(calindex.index_path(self.ws).exists())
+        sync.rebuild_ics_from_shadow(self.ws)
+        self.assertEqual(calindex.diff_with_source(self.ws), [])
+        indexed = {e["uid"] for e in calindex.all_events(self.ws)}
+        truth = {e["uid"] for e in ics.load_all_events(self.ws)}
+        self.assertEqual(indexed, truth)
+
+    def test_index_consistent_after_window_sync(self):
+        self.write_routine()
+        migrate.apply_migration_to_ics(self.ws, self.ws / "_bak")
+        rc, _, err = self.cli("set-time", "--window", "wake", "--start", "08:05", "--end", "08:30")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(calindex.diff_with_source(self.ws), [])
 
 
 if __name__ == "__main__":
