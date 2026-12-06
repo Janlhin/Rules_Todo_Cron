@@ -330,6 +330,9 @@ def _project_to_ics(workspace: Path, as_of: date | None) -> tuple[list[dict[str,
         )
         ev["summary"] = str(w.get("label") or ev["uid"])
         ev["tzid"] = effective_tzid
+        # 固定偏移随投影带上：本机缺 tzdata 加载不了 IANA 名时，序列化层按它把裸墙钟
+        # 正确换算成 UTC Z，不再退化成「墙钟 + Z」（#160）。
+        ev["tzOffset"] = tz_offset
         projected.append(ev)
 
     unmatched = sorted(set(ledger) - routine_ids)
