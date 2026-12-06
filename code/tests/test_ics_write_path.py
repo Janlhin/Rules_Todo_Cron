@@ -21,8 +21,10 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -34,10 +36,45 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "code"))
 
 import rtc_core as core  # noqa: E402
+import rtc_events as events  # noqa: E402
 import rtc_ics as ics  # noqa: E402
+import rtc_ics_sync as sync  # noqa: E402
+import rtc_migrate as migrate  # noqa: E402
 
 RTC = REPO / "code" / "rtc.py"
 ENV = dict(os.environ, PYTHONIOENCODING="utf-8")
+
+NOW = "2026-11-30T06:00:00+08:00"
+START = "2026-12-01T15:00:00+08:00"
+END = "2026-12-01T15:30:00+08:00"
+
+
+def _run(cmd: list[str]) -> tuple[int, str, str]:
+    p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", env=ENV)
+    return p.returncode, p.stdout, p.stderr
+
+
+def _fixture_routine() -> dict:
+    return {
+        "version": 1,
+        "timezone": "Asia/Shanghai",
+        "tzOffset": "+08:00",
+        "dateTypes": {"workday": [1, 2, 3, 4, 5], "weekend": [0, 6], "holidayOverrides": []},
+        "alarmWindows": [
+            {
+                "id": "wake",
+                "label": "起床",
+                "start": "07:00",
+                "end": "07:25",
+                "intervalMin": 5,
+                "expectFires": 6,
+                "ackHints": ["起了"],
+                "dateTypes": ["workday"],
+            },
+        ],
+        "rollcalls": [],
+        "phases": [],
+    }
 
 
 def _event(**over: object) -> dict:
@@ -91,6 +128,24 @@ class _WorkspaceCase(unittest.TestCase):
     def tearDown(self) -> None:
         core.WORKSPACE = self.old_ws
         shutil.rmtree(self.ws, ignore_errors=True)
+
+    def cli(self, *args: str) -> tuple[int, str, str]:
+        return _run([sys.executable, str(RTC), "--workspace", str(self.ws), *args])
+
+    def ics_events(self) -> list[dict]:
+        return ics.load_all_events(self.ws)
+
+    def write_routine(self, routine: dict | None = None) -> None:
+        (self.ws / "rules" / "routines.json").write_text(
+            json.dumps(routine or _fixture_routine(), ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+    def create_once(self, title: str = "看牙") -> tuple[int, str, str, str]:
+        rc, out, err = self.cli("create", "--title", title, "--start", START, "--end", END, "--now", NOW)
+        envelope = events.load_events(self.ws)
+        uid = events.all_events(envelope)[0]["uid"] if events.all_events(envelope) else ""
+        return rc, out, err, uid
 
 
 class TestSummaryOrder(_WorkspaceCase):
@@ -159,6 +214,118 @@ class TestTimezoneWrite(_WorkspaceCase):
         with mock.patch.object(core, "_load_zoneinfo", return_value=None):
             ve = ics.event_to_vevent(ev)
         self.assertEqual(_prop_line(ve, "DTSTART"), "DTSTART:20261201T070000Z")
+
+
+class TestEventDoubleWrite(_WorkspaceCase):
+    """A：事件 create/edit/complete/cancel/undo 落账后 .ics 立即反映，uid 不换。"""
+
+    def test_create_writes_ics_immediately(self):
+        rc, _, err, _ = self.create_once()
+        self.assertEqual(rc, 0, err)
+        stored = self.ics_events()
+        self.assertEqual(len(stored), 1)
+        self.assertEqual(stored[0]["summary"], "看牙")
+
+    def test_edit_updates_ics_and_keeps_uid(self):
+        rc, _, err, uid = self.create_once()
+        self.assertEqual(rc, 0, err)
+        rc, _, err = self.cli(
+            "edit",
+            "--uid",
+            uid,
+            "--title",
+            "拔牙",
+            "--start",
+            "2026-12-02T09:00:00+08:00",
+            "--end",
+            "2026-12-02T09:30:00+08:00",
+            "--now",
+            NOW,
+        )
+        self.assertEqual(rc, 0, err)
+        stored = self.ics_events()
+        self.assertEqual(len(stored), 1)
+        self.assertEqual(stored[0]["uid"], uid)
+        self.assertEqual(stored[0]["summary"], "拔牙")
+        self.assertIn("2026-12-02", stored[0]["start"])
+
+    def test_complete_reflects_done(self):
+        rc, _, err, uid = self.create_once()
+        self.assertEqual(rc, 0, err)
+        rc, _, err = self.cli("complete", "--uid", uid, "--now", NOW)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.ics_events()[0]["status"], "done")
+
+    def test_cancel_reflects_cancelled(self):
+        rc, _, err, uid = self.create_once()
+        self.assertEqual(rc, 0, err)
+        rc, _, err = self.cli("cancel", "--uid", uid, "--now", NOW)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.ics_events()[0]["status"], "cancelled")
+
+    def test_cancel_undo_restores_ics(self):
+        rc, _, err, uid = self.create_once()
+        self.assertEqual(rc, 0, err)
+        self.cli("cancel", "--uid", uid, "--now", NOW)
+        rc, _, err = self.cli("cancel", "--uid", uid, "--undo", "--now", NOW)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.ics_events()[0]["status"], "scheduled")
+
+    def test_sync_rerun_bytes_identical(self):
+        rc, _, err, _ = self.create_once()
+        self.assertEqual(rc, 0, err)
+        cal = ics.calendar_dir(self.ws)
+        before = {p.name: p.read_bytes() for p in cal.glob("*.ics")}
+        sync.sync_envelope_to_ics(self.ws, events.load_events(self.ws))
+        after = {p.name: p.read_bytes() for p in cal.glob("*.ics")}
+        self.assertEqual(before, after)
+
+    def test_write_failure_leaves_no_half_file_and_heals(self):
+        rc, _, err, _ = self.create_once()
+        self.assertEqual(rc, 0, err)
+        cal = ics.calendar_dir(self.ws)
+        good = next(cal.glob("*.ics")).read_bytes()
+        envelope = events.load_events(self.ws)
+
+        def boom(*_args: object, **_kwargs: object) -> list[Path]:
+            raise OSError("disk full")
+
+        with mock.patch.object(ics, "write_events", side_effect=boom), self.assertRaises(OSError):
+            sync.sync_envelope_to_ics(self.ws, envelope)
+
+        self.assertEqual(list(cal.glob("*.tmp")), [])
+        self.assertEqual(next(cal.glob("*.ics")).read_bytes(), good)
+        # 下一次写命令重读后自愈。
+        sync.sync_envelope_to_ics(self.ws, envelope)
+        self.assertEqual(len(self.ics_events()), 1)
+
+
+class TestWindowDoubleWrite(_WorkspaceCase):
+    """A：窗口级时刻表改动后 .ics 立即反映，沿用原 uid / 别名。"""
+
+    def _migrate(self) -> str:
+        self.write_routine()
+        migrate.apply_migration_to_ics(self.ws, self.ws / "_bak")
+        return self.ics_events()[0]["uid"]
+
+    def test_set_time_reflects_in_ics(self):
+        old_uid = self._migrate()
+        rc, _, err = self.cli("set-time", "--window", "wake", "--start", "08:05", "--end", "08:30")
+        self.assertEqual(rc, 0, err)
+        stored = self.ics_events()
+        self.assertEqual(len(stored), 1)
+        self.assertEqual(stored[0]["uid"], old_uid)
+        self.assertIn("08:05", stored[0]["start"])
+
+    def test_disable_then_enable_keeps_uid(self):
+        old_uid = self._migrate()
+        rc, _, err = self.cli("disable", "--window", "wake", "--now", NOW)
+        self.assertEqual(rc, 0, err)
+        rc, _, err = self.cli("enable", "--window", "wake", "--now", NOW)
+        self.assertEqual(rc, 0, err)
+        stored = self.ics_events()
+        self.assertEqual(len(stored), 1)
+        self.assertEqual(stored[0]["uid"], old_uid)
 
 
 if __name__ == "__main__":

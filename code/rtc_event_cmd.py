@@ -33,6 +33,8 @@ import rtc_audit as audit
 import rtc_core as core
 import rtc_events as events
 import rtc_history as hist
+import rtc_ics as ics
+import rtc_ics_sync as ics_sync
 
 REPO = Path(__file__).resolve().parents[1]
 EVENT_SCHEMA = REPO / "contract" / "event.schema.json"
@@ -166,6 +168,14 @@ def _save_envelope(ws: Path, envelope: dict[str, Any], digest: str | None) -> No
         events.save_events(ws, envelope)
 
 
+def _sync_ics(ws: Path, envelope: dict[str, Any]) -> None:
+    """影子账本落账后合并进 .ics 真相层；失败不回滚影子账本，下一次写命令自愈。"""
+    try:
+        ics_sync.sync_envelope_to_ics(ws, envelope)
+    except (ics.IcsError, ics.IcsConflict, OSError) as e:
+        print(f"event: .ics 同步失败（{type(e).__name__}: {e}），下次写命令自愈", file=sys.stderr)
+
+
 def _audit_record(
     action: str, target: str, old: Any, new: Any, now: datetime, reason: str | None = None
 ) -> None:
@@ -284,6 +294,7 @@ def cmd_event_create(args: argparse.Namespace) -> int:
 
     events.upsert_event(envelope, event)
     _save_envelope(ws, envelope, digest)
+    _sync_ics(ws, envelope)
 
     _history(ACTION_CREATE, uid, now, note=title)
     _audit_record(ACTION_CREATE, uid, None, {"event": event}, now, reason=title)
@@ -355,6 +366,7 @@ def cmd_event_edit(args: argparse.Namespace) -> int:
 
     _validate_envelope(envelope)
     _save_envelope(ws, envelope, digest)
+    _sync_ics(ws, envelope)
 
     _history(ACTION_EDIT, ev["uid"], now, note=ev.get("title"))
     _audit_record(ACTION_EDIT, ev["uid"], {"event": prior}, {"event": ev}, now)
@@ -389,6 +401,7 @@ def cmd_event_complete(args: argparse.Namespace) -> int:
 
     _validate_envelope(envelope)
     _save_envelope(ws, envelope, digest)
+    _sync_ics(ws, envelope)
 
     _history(ACTION_COMPLETE, ev["uid"], now, note=ev.get("title"))
     _audit_record(ACTION_COMPLETE, ev["uid"], {"event": prior}, {"event": ev}, now)
@@ -429,6 +442,7 @@ def cmd_event_cancel(args: argparse.Namespace) -> int:
 
     _validate_envelope(envelope)
     _save_envelope(ws, envelope, digest)
+    _sync_ics(ws, envelope)
 
     _history(ACTION_CANCEL, ev["uid"], now, note=ev.get("title"))
     _audit_record(ACTION_CANCEL, ev["uid"], {"event": prior}, {"event": ev}, now)
@@ -520,6 +534,7 @@ def _cmd_event_cancel_undo(args: argparse.Namespace) -> int:
 
     _validate_envelope(envelope)
     _save_envelope(ws, envelope, digest)
+    _sync_ics(ws, envelope)
 
     _history(ACTION_CANCEL_UNDO, ev["uid"], now, note="undo 撤销今天的取消")
     _audit_record(
