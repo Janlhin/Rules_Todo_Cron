@@ -17,6 +17,34 @@
 
 「空输出即静默」这一条消掉了整个 `NO_REPLY` 风险面：不存在「哨兵写进了该响的分支、任务照跑但用户什么都没收到」这种失败。
 
+## 宿主落地清单（issue #183，2026-12-07 决定）
+
+七项已定，逐条写明「仓库里是什么样」与「宿主侧还要做什么」：
+
+| # | 决定 | 落地形态 |
+|---|---|---|
+| ① | 每轮注入权威时间 | `pre_llm_call` 钩子 → 包装脚本跑 `rtc.py status --context`，stdout 必须是 `{"context": "..."}`；内容落在**本轮 user 消息末尾**，每轮一次 |
+| ② | 不新增 cron | 保持 `rtc-plan` / `rtc-due` / `rtc-report` 三条；晚报（#137）与催办模板暂不启用（先解 #180 文案冲突） |
+| ③ | 不装开机唤醒 | #159 的 boot hook 代码保留但**不启用**；宿主已随登录自启，#104 不按完成关闭 |
+| ④ | `RTC_NOW` 生产清空 | 宿主侧 cron 环境与启动脚本各清一处；`rtc.py status` 检测到它就多打一行「调试开关，生产不得开启」（不改判定、不改退出码，本地回放照旧可用） |
+| ⑤ | 备份保留 14 份 | 安装器默认写 `"keep": 14`；已有用户配置不覆盖（除非 `--force`）；prune 按文件名里的日期排序，当日与最近一份不会误删 |
+| ⑥ | 安装留痕 | 装完写 `<工作区>/state/installed.json`（`version` / `tzdata` / `installedAt` / `harness`），回滚按它比对，不靠记忆 |
+| ⑦ | 钩子授权前提 | 必须 `hooks_auto_accept: true` 或写 `shell-hooks-allowlist.json`，否则钩子被**静默跳过**——看起来配好了、实际一次都没注入 |
+
+两条必须写清的边界：
+
+- **落点是 user 消息末尾，不是 system 消息**。`AGENTS.md` 的契约写的是「system 消息插在历史之后、
+  最后一条 user 之前」；shell hook 做不到。真要插成 system 消息，得用宿主插件的
+  `select_context()`（`agent/context_engine.py`），属宿主插件开发，**超出 #183 范围**。
+- **钩子输出必须是 JSON**：`rtc.py status --context` 的三行纯文本会被静默丢弃。包装脚本要
+  `json.dumps({"context": out}, ensure_ascii=False)`；失败或空输出就什么都不打印。
+  绝不用 `action: block` 或非零退出码当报警——那会把整轮对话毙掉。
+
+实测报告见 PR #192（分支 `docs/issue-183-host-probe` 的 `docs/host-hermes-hooks.md`）：
+`on_session_prompt` 是观察者钩子（返回值丢弃），不可用于注入；`pre_llm_call` 每轮一次、0.5s 量级，可用。
+
+本文只记录决定，**不改 `~/.hermes/config.yaml`**：钩子与 cron 的增删由用户按上表手动执行。
+
 ## 三条触发器
 
 前两条是**确定性链路**（`--no-agent`，不调模型）；第三条是**早报的模型生成**。

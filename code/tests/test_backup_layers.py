@@ -14,6 +14,7 @@ import sys
 import tempfile
 import unittest
 import zipfile
+from datetime import date, timedelta
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -77,6 +78,57 @@ class BackupLayerCase(unittest.TestCase):
         targets, keep = archive.backup_config()
         self.assertEqual(targets, [])
         self.assertGreater(keep, 0)
+
+    def test_default_keep_is_14(self):
+        """没有 backup.json 时代码默认每盘留 14 份（issue #183 ⑤）。"""
+        _, keep = archive.backup_config()
+        self.assertEqual(keep, 14)
+
+    # ------------------------------------------------------------ prune 安全
+
+    def _target(self) -> Path:
+        target = Path(tempfile.mkdtemp(prefix="rtc-prune-"))
+        self.addCleanup(shutil.rmtree, target, True)
+        (self.ws / "rules" / "routines.json").write_text('{"version": 1}\n', encoding="utf-8")
+        return target
+
+    def _touch(self, target: Path, prefix: str, days: list[date]) -> None:
+        for d in days:
+            (target / f"{prefix}-{d.strftime('%Y%m%d')}.zip").write_bytes(b"old")
+
+    def test_prune_keeps_today_and_latest(self):
+        """保留份数到上限时只删最旧的：今天的包与最近一份绝不能被 prune 掉。"""
+        target = self._target()
+        start = date(2026, 1, 1)
+        old_days = [start + timedelta(days=i) for i in range(20)]
+        self._touch(target, "RTC", old_days)
+
+        written, _, errors = archive.backup_now([target], 14, "2026-01-25")
+        self.assertEqual(errors, [])
+        self.assertEqual(len(written), 1)
+
+        names = sorted(p.name for p in target.glob("RTC-*.zip"))
+        self.assertEqual(len(names), 14, f"应只留 14 份：{names}")
+        self.assertIn("RTC-20260125.zip", names, "今天的冷备被删了")
+        self.assertIn("RTC-20260120.zip", names, "最近一份旧包被删了")
+        self.assertNotIn("RTC-20260101.zip", names, "最旧的包没被滚动删除")
+
+    def test_prune_never_follows_string_order_across_prefixes(self):
+        """改过 zipPrefix 后盘里有两组前缀；按字符串排序会删掉比它新的包。"""
+        target = self._target()
+        (self.ws / "rules" / "backup.json").write_text(
+            json.dumps({"targets": [], "keep": 3, "zipPrefix": "Hermes"}), encoding="utf-8"
+        )
+        self._touch(target, "RTC", [date(2025, 12, d) for d in (1, 2, 3)])
+        self._touch(target, "Hermes", [date(2026, 1, d) for d in (1, 2, 3, 4, 5)])
+
+        written, _, errors = archive.backup_now([target], 3, "2026-01-06")
+        self.assertEqual(errors, [])
+        self.assertEqual(len(written), 1)
+
+        names = sorted(p.name for p in target.glob("*.zip"))
+        self.assertEqual(names, ["Hermes-20260104.zip", "Hermes-20260105.zip", "Hermes-20260106.zip"], names)
+        self.assertTrue((target / "Hermes-20260106.zip").is_file(), "今天的包必须留下")
 
     def test_archive_includes_l2_truth_and_audit(self):
         """L2 的 .ics / history.db / audit.jsonl / events.json 必须进同一个 zip。

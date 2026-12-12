@@ -257,7 +257,7 @@ class TestScaffoldWorkspace(unittest.TestCase):
         backup = ws / "rules" / "backup.json"
         self.assertTrue(backup.is_file(), "备份配置要装好，否则每日备份永远不跑")
         cfg = json.loads(backup.read_text(encoding="utf-8"))
-        self.assertEqual(cfg["keep"], 30)
+        self.assertEqual(cfg["keep"], 14, "默认每盘留最近 14 份冷备（约半月）")
         self.assertEqual(cfg["zipEveryDays"], 7, "默认应每周打一份完整 zip 冷备")
         self.assertIsInstance(cfg["targets"], list)
         # 目标里不能出现源盘自己的盘符（同盘不算备份）
@@ -372,6 +372,115 @@ class TestScaffoldWorkspace(unittest.TestCase):
         self.assertFalse(
             (Path(args.workspace) / "rules" / "routines.json").exists(), "--dry-run 不该写任何文件"
         )
+
+    def test_old_backup_config_without_keep_gets_14(self):
+        """老配置缺 keep 时补 14；写死 30 的是用户值，补默认层不许改它。"""
+        base = Path(tempfile.mkdtemp(prefix="rtc-keep-"))
+        ws = base / "ws"
+        (ws / "rules").mkdir(parents=True)
+        (ws / "rules" / "backup.json").write_text(
+            json.dumps({"targets": [], "cloud": None}), encoding="utf-8"
+        )
+        added = install.ensure_backup_defaults(ws, dry_run=False, no_git=True)
+        cfg = json.loads((ws / "rules" / "backup.json").read_text(encoding="utf-8"))
+        self.assertIn("keep", added)
+        self.assertEqual(cfg["keep"], 14, "缺 keep 时应补新的默认 14")
+
+
+class TestInstallManifest(unittest.TestCase):
+    """安装留痕（issue #183 ⑥）：state/installed.json 要能回答「装的是哪个版本」。"""
+
+    def setUp(self):
+        self._drive_patch = mock.patch.object(install, "backup_targets_for", return_value=[])
+        self._drive_patch.start()
+        self.addCleanup(self._drive_patch.stop)
+
+    def _args(self, base: Path, dry_run: bool = False) -> Namespace:
+        return Namespace(
+            workspace=str(base / "ws"),
+            harness_scripts_dir=str(base / "hermes" / "scripts"),
+            harness_skills_dir=str(base / "hermes" / "skills"),
+            code_src=None,
+            tz_offset="+08:00",
+            dry_run=dry_run,
+            setup_cron=False,
+            no_ics=True,
+            no_git=True,
+        )
+
+    def _run(self, args: Namespace) -> int:
+        with contextlib.redirect_stdout(io.StringIO()):
+            return install.run(args)
+
+    def test_manifest_has_the_four_fields(self):
+        base = Path(tempfile.mkdtemp(prefix="rtc-manifest-"))
+        self.assertEqual(self._run(self._args(base)), 0)
+        path = base / "ws" / "state" / "installed.json"
+        self.assertTrue(path.is_file(), "装完必须留 state/installed.json")
+        data = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(sorted(data), ["harness", "installedAt", "tzdata", "version"])
+        self.assertEqual(data["harness"], "hermes", "脚本落在 hermes/scripts 时应认成 hermes")
+        self.assertRegex(
+            data["installedAt"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}$", data["installedAt"]
+        )
+        if data["version"] is not None:
+            self.assertRegex(data["version"], r"^([0-9a-f]{40}|\d+\.\d+\.\d+)", "版本要取可复现来源")
+
+    def test_dry_run_does_not_write_manifest(self):
+        base = Path(tempfile.mkdtemp(prefix="rtc-manifest-dry-"))
+        self.assertEqual(self._run(self._args(base, dry_run=True)), 0)
+        self.assertFalse((base / "ws" / "state" / "installed.json").exists(), "--dry-run 不该写任何文件")
+
+    def test_missing_tzdata_writes_null(self):
+        """Windows 上没装 tzdata 时走系统库，这一项写 null 而不是编个版本号。"""
+        base = Path(tempfile.mkdtemp(prefix="rtc-manifest-tz-"))
+        with mock.patch.object(install, "tzdata_version", return_value=None):
+            self.assertEqual(self._run(self._args(base)), 0)
+        data = json.loads((base / "ws" / "state" / "installed.json").read_text(encoding="utf-8"))
+        self.assertIsNone(data["tzdata"])
+        self.assertEqual(data["harness"], "hermes")
+
+    def test_rerun_is_idempotent(self):
+        base = Path(tempfile.mkdtemp(prefix="rtc-manifest-again-"))
+        args = self._args(base)
+        self.assertEqual(self._run(args), 0)
+        first = json.loads((base / "ws" / "state" / "installed.json").read_text(encoding="utf-8"))
+        self.assertEqual(self._run(Namespace(**vars(args))), 0)
+        second = json.loads((base / "ws" / "state" / "installed.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            sorted(p.name for p in (base / "ws" / "state").glob("installed*")), ["installed.json"]
+        )
+        self.assertEqual(second["version"], first["version"], "重复安装不该换版本")
+        self.assertEqual(second["tzdata"], first["tzdata"])
+        self.assertEqual(second["harness"], first["harness"])
+        self.assertGreaterEqual(second["installedAt"], first["installedAt"])
+
+    def test_write_failure_warns_but_does_not_block(self):
+        """留痕写失败只告警：磁盘满不该让「装好了」变成「装坏了」。"""
+        base = Path(tempfile.mkdtemp(prefix="rtc-manifest-fail-"))
+        real = install._write_text
+
+        def boom(path: Path, text: str) -> None:
+            if path.name.endswith("installed.json"):
+                raise OSError("磁盘已满")
+            real(path, text)
+
+        err = io.StringIO()
+        with (
+            mock.patch.object(install, "_write_text", boom),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(err),
+        ):
+            rc = install.run(self._args(base))
+        self.assertEqual(rc, 0, "留痕写失败不能把安装判成失败")
+        self.assertIn("安装留痕写入失败", err.getvalue())
+        self.assertTrue((base / "ws" / "rules" / "routines.json").is_file(), "其余交付物照常落地")
+
+    def test_harness_detection(self):
+        self.assertEqual(install.detect_harness(Path("C:/x/hermes/scripts")), "hermes")
+        self.assertEqual(install.detect_harness(Path("C:/x/workbuddy/scripts")), "workbuddy")
+        self.assertEqual(install.detect_harness(Path("C:/x/custom")), "generic")
+        self.assertEqual(install.detect_harness(None), "generic")
 
 
 class TestSmoke(unittest.TestCase):
@@ -524,7 +633,7 @@ class TestOptionalReportCron(unittest.TestCase):
 
         def fake_run(cmd, **kw):
             calls.append(cmd)
-            return mock.Mock(returncode=0)
+            return mock.Mock(returncode=0, stdout="")
 
         with mock.patch.object(install.subprocess, "run", side_effect=fake_run):
             out = self._run(args)

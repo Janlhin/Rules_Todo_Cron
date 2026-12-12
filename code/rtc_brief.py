@@ -558,6 +558,21 @@ def _backup_line(backup: dict[str, Any] | None) -> str:
 _WEEKDAY_CN = "一二三四五六日"
 _CONTEXT_RULE = "当前时间只以本行为准；禁止从对话历史、日志、归档推断日期或时刻"
 
+# RTC_NOW 是本地回放用的调试开关（rtc_plan / rtc_due 认它覆盖「现在」）。
+# 生产环境开着它，整条链路会停在某一天而**不报任何错**——所以 status 必须喊出来。
+_RTC_NOW_MESSAGE = "检测到环境变量 RTC_NOW：调试开关，生产不得开启（时间与账本日期会被固定成测试值）"
+
+
+def rtc_now_warning() -> str | None:
+    """RTC_NOW 存在时给一句话；没设置返回 None。
+
+    **只看不干预**：不改判定、不改退出码——本地回放仍要能用它。
+    """
+    if "RTC_NOW" not in os.environ:
+        return None
+    raw = os.environ.get("RTC_NOW") or ""
+    return f"{_RTC_NOW_MESSAGE}（当前值 {raw}）" if raw else _RTC_NOW_MESSAGE
+
 
 def now_context(args: argparse.Namespace) -> int:
     """打印「每轮注入模型上下文」的权威时间块（只读，账本坏了也要答得出时间）。
@@ -600,6 +615,9 @@ def now_context(args: argparse.Namespace) -> int:
     for w in warnings:
         print(f"[RTC 告警] {w}")
     print(f"[RTC 规则] {_CONTEXT_RULE}")
+    rtc_now = rtc_now_warning()
+    if rtc_now:
+        print(f"[RTC 告警] {rtc_now}")
     return 0
 
 
@@ -608,8 +626,11 @@ def cmd_status(args: argparse.Namespace) -> int:
         return now_context(args)
     routine = core.load_routine()
     state = core.load_state()
+    rtc_now = rtc_now_warning()
     if not state:
         print("尚无计划。先跑：python rtc.py plan")
+        if rtc_now:
+            print(f"  ⚠ {rtc_now}")
         return 0
     rows = []
     for w in state["windows"]:
@@ -639,27 +660,28 @@ def cmd_status(args: argparse.Namespace) -> int:
     stuck = core.pending_intents(state, now.date().isoformat())
     stuck_ids = [it["window"] for it in stuck]
     if args.json:
-        print(
-            json.dumps(
-                {
-                    "planDate": state["planDate"],
-                    "ledger_date": ledger_date,
-                    "ledger_stale": ledger_stale,
-                    "missing_window_ids": missing,
-                    "pending_intent_ids": stuck_ids,
-                    "rev": state["rev"],
-                    "timetable": timetable,
-                    "backup": backup,
-                    "paused": paused,
-                    "delivery": delivery,
-                    "windows": rows,
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
+        # rtc_now_warning 只在 RTC_NOW 真存在时出现：正常运行时 status 的 JSON 与以前
+        # 逐字节一致（既有消费者不受影响），出问题时才多一个字段。
+        payload = {
+            "planDate": state["planDate"],
+            "ledger_date": ledger_date,
+            "ledger_stale": ledger_stale,
+            "missing_window_ids": missing,
+            "pending_intent_ids": stuck_ids,
+            "rev": state["rev"],
+            "timetable": timetable,
+            "backup": backup,
+            "paused": paused,
+            "delivery": delivery,
+            "windows": rows,
+        }
+        if rtc_now:
+            payload["rtc_now_warning"] = rtc_now
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
     print(f"{state['planDate']}  {state['planKind']}  rev={state['rev']}")
+    if rtc_now:
+        print(f"  ⚠ {rtc_now}")
     if ledger_stale:
         print(f"  ⚠ 账本是 {ledger_date} 的、不是今天——今天不会响；先跑一次 plan")
     if missing:

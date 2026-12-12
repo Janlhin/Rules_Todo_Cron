@@ -293,8 +293,8 @@ class TestOnceTickTolerance(_OnceCase):
         self.assertEqual(rc, 0, err)
         self.assertIn("宽限", out)
 
-    def test_next_tick_is_missed_not_backfilled(self):
-        """再下一个 tick（11:40:00.5）仍判 missed：宽限不是无限制追补。"""
+    def test_next_tick_is_never_fired_not_backfilled(self):
+        """再下一个 tick（11:40:00.5）仍收口为零触发：宽限不是无限制追补。"""
         wid = self.register("11:31", "出门", self.today)
         self.plan_at("11:29:00")
 
@@ -302,7 +302,7 @@ class TestOnceTickTolerance(_OnceCase):
         self.assertEqual(rc, 0, err)
         self.assertEqual(out, "", "陈旧窗口不许补响")
         window = self.window(wid)
-        self.assertEqual(window["state"], "missed")
+        self.assertEqual(window["state"], "never_fired")
         self.assertEqual(window["missedReason"], "window_expired")
         self.assertEqual(window["fireCount"], 0)
 
@@ -361,7 +361,7 @@ class TestOnceTickTolerance(_OnceCase):
         self.assertNotIn("起床", out, "周期窗口过了 end 就是过了，不能沾宽限")
         self.assertEqual(self.window("once-0720")["state"], "delivered")
         wake = self.window("wake")
-        self.assertEqual(wake["state"], "missed", "周期窗口 end 之后 30 秒仍应判 missed")
+        self.assertEqual(wake["state"], "never_fired", "周期窗口 end 之后 30 秒仍收口为零触发")
         self.assertEqual(wake["missedReason"], "window_expired")
 
 

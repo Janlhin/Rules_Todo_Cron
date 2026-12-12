@@ -5286,7 +5286,7 @@ def main(argv: list[str] | None = None) -> int:
 
     sb = sub.add_parser("backup", help="把档案压成 zip 写到其他本地盘（每日 plan 会自动跑一次）")
     sb.add_argument("--to", action="append", help="目标目录，可重复；不写则自动挑非源盘")
-    sb.add_argument("--keep", type=int, default=0, help="每个盘保留几份（默认取配置，30）")
+    sb.add_argument("--keep", type=int, default=0, help="每个盘保留几份（默认取配置，14）")
     sb.set_defaults(func=archive.cmd_backup)
 
     sg = sub.add_parser("gitarchive", help="把档案按天提交进私人 git 仓库并推送（GitHub/Gitee/自建都行）")

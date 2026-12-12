@@ -536,7 +536,7 @@ class AuditExpiryOnPreRemindTickCase(unittest.TestCase):
         self.assertIn("提前提醒", out)
         actual = self.assert_replay_matches(tick)
         self.assertEqual(self.window(actual, "early")["state"], "missed")
-        self.assertEqual(self.window(actual, "mid")["state"], "missed")
+        self.assertEqual(self.window(actual, "mid")["state"], "never_fired")
         self.assertEqual(
             sorted(self.events_at(tick)),
             [("due-missed", "early"), ("due-missed", "mid"), ("due-pre-remind", "late")],

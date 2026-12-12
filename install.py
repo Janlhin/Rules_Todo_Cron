@@ -28,6 +28,8 @@
     只本地提交，不会假装推送；要异地备份再往 rules/backup.json 的 git.remotes 里加地址。
   - --no-ics / --no-git 可显式关掉对应默认层。
   - --dry-run 只打印将要做什么，不写任何文件。
+  - 装完写 <workspace>/state/installed.json（version / tzdata / installedAt / harness），
+    回滚时按它比对到当时的版本，不靠记忆；重复安装幂等覆盖，写失败只告警不挡安装。
   - --setup-cron 会尝试调用 "hermes cron create"；需要网关在跑且已配对渠道，
     默认不执行（只打印命令供手动运行）。它只执行基础三条，可选汇报 job 永远只打印。
   - --with-evening-report / --with-followup 只让本脚本额外打印可选汇报 job 的
@@ -49,6 +51,7 @@ import subprocess
 import sys
 import time
 from datetime import datetime, timedelta
+from importlib import metadata
 from pathlib import Path
 from typing import Any
 
@@ -58,6 +61,21 @@ SMOKE_LABEL = "【安装自检】链路测试"
 SMOKE_LEAD_MIN = 2  # 自检提醒定在「现在 + 2 分钟」
 SMOKE_WINDOW_MIN = 5  # 窗口宽 5 分钟（= 一个 tick，rtc_once 的最小宽度）：必然覆盖到一个 5 分钟刻度
 SMOKE_DEFAULT_WAIT = 330
+
+# 安装留痕：装完写了什么版本、有没有 IANA 时区库、什么时候装的、装在哪个宿主。
+# 回滚时按这份文件比对，不靠记忆（issue #183 ⑥）。
+INSTALL_MANIFEST_REL = "state/installed.json"
+BACKUP_KEEP_DEFAULT = 14  # 每个备份盘留最近 14 份（约半月冷备）
+
+# 宿主 cron / 桌面应用拉起的进程 PATH 常常比用户 shell 干净，git 按这些绝对路径兜底。
+_GIT_FALLBACKS = (
+    r"C:\Program Files\Git\cmd\git.exe",
+    r"C:\Program Files (x86)\Git\cmd\git.exe",
+    r"C:\Program Files\Git\bin\git.exe",
+    "/usr/bin/git",
+    "/usr/local/bin/git",
+    "/opt/homebrew/bin/git",
+)
 
 DEFAULT_ROUTINE = {
     "version": 1,
@@ -269,6 +287,85 @@ def _write_text(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
+# ---------------------------------------------------------------- 安装留痕
+
+
+def _git_exe() -> str:
+    found = shutil.which("git")
+    if found:
+        return found
+    for cand in _GIT_FALLBACKS:
+        if Path(cand).is_file():
+            return cand
+    return "git"
+
+
+def repo_version(repo: Path) -> str | None:
+    """安装版本：优先 git commit sha，其次已安装包版本，都没有就 null（不猜）。
+
+    只取可复现来源——回滚时要能拿这个值精确 checkout 回安装当时的状态。
+    """
+    git = _git_exe()
+    try:
+        proc = _run_quiet([git, "-C", str(repo), "rev-parse", "HEAD"])
+    except OSError:
+        proc = None
+    sha = ((proc.stdout if proc else "") or "").strip()
+    if proc is not None and proc.returncode == 0 and len(sha) == 40:
+        return sha
+    try:
+        return metadata.version("rtc-kit")
+    except metadata.PackageNotFoundError:
+        return None
+
+
+def tzdata_version() -> str | None:
+    """IANA 时区库版本；Windows 上没装 tzdata 时为 null（走系统库，属正常）。"""
+    try:
+        return metadata.version("tzdata")
+    except metadata.PackageNotFoundError:
+        return None
+
+
+def detect_harness(scripts_dir: Path | None) -> str:
+    """从脚本落点认宿主：hermes / workbuddy / generic。"""
+    text = str(scripts_dir or "").lower()
+    if "hermes" in text:
+        return "hermes"
+    if "workbuddy" in text:
+        return "workbuddy"
+    return "generic"
+
+
+def install_manifest(scripts_dir: Path, repo: Path, harness: str | None = None) -> dict[str, Any]:
+    """本次安装的留痕内容（纯函数，便于测试）。"""
+    return {
+        "version": repo_version(repo),
+        "tzdata": tzdata_version(),
+        "installedAt": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "harness": harness or detect_harness(scripts_dir),
+    }
+
+
+def write_install_manifest(workspace: Path, manifest: dict[str, Any], dry_run: bool) -> Path | None:
+    """写 ``<workspace>/state/installed.json``：重复安装幂等覆盖，写失败不挡安装。"""
+    path = workspace / INSTALL_MANIFEST_REL
+    body = json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"
+    if dry_run:
+        print(f"[install] 将写入安装留痕 {path}：{json.dumps(manifest, ensure_ascii=False)}")
+        return None
+    try:
+        _write_text(path, body)
+    except OSError as e:
+        print(f"[install] 安装留痕写入失败（不影响安装本身）：{e}", file=sys.stderr)
+        return None
+    print(
+        f"[install] 安装留痕：{path}（version={manifest.get('version') or '未知'}，"
+        f"tzdata={manifest.get('tzdata') or '系统库'}）"
+    )
+    return path
+
+
 def backup_targets_for(workspace: Path) -> list[str]:
     """除源盘以外的固定盘，各给一个备份目录。POSIX 上没有这个概念，返回空。"""
     src = workspace.drive.upper() if workspace.drive else ""
@@ -306,7 +403,7 @@ def backup_config_for(workspace: Path, no_git: bool = False) -> dict[str, Any]:
         "targets": targets,
         "cloud": None,  # 可选异地层：云盘挂载目录，填了才启用
         "nas": None,  # 可选异地层：NAS 挂载目录，填了才启用
-        "keep": 30,
+        "keep": BACKUP_KEEP_DEFAULT,
         "zipEveryDays": 7,  # Git 每天记变更；完整 zip 默认每周一份冷备
     }
     git = None if no_git else default_git_config(targets)
@@ -319,7 +416,8 @@ def ensure_backup_defaults(workspace: Path, dry_run: bool, no_git: bool = False)
     """给已存在的 backup.json 补默认层，不覆盖用户已经写过的值。
 
     老安装器生成的配置没有 `git` 段；重装时如果只「跳过已存在」，Git 层永远
-    不会自动打开。这里只补缺失键，用户写过的 targets / remotes / keep 一律不动。
+    不会自动打开。这里只补缺失键，用户写过的 targets / remotes / keep 一律不动
+    （缺 `keep` 时补 14；已写成 30 的是用户值，要改只能 `--force` 重写配置）。
     """
     path = workspace / "rules" / "backup.json"
     if not path.is_file():
@@ -336,7 +434,7 @@ def ensure_backup_defaults(workspace: Path, dry_run: bool, no_git: bool = False)
         data["targets"] = backup_targets_for(workspace)
         added.append("targets")
     if "keep" not in data:
-        data["keep"] = 30
+        data["keep"] = BACKUP_KEEP_DEFAULT
         added.append("keep")
     if "zipEveryDays" not in data:
         data["zipEveryDays"] = 7
@@ -714,8 +812,12 @@ def run(args: argparse.Namespace) -> int:
                 pass
         tgts = cfg.get("targets") or []
         every = cfg.get("zipEveryDays", 7)
+        keep_n = cfg.get("keep") or BACKUP_KEEP_DEFAULT
         if tgts:
-            print(f"[install] 本地 zip 冷备目标：{'、'.join(tgts)}（每 {every} 天一份，每个盘留最近 30 份）")
+            print(
+                f"[install] 本地 zip 冷备目标：{'、'.join(tgts)}"
+                f"（每 {every} 天一份，每个盘留最近 {keep_n} 份）"
+            )
         else:
             print(
                 "[install] 未找到第二块本地盘：本地 zip 暂不启用。"
@@ -749,6 +851,9 @@ def run(args: argparse.Namespace) -> int:
                 "明天不会自动排，先按 rules/routines.md 补回日常窗口",
                 file=sys.stderr,
             )
+
+    # 安装留痕：回滚按 state/installed.json 比对，不靠记忆
+    write_install_manifest(workspace, install_manifest(scripts_dir, repo), dry_run)
 
     # 4/5 宿主登记（可选）
     if getattr(args, "with_host", False):

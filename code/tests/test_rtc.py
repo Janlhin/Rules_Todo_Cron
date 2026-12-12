@@ -7225,5 +7225,77 @@ class TestNowContext(RtcCase):
         self.assertNotIn("[RTC 时间]", out, "拒绝时不该已经打印了注入块")
 
 
+class TestRtcNowWarning(RtcCase):
+    """RTC_NOW 是本地回放的调试开关，生产开着会让整条链路停在某一天且不报错。
+
+    所以 `status` 必须喊出来（issue #183 ④），但**不许改判定、不许改退出码**。
+    """
+
+    TEST_NOW = "2026-11-10T06:00:00+08:00"
+
+    def _cli_env(self, *args, **extra_env):
+        env = dict(ENV)
+        env.pop("RTC_NOW", None)  # 宿主环境里若残留，本用例自己控制
+        env.update(extra_env)
+        cmd = [sys.executable, str(RTC), "--workspace", str(self.ws)] + list(args)
+        p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", env=env)
+        return p.returncode, p.stdout, p.stderr
+
+    def test_no_warning_without_rtc_now(self):
+        self.write_routine(base_routine())
+        self._cli_env("plan", "--now", self.TEST_NOW)
+        rc, out, err = self._cli_env("status", "--json")
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("rtc_now_warning", json.loads(out), "正常运行时 JSON 不多字段（保持逐字节兼容）")
+        rc, out, err = self._cli_env("status")
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("RTC_NOW", out)
+
+    def test_json_reports_warning_and_keeps_output(self):
+        self.write_routine(base_routine())
+        self._cli_env("plan", "--now", self.TEST_NOW)
+        rc, out, err = self._cli_env("status", "--json", RTC_NOW=self.TEST_NOW)
+        self.assertEqual(rc, 0, "告警不影响退出码")
+        data = json.loads(out)
+        self.assertIn("调试开关", data["rtc_now_warning"])
+        self.assertIn("生产不得开启", data["rtc_now_warning"])
+        self.assertEqual(data["planDate"], "2026-11-10", "告警不该污染正常输出")
+        self.assertTrue(data["windows"], "窗口列表照常输出")
+
+    def test_text_status_warns_one_line(self):
+        self.write_routine(base_routine())
+        self._cli_env("plan", "--now", self.TEST_NOW)
+        rc, out, err = self._cli_env("status", RTC_NOW="2026-11-10T07:00:00+08:00")
+        self.assertEqual(rc, 0, err)
+        warnings = [ln for ln in out.splitlines() if "RTC_NOW" in ln]
+        self.assertEqual(len(warnings), 1, f"告警应只占一行：{warnings}")
+        self.assertIn("生产不得开启", warnings[0])
+
+    def test_status_without_ledger_still_warns(self):
+        self.write_routine(base_routine())
+        rc, out, err = self._cli_env("status", RTC_NOW=self.TEST_NOW)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("尚无计划", out)
+        self.assertIn("生产不得开启", out)
+
+    def test_context_appends_warning_after_time_block(self):
+        """注入块的第一行必须是时间，告警只能追加在最后，不能挤掉权威时间。"""
+        self.write_routine(base_routine())
+        rc, out, err = self._cli_env("status", "--context", RTC_NOW=self.TEST_NOW)
+        self.assertEqual(rc, 0, err)
+        lines = [ln for ln in out.strip().splitlines() if ln]
+        self.assertTrue(lines[0].startswith("[RTC 时间]"), lines[0])
+        self.assertIn("[RTC 规则]", out)
+        self.assertTrue(lines[-1].startswith("[RTC 告警]"), lines[-1])
+        self.assertIn("生产不得开启", lines[-1])
+
+    def test_context_unchanged_without_rtc_now(self):
+        self.write_routine(base_routine())
+        rc, out, err = self._cli_env("status", "--context", "--now", self.TEST_NOW)
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("RTC_NOW", out)
+        self.assertTrue(out.strip().splitlines()[-1].startswith("[RTC 规则]"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
