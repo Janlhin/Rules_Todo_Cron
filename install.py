@@ -978,6 +978,8 @@ def install_boot_hook(repo: Path, scripts_dir: Path, workspace: Path, dry_run: b
             print(f"[install] 已写入开机钩子 {dst_name}")
         generated.append(dst_name)
     return generated
+
+
 def optional_cron_templates(args: argparse.Namespace) -> list[str]:
     """可选汇报 job 的打印模板（只返回文本，永远不执行）。
 

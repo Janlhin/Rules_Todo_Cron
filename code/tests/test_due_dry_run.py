@@ -94,7 +94,7 @@ class TestDueDryRun(RtcCase):
         after = _snapshot(self.ws)
         self.assertEqual(_changed(before, after), [], f"dry-run 改了真实文件：{_changed(before, after)}")
 
-        self.assertIn("本来会记为 missed", out)
+        self.assertIn("never_fired", out)
         w = self.window("wake")
         self.assertEqual(w["state"], "pending")
         self.assertIsNone(w.get("missedReason"))
