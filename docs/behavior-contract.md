@@ -77,18 +77,41 @@ rollover（次日 plan 时）       跨日：昨天终态归档进 history.db，
   `missed` / `host_outage` 连同原因归档进 `history` 与快照 `results`。按日回放可核对
   「哪天错过、哪天照常响」。
 
+### 2.2 一次性窗口的最小宽度与结束点宽限（issue #173）
+
+`due` 每个 tick 只在 `now` 那一刻判定一次，tick 的启动时刻不受窗口控制（常见是
+`11:35:00.5` 这类整分之后半秒）。窄于一个 tick 的一次性窗口因此可能整条落在两个
+tick 之间，`now <= end` 精确比较**必然**失败，窗口永不投递并以 `missed` /
+`fireCount=0` 收场。支持口径如下（两处都有测试钉住）：
+
+- **最小宽度 = 一个 tick（5 分钟）**：`rtc_once.py` 的 `--window-min` 默认 5，
+  显式小于 5 **拒绝**（退出 `2`，提示可执行的原话），上限仍是 30。规律是
+  「窗口必须至少跨过一个 tick」——4 分钟窗口在 tick 抖动下没有命中机会。
+- **结束点宽限 = 90 秒，只对 `oneOff` 生效**：命中判定与「过期转 missed」都用
+  `effective_end = end + 90s`（`code/rtc_core.py` 的 `one_off_effective_end`）。
+  `plan` / `build_windows` 的过期判定用同一份口径，否则到点后半秒生成的计划会先把
+  窗口标成 `skipped / late_plan`，后面再宽限也没有窗口可响。
+- **宽限不是追补**：90 秒 < 一个 tick。上一个 tick 之后整整 5 分钟的 tick
+  （如 `11:40:00.5`）仍判 `missed`，任意陈旧的一次性提醒不会被补响。
+- **其他窗口逐字不变**：周期窗口 / 倒计时窗口的 `start`、`end` 判定与宽限无关，
+  只在 `[start, end]` 内命中。
+- **已知限制：23:5x 起点被钳到 23:59**。`rtc_once.py` 保留 `min(start + 宽度, 23:59)`
+  的既有钳制（窗口不跨午夜），所以 `23:56` + 5 分钟落地只有 3 分钟宽、不足一个 tick：
+  日内最后一个 tick（`23:59:00.5`）靠 90 秒宽限仍能命中，跨午夜的 tick（次日 `00:00`）
+  **不补响**。深夜提醒要么接受「当天最后一跳」语义，要么把时刻挪到次日 `00:00` 之后。
+
 ## 3. 输出与退出码契约
 
 | 命令 | stdout | 退出码 | 诊断 |
 |---|---|---|---|
 | `plan` | 空 | 0（含冲突）/ 3（配置非法） | stderr 一行 + `state/conflicts.jsonl` |
-| `due` | 正文或空（**冲突时为空**） | 0 / 3 | stderr + `state/conflicts.jsonl` |
+| `due` | 正文或空（**写冲突时为空**，唯一例外见 §5b 恢复归档已落盘的提示） | 0 / 3 | stderr + `state/conflicts.jsonl` |
 | `ack` | 空 | 0 / 2（重试耗尽）/ 3（外部回调参数不全、`--snooze` 非正整数或跨夜）/ 4（找不到窗口或日期不符） | stderr + `state/conflicts.jsonl` |
 | `check` / `cancel` / `postpone` / `complete` / `disable` / `enable` | 空 | 0 / 2 / 3 / 4 | stderr |
 | `history` / `events` / `stats` / `status` | 正文 | 0 / 4 | stderr |
 
 **stdout 就是投递通道。** 非空 = 用户会收到一条消息；空 = 静默。所以：
-交互命令的 stdout 必须为空，冲突时 `due` 的 stdout 也必须为空。
+交互命令的 stdout 必须为空，冲突时 `due` 的 stdout 也必须为空；唯一例外：停摆恢复归档已成功落盘时，其提示在后续 fire 写冲突时仍投递（§5b），因为它陈述的是已落盘事实、不是未写成的提醒正文。
 
 - **同刻多条**：`due` 在一个 tick 内收集所有命中的窗口，一次提交（`rev` 只 +1），
   多条文案用空行分隔一起输出；单条命中的输出与旧版逐字节一致。某条窗口已达
@@ -129,7 +152,7 @@ rollover（次日 plan 时）       跨日：昨天终态归档进 history.db，
 | 命令 | 冲突行为 | 为什么 |
 |---|---|---|
 | `plan` | 不重试，退出 0，stderr 一行 | 冲突说明别人刚写过，下一次 cron 会重跑 |
-| `due` | 不重试，**空 stdout**，退出 0 | 跳过一 tick 最坏是晚 5 分钟，`fireCount ≥ expectFires` 保证不会无限重复 |
+| `due` | 不重试，**空 stdout**，退出 0（恢复归档已落盘的提示除外，见 §5b） | 跳过一 tick 最坏是晚 5 分钟，`fireCount ≥ expectFires` 保证不会无限重复 |
 | `ack` | 有界重读重试，最多 3 次（10–50 ms 退避） | 用户不会再说一遍，丢了就是真丢 |
 
 `ack` 重试的三条硬要求：
@@ -169,6 +192,7 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 - **一次调用同时收口**：`--snooze` 与确认在同一次调用完成，不再要求先 `ack` 再 snooze；`ackedAt` 按 ack 既有口径写入，`lastFiredAt` / `fireCount` 不回退。
 - **幂等键**：窗口 id + 当天 `planDate` + 最近一次 `snoozeStep`（请求分钟数）。同一窗口、同一天、同一 `--snooze` 值重复调用 → 退出 `0`，stderr 一行「已生效，未重复平移」，不二次平移、不二次投递、不新增 history / 审计记录；账本累计值（`snoozeCount` / `snoozeMinutes` / `snoozeStep` / `snoozedAt`）不变，`rev` 不涨。
 - **不重复投递**：平移后旧时间点不再命中窗口；已投递过的这一次不会被当成新的一次再响，`fireCount` 不重复增加。
+- **至少再响一次（#174）**：snooze 成功即承诺新槽至少再响一次。`fireCount` 保留不清零；若这次平移前它已用尽原 `expectFires`，则把 `expectFires` 抬到 `fireCount + 1`（只对本次被接受的 snooze 生效，同一 `--snooze` 值的幂等回调不再抬）。次数用尽时不允许假成功、也不允许静默到 `missed`。
 - **跨日保护**：平移后的 `start` / `end` 必须仍落在当天 `planDate` 内；任一端跨过 24:00 即拒绝，退出 `3`，账本一字未改。`--snooze` 必须是正整数分钟；`0` / 负数同样退出 `3`（提前到更早时刻本批不支持）。
 - **留痕**：账本窗口记 `snoozeCount`（次数）/ `snoozeMinutes`（累计分钟）/ `snoozeStep`（最近一次请求分钟）/ `snoozedAt`（最近一次时刻）；`history.db` 记一条 `kind=snooze` 事件；审计流记一条 `action=snooze`，`old` / `new` 带平移前后的窗口起始时间。
 - **不带 `--snooze`**：`ack` 行为与改造前逐字节一致，不写任何 snooze 痕迹字段。
@@ -190,7 +214,7 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 - 判定要两条证据凑齐：`attemptAt` 陈旧超过两个 tick（10 分钟）**且**账本滞后于今天（旧 `planDate` 还没补建），才进入恢复路径。心跳陈旧但账本是今天的（同日稀疏 tick、有意静默）不算停摆；心跳新鲜的连续调度一次都不进入。
 - 恢复归档是确定性账本修复，不依赖模型在线：旧 `planDate` 与今天之间错过的窗口记 `missed` / `host_outage`，暂停期与显式禁用日不算漏响。
 - 同一停摆以停摆前最后一次 `attemptAt` 为身份，`events` 记一条 `kind=recovery`；重复核对不二次归档、不重复投递。
-- 恢复提示只有一条，走 `due` stdout；状态冲突未写成时不投递（沿用 due 静默口径）。
+- 恢复提示只有一条，走 `due` stdout；归档写入冲突时不投递、下一 tick 重试（冲突时账本尚未推进，沿用 due 静默口径）；归档已写成后提示即时投递，后续 fire 写入冲突不吞掉这条已落盘的提示。
 - `due --bootstrap` 是宿主重启钩子的显式核对入口，不新增子命令；心跳新鲜或账本是今天时不伪造停摆。
 
 ## 5c. 审计日志契约（`state/audit.jsonl`）
@@ -225,6 +249,7 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 - **成功即清**：账本被真正落到终态（cancel 置 `cancelled`；ack 置 `acked`，或 snooze 成功平移）后，删掉对应意图。
 - **due 核对**：某窗口存在未落地意图（意图在、账本仍 `pending` / `ringing`）→ 这次 `due` **不响**（rc=0、零响应正文），攒一条告警（cancel 为「取消没生效，需人工确认」，ack 为「确认没生效，需人工确认」）；告警复用 #78 的 `guard.json` 节流，同一窗口同一种意图同一天只投一次。
 - **status**：列出未落地意图（「未落地的意图：N」并点名 window id）；`--json` 字段 `pending_intent_ids`（window id 列表；种类区分走文本行，不新增 JSON 字段以保持 status 输出逐字节兼容）。
+- **RTC_NOW 告警（issue #183 ④）**：环境变量 `RTC_NOW` 存在时，`status` 文本多一行 `  ⚠ …调试开关，生产不得开启…`，`--json` 多一个 `rtc_now_warning` 字段（**仅此时出现**，不存在则输出与以前逐字节一致）；`--context` 在权威时间块与 `[RTC 规则]` 之后追加一行 `[RTC 告警]`。判定行为与退出码一律不变——本地回放仍要用它。
 - **边界**：本旁路只做系统侧兜底；不涉及 #17 的模型侧整改，也不读 #25 的心跳字段。
 
 ### 5e. 取消撤销契约（FR-3.4，`cancel --undo`）
@@ -286,7 +311,7 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 - 真相边界：P1 旧 `rules/routines.json` + `state/alarms.json` 仍是唯一真相；`events.json` 是派生影子副本，**派生永不反写真相**（沿用 §五 规则 1）。迁移只读旧文件，不回写；影子视图由 `.ics` 重建，同样不反向回写 `.ics` 或旧文件。
 - 迁移四条性质：默认 dry-run；真跑前自动备份（manifest 留源文件哈希）；幂等（别名 / uid 已存在则跳过，不换 uid、不产生第二份）；`--rollback <备份目录>` 可恢复（迁移前无影子账本的，回滚删除本次产物）。P2 `--to-ics` 在写 `.ics`、重建索引后接着从 `.ics` 重建影子视图（见 §3.3）。
 - 热路径边界：`rtc_events` / `rtc_migrate` **不得**被 `plan` / `due` / `ack` tick 路径 import；有静态断言测试守住。
-- 旧命令面零改动：`status` / `history` / `schedule` / `due` / `report` 的 stdout + stderr + 退出码，迁移前后逐字节一致（golden 用例按 SHA256 比对）。P2 另补空工作区（无 `events.json` / 无 `calendar/`）五条命令与 `origin/main` 基线的 SHA256 golden 对照；CI 浅克隆拿不到 main ref 时退化为当前 code 两遍自比。
+- 旧命令面零改动：`status` / `history` / `schedule` / `due` / `rtc_report.py`（早报素材脚本，不是 `rtc.py` 子命令） 的 stdout + stderr + 退出码，迁移前后逐字节一致（golden 用例按 SHA256 比对）。P2 另补空工作区（无 `events.json` / 无 `calendar/`）五条命令与 `origin/main` 基线的 SHA256 golden 对照；CI 浅克隆拿不到 main ref 时退化为当前 code 两遍自比。
 
 ## 5d. L2 事件 CRUD 与提醒策略契约（P5）
 
@@ -340,7 +365,7 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 - `show <uid|旧id>`：先按 uid 命中，未中再查别名表；按**事件定义**返回，不展开 occurrence；找不到退出 `4`、stdout 为空。
 - 性能：筛选在事件定义层做，命中后再展开实例；单次查询实例条数预算 `2000`，超限退出 `4` 并提示收窄范围，不卡死、不静默截断；引擎侧另有 `MAX_OCCURRENCES` / `MAX_SCAN_YEARS` 双硬上限兜底死循环。
 - `export --ics`：序列化 / 折行 / 转义 / 跨年分组全部复用 P2 `rtc_ics.py`，命令层只做路径路由；不给路径整份日历走 stdout，`.ics` 结尾写单文件，其余按目录落 `<YYYY>.ics`；无可导出事件退出 `4`。
-- 旧命令面零改动：`status` / `history` / `schedule` / `due` / `report` 在无 `events.json` 的工作区上与 P1 基线逐字节一致（SHA256 diff=0）。
+- 旧命令面零改动：`status` / `history` / `schedule` / `due` / `rtc_report.py` 在无 `events.json` 的工作区上与 P1 基线逐字节一致（SHA256 diff=0）。
 
 ### 5d.1 与 #112 的筛选语义对齐
 
@@ -393,6 +418,7 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 | 阶梯 24h/12h 各响一次、重复 due 不重复、跨日不补响、计数断言 | `TestDdlLadder` |
 | 旧配置账本形状与输出零变化 | `TestOldConfigUnchanged` |
 | 同日 snooze 只挪今天这一次、幂等不二次平移、旧槽不重响、跨夜拒绝、无参 ack 零痕迹 | `TestAckSnooze` |
+| snooze 必带出至少一次后续响铃（次数耗尽时抬预算、未耗尽不动、幂等不重复抬） | `test_snooze_budget.py` `TestSnoozeFireBudget` |
 | 并发写不覆盖 | `TestPostponeRollbackPreservesConcurrentEdit`、`TestLockOwnership` |
 | 重启后按 `planDate` 补建 | `TestMainlineRegression` |
 | L2 P1 事件投影 / 别名 / 迁移四条性质 | `test_events_p1.py` 的 `TestWindowProjection`、`TestMigrationSkeleton` |
@@ -497,6 +523,44 @@ P3 下半段把影子事件账本里 `kind=recurring` 的事件实例化进当�
 - **明确选「至少一次」，不选「至多一次」**：回执晚到（渠道已送达但回执在 09:10 之后才落盘）会多出一条汇报；反向选择则是无证据就静默，用户可能整天收不到。有据可查的重复优于无据可查的失踪
 - **单一输出所有者**：`format: report`（due 直接出稿）与 `format: report-fallback`（模型先写 + 回执兜底）只能二选一，`plan` 同时看到两者直接拒绝——否则同一份汇报会在 09:00 与 09:10 各发一遍
 - 因此「cron 恒定两条」的旧约束在此处放宽为三条，且仅此一处
+
+## 8a. 多 job 主动汇报口径（早 / 晚 / 周 / 跟进）
+
+§8 的「唯一例外」扩展为四个汇报出口，但**判定链路仍然零模型**：`plan` / `due`
+永远是纯代码（火点、状态、投递都不经过模型）；模型只在 agent cron 叫醒它时
+「判该写哪份 + 取素材 + 成文 + 留回执」，不碰账本、不改时刻表、不决定是否响。
+
+| 汇报 | 触发点 | 模型产物 | 素材来源 | 回执窗口 | 兜底窗口 |
+|---|---|---|---|---|---|
+| 早报 | 09:00 agent cron `rtc-report` | `state/reports/<今天>.md`（昨日汇报） | `rtc_report.py` 注入的昨日 history + 今日待办 + `state/notes/<昨天>.md` | `report` | 09:10 `brief-morning-fallback`（`format: report-fallback`） |
+| 晚报 | 21:00 agent cron `rtc-report-evening`（**可选**，默认不开） | `state/reports/<今天>-evening.md`（今日小结） | 同一批账本 + `state/notes/<今天>.md` + 简报块「今天已过」 | `report-evening` | 21:10 `brief-evening-fallback`（`format: report-fallback`） |
+| 周报 | 周一 06:00 `rtc-plan`（已有，**非**模型任务） | 无文件，`plan` stdout 直接出 `📊 上周（…）` | `state/metrics.db` 的 `daily` 表 | 无（纯代码，退出即投递） | 无（`plan` 没跑就没有，靠 §5b 停摆恢复诊断） |
+| 跟进催办 | 周五 17:00 agent cron `rtc-followup`（**可选**，也可复用周报不加 cron） | `state/reports/<今天>-followup.md`（未完成项催办） | `tasks.md` 的 Today 未完成 + 账本 `missed` / 未确认 | `followup` | 周五窗口兜底；复用周报时按周报口径（无回执 / 兜底） |
+
+口径要点：
+
+- **代码取素材，模型只成文。** 素材包由代码确定性产出（早报见 `rtc_report.py`）；
+  素材为空或读不到时模型**什么都别写**，让对应兜底窗口发静态版，不许编内容凑数。
+- **回执与兜底按份各一套。** `--window report` / `report-evening` / `followup` 各自
+  只压住自己那份的兜底窗口；早报回执不得压住晚报兜底，反之亦然。判定口径沿用 §8：
+  回执 `result=ok` 是「用户真的收到」的唯一证据，文件存在不算；「至少一次」优于
+  「至多一次」，迟到回执宁可多投一条。
+- **模型不在线不能导致不响。** 每份模型汇报都配自己的兜底窗口，用同一批账本数据
+  发静态汇报（有文件发文件正文，没文件发静态版）。周报不走模型，天然无此问题。
+- **互斥规则早晚各自一套。** 每份汇报只能在 `format: report`（`due` 直接出稿）与
+  `format: report-fallback`（模型写 + 回执兜底）里二选一；同一份同时配两者 `plan`
+  直接拒绝。当前代码（`rtc_core.cmd_plan`）把这条校验做在**全局**窗口集合上，
+  因此早晚若都启用必须统一选同一种模式（推荐都用 `report-fallback`），否则 `plan`
+  会拒绝当天全部窗口——这是要拆成「按汇报各自一套」时的代码改造点，本批只落口径与模板。
+- **安装器只打印、不擅自建 cron。** `install.py --with-evening-report` /
+  `--with-followup` 把两条可选模板打出来供用户手动执行，默认关闭；`--setup-cron`
+  只执行基础三条，不碰可选 job。现有三条 cron 一字未动。
+
+> 已知缺口：`rtc_brief.report_delivered(day)` 目前只认早报的回执窗口
+> （`report` / `rtc-report` / `brief-morning`）且按天全局判断；晚报 / 跟进的
+> `report-evening` / `followup` 回执是本文约定的**合同口径**，代码侧的按份兜底抑制
+> 尚未接线（需改判定链路，超出本批边界）。因此启用晚报时，早报回执仍可能把
+> 晚报兜底一起压住——这是已知风险，不是已实现能力。
 
 ## 8b. NLU 前端解析（L0/L1，`rtc_nlu`）
 

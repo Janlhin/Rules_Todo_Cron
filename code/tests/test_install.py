@@ -213,6 +213,144 @@ class TestInstallRun(unittest.TestCase):
         )
 
 
+class TestTimezoneInit(unittest.TestCase):
+    """#177：初始化时探测本机时区、请用户确认、校验 tzdata。
+
+    口径：探测是建议、确认是权力；探测失败不静默套 +08:00；非交互安装不能挂住
+    CI / 宿主；落盘只写 IANA 名（`tzOffset` 只作旧格式兼容）。
+    """
+
+    def setUp(self):
+        # 安装器默认会挑 D:/E: 当备份盘；单测里必须隔离，不能往真实盘写。
+        self._drive_patch = mock.patch.object(install, "backup_targets_for", return_value=[])
+        self._drive_patch.start()
+        self.addCleanup(self._drive_patch.stop)
+
+    def _choose(self, **kw):
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            result, error = install.choose_timezone(**kw)
+        return result, error, out.getvalue() + err.getvalue()
+
+    def test_detect_prefers_tz_env(self):
+        with mock.patch.dict(os.environ, {"TZ": "America/New_York"}):
+            name, source = install.detect_timezone()
+        self.assertEqual(name, "America/New_York")
+        self.assertIn("TZ", source)
+
+    def test_detect_failure_returns_no_name_and_says_so(self):
+        """容器 / 读不到系统时区时：不猜 IANA 名，说明里带当前偏移供人判断。"""
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("TZ", None)
+            with mock.patch.object(install, "_iana_from_system", return_value=(None, "")):
+                name, note = install.detect_timezone()
+        self.assertIsNone(name, "探测不到时不能假装知道 IANA 名")
+        self.assertIn("偏移", note)
+
+    def test_enter_accepts_detected_value(self):
+        result, error, out = self._choose(
+            detected=("Asia/Tokyo", "测试来源"), allow_prompt=True, prompt=lambda _: ""
+        )
+        self.assertIsNone(error, error)
+        assert result is not None
+        self.assertEqual(result["timezone"], "Asia/Tokyo")
+        self.assertEqual(result["source"], "detected")
+        self.assertIn("Asia/Tokyo", out, "确认提示里必须打印探测值")
+
+    def test_user_choice_overrides_detection_and_is_marked_manual(self):
+        result, error, _ = self._choose(
+            detected=("Asia/Tokyo", "测试来源"), allow_prompt=True, prompt=lambda _: "America/New_York"
+        )
+        self.assertIsNone(error, error)
+        assert result is not None
+        self.assertEqual(result["timezone"], "America/New_York")
+        self.assertEqual(result["source"], "manual", "用户选择与探测不同的必须标手动设定")
+        self.assertEqual(result["tzOffset"], "-05:00", "tzOffset 要按所选时区算，供旧格式回退")
+
+    def test_non_interactive_uses_detected_without_asking(self):
+        def boom(_prompt: str) -> str:
+            raise AssertionError("非交互安装不许提问——会把 CI / 宿主挂住")
+
+        result, error, _ = self._choose(detected=("Asia/Tokyo", "测试来源"), allow_prompt=False, prompt=boom)
+        self.assertIsNone(error, error)
+        assert result is not None
+        self.assertEqual(result["timezone"], "Asia/Tokyo")
+        self.assertEqual(result["source"], "detected")
+
+    def test_non_interactive_without_detection_uses_default_but_flags_it(self):
+        result, error, _ = self._choose(detected=(None, "读不到"), allow_prompt=False)
+        self.assertIsNone(error, error)
+        assert result is not None
+        self.assertEqual(result["timezone"], install.DEFAULT_TZ)
+        self.assertEqual(result["source"], "default")
+        self.assertEqual(result["note"], "读不到")
+
+    def test_explicit_timezone_wins(self):
+        result, error, _ = self._choose(
+            explicit="America/New_York", detected=("Asia/Shanghai", "测试来源"), allow_prompt=True
+        )
+        self.assertIsNone(error, error)
+        assert result is not None
+        self.assertEqual(result["timezone"], "America/New_York")
+        self.assertEqual(result["source"], "manual")
+
+    def _run(self, base: Path, **over):
+        fields = {
+            "workspace": str(base / "ws"),
+            "harness_scripts_dir": str(base / "scripts"),
+            "harness_skills_dir": str(base / "skills"),
+            "code_src": None,
+            "tz_offset": None,
+            "dry_run": False,
+            "setup_cron": False,
+            "no_ics": True,
+            "no_git": True,
+        }
+        fields.update(over)
+        args = Namespace(**fields)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = install.run(args)
+        return rc, out.getvalue() + err.getvalue()
+
+    def test_run_writes_iana_name_and_source(self):
+        base = Path(tempfile.mkdtemp(prefix="rtc-tzinit-"))
+        rc, out = self._run(base, timezone="America/New_York", yes=True)
+        self.assertEqual(rc, 0, out)
+        data = json.loads((base / "ws" / "rules" / "routines.json").read_text(encoding="utf-8"))
+        self.assertEqual(data["timezone"], "America/New_York")
+        self.assertEqual(data["timezoneSource"], "manual")
+        self.assertRegex(data["tzOffset"], r"^[+-]\d{2}:\d{2}$", "旧格式字段要继续写，便于回退")
+
+    def test_run_rejects_unknown_iana_before_writing(self):
+        base = Path(tempfile.mkdtemp(prefix="rtc-tzbad-"))
+        rc, out = self._run(base, timezone="Mars/Olympus", yes=True)
+        self.assertEqual(rc, 4, out)
+        self.assertIn("Mars/Olympus", out)
+        self.assertFalse((base / "ws").exists(), "非法时区不该留下半装的工作区")
+
+    def test_missing_tzdata_refuses_to_install(self):
+        """缺 tzdata 时宁可装不上：带病安装等于全程静默走固定偏移（#177 核心）。"""
+        base = Path(tempfile.mkdtemp(prefix="rtc-notz-"))
+
+        def no_zone(_name: str) -> object:
+            raise install.ZoneInfoNotFoundError("no tzdata")
+
+        with mock.patch.object(install, "ZoneInfo", side_effect=no_zone):
+            rc, out = self._run(base, yes=True)
+        self.assertNotEqual(rc, 0, "缺 tzdata 必须拒绝继续")
+        self.assertIn("pip install tzdata", out)
+        self.assertFalse((base / "ws").exists(), "拒绝继续时不该写工作区")
+
+    def test_dry_run_does_not_write(self):
+        base = Path(tempfile.mkdtemp(prefix="rtc-tzdry-"))
+        rc, out = self._run(base, dry_run=True)
+        self.assertEqual(rc, 0, out)
+        self.assertFalse((base / "ws").exists(), "--dry-run 不该写任何文件")
+        self.assertIn("时区", out, "--dry-run 也要把选定/探测到的时区打出来")
+
+
 class TestScaffoldWorkspace(unittest.TestCase):
     """装完就得是一个「能跑」的工作区，而不是让用户面对空白模板。"""
 
@@ -257,7 +395,7 @@ class TestScaffoldWorkspace(unittest.TestCase):
         backup = ws / "rules" / "backup.json"
         self.assertTrue(backup.is_file(), "备份配置要装好，否则每日备份永远不跑")
         cfg = json.loads(backup.read_text(encoding="utf-8"))
-        self.assertEqual(cfg["keep"], 30)
+        self.assertEqual(cfg["keep"], 14, "默认每盘留最近 14 份冷备（约半月）")
         self.assertEqual(cfg["zipEveryDays"], 7, "默认应每周打一份完整 zip 冷备")
         self.assertIsInstance(cfg["targets"], list)
         # 目标里不能出现源盘自己的盘符（同盘不算备份）
@@ -373,6 +511,115 @@ class TestScaffoldWorkspace(unittest.TestCase):
             (Path(args.workspace) / "rules" / "routines.json").exists(), "--dry-run 不该写任何文件"
         )
 
+    def test_old_backup_config_without_keep_gets_14(self):
+        """老配置缺 keep 时补 14；写死 30 的是用户值，补默认层不许改它。"""
+        base = Path(tempfile.mkdtemp(prefix="rtc-keep-"))
+        ws = base / "ws"
+        (ws / "rules").mkdir(parents=True)
+        (ws / "rules" / "backup.json").write_text(
+            json.dumps({"targets": [], "cloud": None}), encoding="utf-8"
+        )
+        added = install.ensure_backup_defaults(ws, dry_run=False, no_git=True)
+        cfg = json.loads((ws / "rules" / "backup.json").read_text(encoding="utf-8"))
+        self.assertIn("keep", added)
+        self.assertEqual(cfg["keep"], 14, "缺 keep 时应补新的默认 14")
+
+
+class TestInstallManifest(unittest.TestCase):
+    """安装留痕（issue #183 ⑥）：state/installed.json 要能回答「装的是哪个版本」。"""
+
+    def setUp(self):
+        self._drive_patch = mock.patch.object(install, "backup_targets_for", return_value=[])
+        self._drive_patch.start()
+        self.addCleanup(self._drive_patch.stop)
+
+    def _args(self, base: Path, dry_run: bool = False) -> Namespace:
+        return Namespace(
+            workspace=str(base / "ws"),
+            harness_scripts_dir=str(base / "hermes" / "scripts"),
+            harness_skills_dir=str(base / "hermes" / "skills"),
+            code_src=None,
+            tz_offset="+08:00",
+            dry_run=dry_run,
+            setup_cron=False,
+            no_ics=True,
+            no_git=True,
+        )
+
+    def _run(self, args: Namespace) -> int:
+        with contextlib.redirect_stdout(io.StringIO()):
+            return install.run(args)
+
+    def test_manifest_has_the_four_fields(self):
+        base = Path(tempfile.mkdtemp(prefix="rtc-manifest-"))
+        self.assertEqual(self._run(self._args(base)), 0)
+        path = base / "ws" / "state" / "installed.json"
+        self.assertTrue(path.is_file(), "装完必须留 state/installed.json")
+        data = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(sorted(data), ["harness", "installedAt", "tzdata", "version"])
+        self.assertEqual(data["harness"], "hermes", "脚本落在 hermes/scripts 时应认成 hermes")
+        self.assertRegex(
+            data["installedAt"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}$", data["installedAt"]
+        )
+        if data["version"] is not None:
+            self.assertRegex(data["version"], r"^([0-9a-f]{40}|\d+\.\d+\.\d+)", "版本要取可复现来源")
+
+    def test_dry_run_does_not_write_manifest(self):
+        base = Path(tempfile.mkdtemp(prefix="rtc-manifest-dry-"))
+        self.assertEqual(self._run(self._args(base, dry_run=True)), 0)
+        self.assertFalse((base / "ws" / "state" / "installed.json").exists(), "--dry-run 不该写任何文件")
+
+    def test_missing_tzdata_writes_null(self):
+        """Windows 上没装 tzdata 时走系统库，这一项写 null 而不是编个版本号。"""
+        base = Path(tempfile.mkdtemp(prefix="rtc-manifest-tz-"))
+        with mock.patch.object(install, "tzdata_version", return_value=None):
+            self.assertEqual(self._run(self._args(base)), 0)
+        data = json.loads((base / "ws" / "state" / "installed.json").read_text(encoding="utf-8"))
+        self.assertIsNone(data["tzdata"])
+        self.assertEqual(data["harness"], "hermes")
+
+    def test_rerun_is_idempotent(self):
+        base = Path(tempfile.mkdtemp(prefix="rtc-manifest-again-"))
+        args = self._args(base)
+        self.assertEqual(self._run(args), 0)
+        first = json.loads((base / "ws" / "state" / "installed.json").read_text(encoding="utf-8"))
+        self.assertEqual(self._run(Namespace(**vars(args))), 0)
+        second = json.loads((base / "ws" / "state" / "installed.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            sorted(p.name for p in (base / "ws" / "state").glob("installed*")), ["installed.json"]
+        )
+        self.assertEqual(second["version"], first["version"], "重复安装不该换版本")
+        self.assertEqual(second["tzdata"], first["tzdata"])
+        self.assertEqual(second["harness"], first["harness"])
+        self.assertGreaterEqual(second["installedAt"], first["installedAt"])
+
+    def test_write_failure_warns_but_does_not_block(self):
+        """留痕写失败只告警：磁盘满不该让「装好了」变成「装坏了」。"""
+        base = Path(tempfile.mkdtemp(prefix="rtc-manifest-fail-"))
+        real = install._write_text
+
+        def boom(path: Path, text: str) -> None:
+            if path.name.endswith("installed.json"):
+                raise OSError("磁盘已满")
+            real(path, text)
+
+        err = io.StringIO()
+        with (
+            mock.patch.object(install, "_write_text", boom),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(err),
+        ):
+            rc = install.run(self._args(base))
+        self.assertEqual(rc, 0, "留痕写失败不能把安装判成失败")
+        self.assertIn("安装留痕写入失败", err.getvalue())
+        self.assertTrue((base / "ws" / "rules" / "routines.json").is_file(), "其余交付物照常落地")
+
+    def test_harness_detection(self):
+        self.assertEqual(install.detect_harness(Path("C:/x/hermes/scripts")), "hermes")
+        self.assertEqual(install.detect_harness(Path("C:/x/workbuddy/scripts")), "workbuddy")
+        self.assertEqual(install.detect_harness(Path("C:/x/custom")), "generic")
+        self.assertEqual(install.detect_harness(None), "generic")
+
 
 class TestSmoke(unittest.TestCase):
     def test_target_is_two_minutes_later(self):
@@ -381,8 +628,8 @@ class TestSmoke(unittest.TestCase):
         self.assertEqual(install.smoke_target(datetime(2026, 11, 16, 9, 3)), "09:05")
 
     def test_window_is_wide_enough_for_a_tick(self):
-        # 每 5 分钟一跳，窗口只要 >= 4 分钟就必然盖住至少一跳
-        self.assertGreaterEqual(install.SMOKE_WINDOW_MIN, 4)
+        # 每 5 分钟一跳：窗口必须至少跨过一个 tick（rtc_once 的 --window-min 下限，issue #173）
+        self.assertGreaterEqual(install.SMOKE_WINDOW_MIN, 5)
 
     def test_smoke_without_scripts_fails_loudly(self):
         base = Path(tempfile.mkdtemp(prefix="rtc-smoke-"))
@@ -449,6 +696,118 @@ class TestSmokeTimetableGate(unittest.TestCase):
     def test_blocks_when_routine_missing(self):
         ws = Path(tempfile.mkdtemp(prefix="rtc-gate2-"))
         self.assertIn("找不到", install.smoke_blocked_reason(ws) or "")
+
+
+class TestOptionalReportCron(unittest.TestCase):
+    """可选汇报 job：默认关闭、只打印不执行、早晚回执 / 兜底各一套。"""
+
+    def _args(self, **overrides):
+        base = Path(tempfile.mkdtemp(prefix="rtc-opt-"))
+        args = Namespace(
+            workspace=str(base / "ws"),
+            harness_scripts_dir=str(base / "scripts"),
+            harness_skills_dir=str(base / "skills"),
+            code_src=None,
+            tz_offset="+08:00",
+            dry_run=False,
+            setup_cron=False,
+        )
+        for k, v in overrides.items():
+            setattr(args, k, v)
+        return args
+
+    def _run(self, args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = install.run(args)
+        self.assertEqual(rc, 0)
+        return out.getvalue()
+
+    def test_optional_jobs_off_by_default(self):
+        out = self._run(self._args())
+        self.assertIn("默认两条都关闭", out)
+        for marker in (
+            "rtc-report-evening",
+            "rtc-followup",
+            "0 21 * * *",
+            "0 17 * * 5",
+            "report-evening",
+            "brief-evening-fallback",
+        ):
+            self.assertNotIn(marker, out, f"默认不该出现 {marker}")
+
+    def test_evening_report_template_when_enabled(self):
+        out = self._run(self._args(with_evening_report=True))
+        self.assertIn('"0 21 * * *"', out)
+        self.assertIn("rtc-report-evening", out)
+        self.assertIn("report-evening", out)
+        self.assertIn("brief-evening-fallback", out)
+        self.assertIn("21:10", out)
+        self.assertIn("互斥（早晚各自一套）", out)
+        self.assertNotIn("rtc-followup", out, "只开晚报开关时不该打印跟进模板")
+
+    def test_followup_template_when_enabled(self):
+        out = self._run(self._args(with_followup=True))
+        self.assertIn('"0 17 * * 5"', out)
+        self.assertIn("rtc-followup", out)
+        self.assertIn("--window followup", out)
+        self.assertIn("复用方案", out)
+        self.assertNotIn("rtc-report-evening", out)
+
+    def test_both_templates_share_no_receipt_window(self):
+        out = self._run(self._args(with_evening_report=True, with_followup=True))
+        self.assertIn("--window report-evening", out)
+        self.assertIn("--window followup", out)
+        self.assertIn("互不覆盖", out)
+
+    def test_setup_cron_never_executes_optional_jobs(self):
+        """可选 job 只打印：即使 --setup-cron + 两个开关，也不会执行可选那两条。
+
+        main 自 9200867 起「跳过含 `<target>` 占位的命令」，所以基础三条是否真的执行
+        取决于占位符；本用例只断言**可选 job 绝不进入执行清单**，与占位行为解耦。
+        """
+        args = self._args(setup_cron=True, with_evening_report=True, with_followup=True)
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append(cmd)
+            return mock.Mock(returncode=0, stdout="")
+
+        with mock.patch.object(install.subprocess, "run", side_effect=fake_run):
+            out = self._run(args)
+        joined = " ".join(str(c) for c in calls)
+        self.assertNotIn("rtc-report-evening", joined, "晚报 job 必须只打印、不执行")
+        self.assertNotIn("rtc-followup", joined, "跟进 job 必须只打印、不执行")
+        # 模板仍然打印出来了，供用户手动执行
+        self.assertIn("rtc-report-evening", out)
+        self.assertIn("rtc-followup", out)
+
+
+class TestReportJobDocs(unittest.TestCase):
+    """契约与技能的口径必须落到文本里，否则模型醒来无从判断该写哪份。"""
+
+    def test_behavior_contract_covers_multi_job(self):
+        text = (REPO / "docs" / "behavior-contract.md").read_text(encoding="utf-8")
+        self.assertIn("多 job 主动汇报口径", text)
+        self.assertIn("判定链路仍然零模型", text)
+        for marker in (
+            "rtc-report-evening",
+            "rtc-followup",
+            "report-evening",
+            "brief-evening-fallback",
+            "各一套",
+            "周报",
+        ):
+            self.assertIn(marker, text, f"契约缺少 {marker}")
+
+    def test_skill_teaches_which_report_to_write(self):
+        text = (REPO / "skills" / "alarm-clock" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("先判该写哪一份", text)
+        self.assertIn("rtc-report-evening", text)
+        self.assertIn("report-evening", text)
+        self.assertIn("留回执", text)
+        self.assertIn("--window followup", text)
+        self.assertIn("不覆盖别的", text)
 
 
 if __name__ == "__main__":

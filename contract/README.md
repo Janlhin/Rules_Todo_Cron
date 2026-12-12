@@ -34,7 +34,7 @@ npx ajv-cli validate -s contract/routine.schema.json -d /tmp/routines.json \
 
 | 项 | 取值 |
 |---|---|
-| 校验器 | Python `jsonschema`（`>=4.20,<5`） |
+| 校验器 | Python `jsonschema`（`>=4.23`，与 `pyproject.toml` 的依赖下界一致） |
 | 规范版本 | Draft 2020-12（`Draft202012Validator`） |
 | `format` 断言 | **开启**（`format_checker=Draft202012Validator.FORMAT_CHECKER`） |
 | 执行点 | `code/tests/test_rtc.py` 的 `TestSchema` / `TestContractExamples` / `TestMainlineRegression`，随 `scripts/verify.ps1` 一起跑 |

@@ -4,7 +4,7 @@
 
 ## 方法
 
-1. 从 `git ls-files '*.md'` 取全部 30 份 Markdown，抽出代码块内以 `python` / `pwsh` / `git` / `hermes` / `node` / `pip` 开头的行，共 79 条（含重复举例）。
+1. 从 `git ls-files '*.md'` 取全部 Markdown，抽出代码块内以 `python` / `pwsh` / `git` / `hermes` / `node` / `pip` 开头的行，共 79 条（含重复举例）。计数口径：本段数字对应写作当日按 30 份抽取；提交 `55147fa` 的树上为 31 份，当前树已增至 48 份——要复现本表结论请以当日报文快照为准。
 2. 去重后逐条执行。执行环境是**隔离的临时工作区**：`%TEMP%\rtc-doccheck\ws2`，由 `install.py` 生成，`--harness-scripts-dir` / `--harness-skills-dir` 都指向临时目录，**没有触碰真实部署**（`C:\Users\Janlhin\RTC` 与 hermes 技能目录全程未改）。
 3. 需要具体窗口的示例（`tea` / `travel` / `pack`），在临时工作区的 `routines.json` 里按契约补建，日期固定在 `2026-11-17`；`--now` 统一注入，避免依赖真实时钟。
 4. 写操作的目标目录全部在临时区：备份打 `%TEMP%\rtc-doccheck\backup`，git 归档推到临时裸库 `archive.git`。
