@@ -59,6 +59,8 @@ _LEDGER_STATUS: dict[str, str] = {
     "delivered": "done",
     "cancelled": "cancelled",
     "missed": "missed",
+    # 零触发（整窗没响）在事件投影里同样是「该响没响」，落到 missed 口径（#180）。
+    "never_fired": "missed",
     "skipped": "scheduled",
 }
 

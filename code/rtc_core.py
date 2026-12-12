@@ -67,6 +67,12 @@ SCHEDULE_DIR = WORKSPACE / "state" / "schedule"
 
 GRACE_MIN = 15
 
+# 一次性窗口结束点的宽限（秒），只对 `oneOff` 生效（issue #173）。
+# 宿主 tick 落在 :00.5 这种偏移上时，`now <= end` 的精确比较必然失败，
+# 4~5 分钟的窄窗口就永远投不出去。90 秒覆盖 tick 抖动与进程启动开销，
+# 又远小于一个 tick（5 分钟），陈旧窗口不会被追补响。
+ONCE_GRACE_SEC = 90
+
 
 class Conflict(Exception):
     """rev 不一致，放弃写入。"""
@@ -516,6 +522,7 @@ _ROUTINE_KEYS = ("version", "alarmWindows", "dateTypes")
 _WINDOW_KEYS = frozenset(
     {
         "ackHints",
+        "byMonthDay",
         "canceled",
         "checklist",
         "checklistRepeat",
@@ -560,9 +567,42 @@ def parse_duration_minutes(value: Any, *, field: str, window_id: str | None = No
     return n if m.group(2) == "m" else n * 60
 
 
+def _check_month_days(w: dict[str, Any]) -> None:
+    """byMonthDay 的形状校验：1–31 的整数数组，不重复；空数组等同未设置。
+
+    这里只拦「写错了」的形态。真正的生效判定在 `month_rule_allows`：
+    不在名单里的日期是**合法空日**，不是配置错误——不能拿去告警。
+
+    越界 / 重复 / 与 oneOff 并用都是契约级约束（`contract/routine.schema.json`
+    已经声明），按「未知字段」同一口径退 ContractViolation：直接拒绝、不触发
+    自愈，否则底稿会把用户刚写下的其它改动一起抹掉（issue #185）。
+    """
+    raw = w.get("byMonthDay")
+    if raw is None:
+        return
+    wid = w.get("id") or "?"
+    if not isinstance(raw, list):
+        raise ContractViolation(f"窗口 {wid} 的 byMonthDay 应为日期数组（如 [1, 15]），实际是 {raw!r}")
+    seen: set[int] = set()
+    for value in raw:
+        # bool 是 int 的子类：true/false 混进来必须是错误，不能悄悄当成 1/0
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ContractViolation(f"窗口 {wid} 的 byMonthDay 只接受 1–31 的整数，收到 {value!r}")
+        if not 1 <= value <= 31:
+            raise ContractViolation(f"窗口 {wid} 的 byMonthDay 只接受 1–31，收到 {value}")
+        if value in seen:
+            raise ContractViolation(f"窗口 {wid} 的 byMonthDay 有重复日期：{value}（同一月份日只该写一次）")
+        seen.add(value)
+    if raw and w.get("oneOff"):
+        raise ContractViolation(
+            f"窗口 {wid} 的 byMonthDay 不能与 oneOff 同时使用：一次性提醒只活一天，月规则在它身上没有意义"
+        )
+
+
 def _check_window_policy(w: dict[str, Any]) -> None:
-    """提前提醒 / 阶梯策略的形状校验。缺省字段不参与判定，旧配置行为不变。"""
+    """提前提醒 / 阶梯 / 每月固定日的形状校验。缺省字段不参与判定，旧配置行为不变。"""
     wid = w.get("id")
+    _check_month_days(w)
     if w.get("preRemind") is not None:
         parse_duration_minutes(w["preRemind"], field="preRemind", window_id=wid)
     ladder = w.get("ddlLadder")
@@ -819,11 +859,15 @@ def self_check(
     now: datetime,
     first_run: bool = False,
     heartbeat: tuple[datetime | None, datetime | None] | None = None,
+    *,
+    skip_zero_fire: bool = False,
 ) -> list[str]:
     """只报告「任务在跑但可能没送达」的信号，正常时不输出任何东西。
 
     `heartbeat` 用于在 due 内部调用时传入「本次刷新之前」的心跳——否则
     due 刚写下的 attemptAt 会让「从没成功判定」这条检查永远看不到问题。
+    `skip_zero_fire` 只用于预排账本激活轮：那一轮不对外投递，也不该夹带
+    昨天的零触发告知，但心跳/自检告警仍要照常检查。
     """
     probs: list[str] = []
     if heartbeat is None:
@@ -861,11 +905,23 @@ def self_check(
                 )
 
     yesterday = (now.date() - timedelta(days=1)).isoformat()
-    for h in state.get("history", []):
-        if h.get("date") != yesterday:
-            continue
-        if h.get("state") == "missed" and int(h.get("fires", 0)) == 0:
-            probs.append(f"⚠️ 昨天「{h.get('id')}」一次都没响过，当时调度器可能没在跑")
+    # 整窗一次都没响（零触发）是一个独立的终态（#180）：它说明那段时间设备多半在
+    # 休眠，不是「响了没人理」。用户的动作完全不同——前者只需知道一声、不影响今天，
+    # 后者才需要补确认。所以这里只告知一句，不和 missed（响过没确认）混为一谈。
+    zero_fire: list[str] = []
+    if not skip_zero_fire:
+        for h in state.get("history", []):
+            if h.get("date") != yesterday:
+                continue
+            st = str(h.get("state") or "")
+            fires = int(h.get("fires", 0) or 0)
+            # 旧账本没有 never_fired：那时零触发被记成 missed + fires==0，按同义兼容。
+            if st == "never_fired" or (st == "missed" and fires == 0):
+                zero_fire.append(str(h.get("label") or h.get("id") or "?"))
+    if zero_fire:
+        shown = "」「".join(zero_fire[:3])
+        more = "" if len(zero_fire) <= 3 else f"，等 {len(zero_fire)} 个"
+        probs.append(f"⚠️ 昨天「{shown}」那段时间没有响过（可能设备休眠），已记录，不影响今天{more}")
     return probs
 
 
@@ -910,7 +966,7 @@ def emit_alert_once(key: str, line: str, now: datetime) -> bool:
 # ---------------------------------------------------------------- 意图旁路（#83）
 
 # 账本终态：落到这些状态的窗口不会再响，对应意图视为已落地。
-INTENT_FINAL_STATES = frozenset({"acked", "delivered", "cancelled", "missed", "skipped"})
+INTENT_FINAL_STATES = frozenset({"acked", "delivered", "cancelled", "missed", "never_fired", "skipped"})
 
 # 意图种类：``cancel`` = 用户要求取消；``ack`` = 用户回复「知道了」要求确认完成。
 INTENT_KINDS = ("cancel", "ack")
@@ -1206,6 +1262,17 @@ def in_valid_range(w: dict[str, Any], day_iso: str) -> bool:
     return not (vu and day_iso > vu)
 
 
+def month_rule_allows(w: dict[str, Any], d: date) -> bool:
+    """「每月固定日」是否允许这一天（issue #185）。
+
+    省略 byMonthDay / 空数组 = 不限制，一律允许——旧配置走的还是这条，
+    行为与引入该字段前逐字节一致。不在名单里的一个月日只是「今天不生成」，
+    属于合法空日，不是配置错误。
+    """
+    days = w.get("byMonthDay") or []
+    return not days or d.day in [int(x) for x in days]
+
+
 def day_disabled(routine: dict[str, Any], kind: str) -> bool:
     """该日期类型被契约显式禁用（weekendAlarms / holidayAlarms = false）。
 
@@ -1254,6 +1321,21 @@ def _window_bounds(w: dict[str, Any]) -> tuple[time, time]:
         return time(sh, sm), time(eh, em)
     except (KeyError, ValueError, TypeError) as e:
         raise Validation(f"start/end 格式不对（{e}）") from e
+
+
+def one_off_effective_end(w: dict[str, Any], end: datetime) -> datetime:
+    """一次性窗口的**生效**结束点 = `end + ONCE_GRACE_SEC`；其它窗口原样返回 `end`。
+
+    三处判定必须共用这一份口径（issue #173）：`build_windows` 的过期判定、
+    `due` 的「过期转 missed」、`due` 的命中收集。任何一处漏用都会让窄窗口
+    「先被判 missed / skipped，再也没机会命中」，或不宽限的窗口被这条宽限
+    顺手救回。
+
+    宽限只加在结束点、不加在起点：一次性提醒的起点之前不该提前响。
+    """
+    if not w.get("oneOff"):
+        return end
+    return end + timedelta(seconds=ONCE_GRACE_SEC)
 
 
 def _checklist_repeats(w: dict[str, Any]) -> bool:
@@ -1350,8 +1432,15 @@ def build_windows(
     # 显式跳过的日期（推迟产生的）——这一天不响
     skipped = [w for w in ranged if day_iso in (w.get("skipDates") or [])]
     dated = [w for w in ranged if day_iso not in (w.get("skipDates") or [])]
+    # 每月固定日（byMonthDay）：今天不在名单里就不生成这个窗口。
+    # 与有效期同一套降级口径——「今天本来就不该响」是合法空日，不抛错、不告警。
+    # 只有「所有窗口都被月规则挡掉」才是合法空日；只要还有窗口过了月规则、
+    # 只是被 dateTypes 排除，仍按既有的「今天没有任何窗口」报配置问题，别让
+    # 一条月规则把另一条窗口的 dateTypes 写错静默盖住。
+    on_month = [w for w in dated if month_rule_allows(w, d)]
+    month_filtered = bool(dated) and not on_month
     out = []
-    for w in dated:
+    for w in on_month:
         allowed = w.get("dateTypes") or []
         if allowed and kind not in allowed:
             continue
@@ -1396,7 +1485,7 @@ def build_windows(
             exp = expect_fires(t_start, t_end, interval)
             if w.get("expectFires") and int(w["expectFires"]) != exp:
                 raise Validation(f"窗口 {w['id']} 的 expectFires={w['expectFires']} 与算术值 {exp} 不符")
-        expired = now > end
+        expired = now > one_off_effective_end(w, end)
         entry: dict[str, Any] = {
             "id": w["id"],
             "ocid": occurrence_id(w, day_iso),
@@ -1442,6 +1531,10 @@ def build_windows(
         if not dated:
             # 所有窗口都不在有效期内，或都被显式跳过：合法空日，静默。
             return []
+        if month_filtered:
+            # 今天的月日不在 byMonthDay 名单里：合法空日，静默（不是配置错误，
+            # 不能报「今天没有任何窗口」——那会让 1 号之外每天都像坏了一样）。
+            return []
         if skipped:
             # 今天有窗口被显式跳过，其余的又被 dateTypes 排除 → 合法空日
             return []
@@ -1479,7 +1572,7 @@ def expected_today_ids(
         return None
 
 
-TERMINAL = {"acked", "missed", "skipped", "cancelled", "delivered"}
+TERMINAL = {"acked", "missed", "never_fired", "skipped", "cancelled", "delivered"}
 
 
 def _item_id(label: str, explicit: str | None = None) -> str:
@@ -1648,7 +1741,8 @@ def rollover(old: dict[str, Any] | None, today_iso: str) -> list[dict[str, Any]]
         state = w.get("state")
         reason = w.get("missedReason")
         if state in {"pending", "ringing"}:
-            state = "missed"
+            # 整窗一次都没响 → never_fired（#180）；响过但没确认才是 missed。
+            state = "never_fired" if int(w.get("fireCount", 0) or 0) == 0 else "missed"
             reason = reason or "day_rollover"
         hist.append(
             {
@@ -1659,7 +1753,9 @@ def rollover(old: dict[str, Any] | None, today_iso: str) -> list[dict[str, Any]]
                 "state": state,
                 "fires": w.get("fireCount", 0),
                 "ackedAt": w.get("ackedAt"),
-                "missedReason": reason if state in {"missed", "skipped", "cancelled"} else None,
+                "missedReason": reason
+                if state in {"missed", "never_fired", "skipped", "cancelled"}
+                else None,
             }
         )
     # 同 date+id 去重，后写覆盖先写
@@ -1728,6 +1824,14 @@ def simulate_day(routine: dict[str, Any], d: date, paused: dict[str, Any] | None
                 skipped.append({"id": w["id"], "reason": "不在有效期"})
             elif day_iso in (w.get("skipDates") or []):
                 skipped.append({"id": w["id"], "reason": "这一天被推迟（postpone）"})
+            elif not month_rule_allows(w, d):
+                # 与「不在有效期」同一套口径：合法空日，不是配置错误
+                skipped.append(
+                    {
+                        "id": w["id"],
+                        "reason": f"不在每月固定日（not_in_month_rule，byMonthDay={w['byMonthDay']}）",
+                    }
+                )
             elif w.get("dateTypes") and kind not in w["dateTypes"]:
                 skipped.append({"id": w["id"], "reason": f"只在这些日期类型响：{'/'.join(w['dateTypes'])}"})
     windows.sort(key=lambda x: x["start"])
@@ -1963,7 +2067,7 @@ def delivery_summary(day: str) -> dict[str, Any]:
 
 
 def cmd_delivery(args: argparse.Namespace) -> int:
-    day = args.date or datetime.now(_fixed_offset(DEFAULT_OFFSET)).date().isoformat()
+    # 先判「有没有回执」再换算今天：没回执是退出 4，与时刻表读不读得出来无关。
     if not delivery_log().exists():
         print(
             "delivery: 还没有投递回执（state/delivery.log 不存在）——"
@@ -1971,6 +2075,8 @@ def cmd_delivery(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 4
+    # 「今天」跟工作区时区走（#181）：硬编码 +08:00 会让非东八区默认日期错一天。
+    day = args.date or now_for(load_routine()).date().isoformat()
     data = delivery_summary(day)
     if args.json:
         print(json.dumps(data, ensure_ascii=False, indent=2))
@@ -1986,8 +2092,19 @@ def cmd_delivery_record(args: argparse.Namespace) -> int:
     if args.result not in ("ok", "fail"):
         print(f"delivery-record: --result 只能是 ok / fail，收到 {args.result}", file=sys.stderr)
         return 3
-    tz = _fixed_offset(DEFAULT_OFFSET)
-    at = parse_iso(args.at, tz) if args.at else datetime.now(_fixed_offset(DEFAULT_OFFSET))
+    # at 的偏移必须与 due 同源：--at 没带偏移时按工作区时区解释（#181），
+    # 否则回执落在别的日期/偏移上，delivery 与 due 对不上账。
+    # 显式带偏移的 --at 不需要读时刻表：时刻表坏了也必须能记回执，不能因为
+    # 一次配置故障把「已经发出去的消息」记成没发。
+    if args.at:
+        try:
+            at = datetime.fromisoformat(args.at)
+        except ValueError as exc:
+            raise Validation(f"无效的 ISO 8601 时刻：{args.at!r}（{exc}）") from exc
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=resolve_tz(load_routine()))
+    else:
+        at = now_for(load_routine())
     record_delivery(args.window or "-", args.target, args.result, args.error, at)
     print(f"delivery-record: 已记 {at.isoformat()} {args.result}")
     return 0
@@ -2502,7 +2619,12 @@ def cmd_due(args: argparse.Namespace) -> int:
         # 同一问题每天只投一次，不刷屏。
         state = load_state()
         if state is not None:
-            for line in self_check(state, now, heartbeat=(hb_before, hb_attempt_before)):
+            for line in self_check(
+                state,
+                now,
+                heartbeat=(hb_before, hb_attempt_before),
+                skip_zero_fire=getattr(args, "_promoted_now", False),
+            ):
                 emit_alert_once("self:" + line, line, now)
         touch_heartbeat(now, ok=True)  # lastOkAt：判定完整走完（含静默）
     return rc
@@ -2590,6 +2712,20 @@ def _due_eval(
         errors=errors,
     )
     rebuilt = old is None or old.get("planDate") != today
+    # 停摆归档先落在旧账本上：一旦写入冲突，planDate 还没推进，下一 tick 仍会重试，
+    # 错过的窗口不会因同一次 plan 补建而永久失去 host_outage 记录。
+    # 归档写成后提示立即投递——它是已落盘的事实，不该被后续 fire 写入冲突吞掉。
+    if recovery_report.outage and not recovery_report.already_handled:
+        for line in errors:
+            print(f"due: 恢复归档跳过坏窗口（{line}）", file=sys.stderr)
+        try:
+            recovery_line = _apply_recovery(old or {}, routine, now, recovery_report, rebuilt=rebuilt)
+        except Conflict as e:
+            print(f"due: 恢复归档写入冲突（{e}），本次静默，下一 tick 重试", file=sys.stderr)
+            raise _DueConflict() from e
+        if recovery_line:
+            print(recovery_line)
+
     if not state or state.get("planDate") != today:
         # 昨天 06:00 的 plan 会把今天的账本先预排好；跨日第一轮直接激活，
         # 这样 00:xx 的窗口在 06:00 之前就已经存在（issue #75）。
@@ -2600,6 +2736,10 @@ def _due_eval(
             promoted = False
         if promoted:
             state = load_state()
+            # 激活轮只负责把预排账本转正，不是「次日首次对外输出」：这一轮不投递
+            # 当天窗口，也不该顺手把昨天的零触发告知塞进来（#180 回归）。
+            # 标记只活在本次 args 上，下一次 due 会重新判定。
+            vars(args)["_promoted_now"] = True
     if not state or state.get("planDate") != today:
         try:
             rc = cmd_plan(argparse.Namespace(now=now.isoformat(), force=False))
@@ -2629,23 +2769,14 @@ def _due_eval(
     #
     # 但告警先攒着、不立刻投递：状态写入可能冲突，而契约（#4 §11）要求冲突时
     # stdout 必须为空。先喊一嗓子「有事」再发现压根没写进账本，等于对用户撒谎。
-    recovery_line = ""
-    if recovery_report.outage and not recovery_report.already_handled:
-        for line in errors:
-            print(f"due: 恢复归档跳过坏窗口（{line}）", file=sys.stderr)
-        recovery_line = _apply_recovery(state, routine, now, recovery_report, rebuilt=rebuilt)
-
+    # 恢复提示不在这里攒：它对应的归档已经落盘，见上面的即时投递。
     pending: list[tuple[str, str]] = []
 
     def flush_alerts() -> None:
         """状态操作定论之后再投递；冲突路径不调用它（PR #79 复审 1）。"""
-        nonlocal recovery_line
         for key, line in pending:
             emit_alert_once(key, line, now)
         pending.clear()
-        if recovery_line:
-            print(recovery_line)
-            recovery_line = ""
 
     if not pause_covers(load_pause(), now.date()):
         skipped: list[str] = []
@@ -2679,7 +2810,7 @@ def _due_eval(
     # 只认回执，不认文件存在——文件只能证明模型写了，不能证明用户收到了。
     for w in state["windows"]:
         end = datetime.fromisoformat(w["end"])
-        if now > end and w["state"] in {"pending", "ringing"}:
+        if now > one_off_effective_end(w, end) and w["state"] in {"pending", "ringing"}:
             prior = deepcopy(w)
             if w.get("format") == "report-fallback" and brief.report_delivered(now.date()):
                 # 没响过才叫 skipped；已经响过（fireCount>0）的兜底不能因为
@@ -2691,7 +2822,12 @@ def _due_eval(
                     w["state"] = "skipped"
                     w["missedReason"] = "covered_by_receipt"
             else:
-                w["state"] = "missed"
+                # 零触发不走 missed：整窗一次都没响说明那段时间设备可能休眠，
+                # 与「响了没人确认」是两件事，记成 never_fired 单独收口（#180）。
+                if int(w.get("fireCount", 0) or 0) == 0:
+                    w["state"] = "never_fired"
+                else:
+                    w["state"] = "missed"
                 w["missedAt"] = now.isoformat()
                 w["missedReason"] = "window_expired"
             missed_changes.append((w["id"], prior))
@@ -2731,6 +2867,19 @@ def _due_eval(
             print(f"due: 写入冲突（{e}），提前提醒本次静默，下一 tick 重试", file=sys.stderr)
             raise _DueConflict() from e
         _record_history(state, routine, kind=hist_kind, window=pre_hit["id"], note=pre_cand["label"], ts=now)
+        # 同一 tick 里过期转 missed 的窗口已随这次写盘提交：也要留痕，否则回放会
+        # 停在 ringing / pending（与下面普通链路的 PR #110 复审 P2 同一口径）。
+        for wid, prior in missed_changes:
+            after = next((x for x in state["windows"] if x["id"] == wid), None)
+            audit.record(
+                "due-missed",
+                wid,
+                actor=audit.ACTOR_PROGRAM,
+                source="due",
+                old={"window": prior},
+                new=_audit_state_change(state, after),
+                ts=now,
+            )
         audit.record(
             audit_action,
             pre_hit["id"],
@@ -2761,7 +2910,7 @@ def _due_eval(
     hits: list[dict[str, Any]] = []
     for w in state["windows"]:
         start, end = datetime.fromisoformat(w["start"]), datetime.fromisoformat(w["end"])
-        if not (start <= now <= end and w["state"] in {"pending", "ringing"}):
+        if not (start <= now <= one_off_effective_end(w, end) and w["state"] in {"pending", "ringing"}):
             continue
         if w.get("format") == "report-fallback" and brief.report_delivered(now.date()):
             # 没响过才叫 skipped；已经响过（fireCount>0）的兜底不能因为
@@ -2819,7 +2968,7 @@ def _due_eval(
                         new=_audit_state_change(state, after),
                         ts=now,
                     )
-                print("due: 已把过期窗口标为 missed", file=sys.stderr)
+                print("due: 已把过期窗口标记为 missed / never_fired", file=sys.stderr)
             except Conflict as e:
                 # 契约（issue #4 §11）：due 冲突保持静默，诊断走 stderr，
                 # 下一次 due 重试即可。攒着的告警也不投递——没写成的事不提。
@@ -2970,6 +3119,19 @@ def cmd_ack(args: argparse.Namespace) -> int:
             return 0
 
     snooze_min = getattr(args, "snooze", None)
+    if snooze_min is None:
+        # 用户原话若含改期短语，确定性解析成同日 snooze 分钟数（不走 LLM）：
+        # 没识别出意图 → 普通 ack；识别出但跨日/无法解析 → 明确拒绝，不静默。
+        # 显式 --snooze N 始终优先，PR #114 既有行为逐字节不变。
+        # 惰性 import：tick 判定链路不得加载前端翻译层 / NLU。
+        import rtc_reschedule
+
+        reply = rtc_reschedule.parse_reply(getattr(args, "text", None), now, tz)
+        if reply.intent:
+            if reply.minutes is None:
+                print(f"ack: {reply.reason}", file=sys.stderr)
+                return 3
+            snooze_min = reply.minutes
     if snooze_min is not None and snooze_min <= 0:
         print(f"ack: --snooze 必须是正整数分钟，收到 {snooze_min}", file=sys.stderr)
         return 3
@@ -2984,7 +3146,7 @@ def cmd_ack(args: argparse.Namespace) -> int:
                 continue
         else:
             same_day = state.get("planDate") == now.date().isoformat()
-            if not (start <= now <= grace_end or (w["state"] == "missed" and same_day)):
+            if not (start <= now <= grace_end or (w["state"] in {"missed", "never_fired"} and same_day)):
                 continue
         if w["state"] in {"acked", "delivered"}:
             # snooze 重复回调：已收口的目标窗口仍要能被幂等命中，不二次平移
@@ -3005,7 +3167,7 @@ def cmd_ack(args: argparse.Namespace) -> int:
         print(f"ack: {hit['id']} 已生效，未重复平移", file=sys.stderr)
         return 0
 
-    if hit["state"] not in {"pending", "ringing", "missed"}:
+    if hit["state"] not in {"pending", "ringing", "missed", "never_fired"}:
         print(f"ack: {hit['id']} 当前状态 {hit['state']}，不改写", file=sys.stderr)
         return 4
 
@@ -3030,6 +3192,11 @@ def cmd_ack(args: argparse.Namespace) -> int:
         hit["snoozeMinutes"] = int(hit.get("snoozeMinutes") or 0) + snooze_min
         hit["snoozeStep"] = snooze_min
         hit["snoozedAt"] = now.isoformat()
+        # 推迟即承诺「至少再响一次」（#174）：fireCount 保留不清零，若它已耗尽
+        # 旧预算，due 会以「已达上限」跳过新槽，窗口一路静默到 missed——那是假成功。
+        # 所以本次被接受的 snooze 把预算抬到 fireCount+1；没耗尽时不动它。
+        # 幂等的重复回调在上面已提前返回，不会借这条路径反复抬高预算。
+        hit["expectFires"] = max(int(hit.get("expectFires") or 1), int(hit.get("fireCount") or 0) + 1)
 
     if snooze_min is not None:
         # 推迟不是“确认完成”：新时刻仍要再响一次，所以回到 pending；
@@ -3928,6 +4095,30 @@ def _parse_hhmm(value: str, what: str) -> time | None:
         return None
 
 
+def _parse_by_month_day(values: list[str]) -> tuple[list[int], str | None]:
+    """把 `--by-month-day` 的多次取值 / 逗号写法统一成排序去重的 int 数组。
+
+    `--by-month-day 1 --by-month-day 15` 与 `--by-month-day 1,15` 等价；
+    全角逗号也认（用户从聊天里复制过来常常是「1，15」）。
+    解析完为空 = 用户显式说「不限制」，返回空数组，由调用方按未设置处理。
+    返回 `(数组, 错误说明)`；错误说明非 None 时数组为空、调用方应退 3。
+    """
+    days: set[int] = set()
+    for raw in values:
+        for token in str(raw).replace("，", ",").split(","):
+            token = token.strip()
+            if not token:
+                continue
+            try:
+                n = int(token)
+            except ValueError:
+                return [], f"--by-month-day 只接受 1–31 的整数，收到 {token!r}"
+            if not 1 <= n <= 31:
+                return [], f"--by-month-day 只接受 1–31 的日期，收到 {n}"
+            days.add(n)
+    return sorted(days), None
+
+
 def cmd_add_window(args: argparse.Namespace) -> int:
     """新增或更新一个周期窗口；写入走 digest 守卫 + 统一印章。
 
@@ -3999,6 +4190,24 @@ def cmd_add_window(args: argparse.Namespace) -> int:
         w["validUntil"] = args.valid_until
     if getattr(args, "oneoff", False):
         w["oneOff"] = True
+    # 每月固定日（#185）：`--by-month-day 1` = 每月 1 号；与有效期/日期类型叠加。
+    # 与一次性提醒互斥——一次性的身份就是「那一天」，月规则在它身上没有意义。
+    if getattr(args, "by_month_day", None) is not None:
+        month_days, why = _parse_by_month_day(args.by_month_day)
+        if why:
+            print(f"add-window: {why}", file=sys.stderr)
+            return 3
+        if month_days and (w.get("oneOff") or getattr(args, "oneoff", False)):
+            print("add-window: --by-month-day 不能配 --oneoff（一次性窗口只活一天）", file=sys.stderr)
+            return 3
+        if month_days and getattr(args, "date", None) is not None:
+            print("add-window: --by-month-day 不能配 --date（--date 只服务 --oneoff）", file=sys.stderr)
+            return 3
+        if month_days:
+            w["byMonthDay"] = month_days
+        else:
+            # 空值 = 显式取消月规则（--update 时把旧字段清掉，否则它永远生效）
+            w.pop("byMonthDay", None)
     # 「明天 9 点提醒我」这种一句话诉求：--oneoff + --date 就是它的最短写法。
     # 日期只能落到 validFrom/validUntil，绝不能混进 --start（那是 #80 的现场事故）。
     if getattr(args, "date", None) is not None:
@@ -4132,7 +4341,13 @@ def cmd_add_window(args: argparse.Namespace) -> int:
     )
     print(
         f"add-window: {args.id} 已写入（{w['start']}–{w['end']}，每 {interval} 分钟，"
-        f"共 {computed} 次）；下次 plan 生效",
+        f"共 {computed} 次）"
+        + (
+            "；只在每月 " + "、".join(str(x) for x in w["byMonthDay"]) + " 号生效"
+            if w.get("byMonthDay")
+            else ""
+        )
+        + "；下次 plan 生效",
         file=sys.stderr,
     )
     return 0
@@ -4841,7 +5056,7 @@ def main(argv: list[str] | None = None) -> int:
     stp.set_defaults(func=cmd_tasks_prep)
 
     sdl = sub.add_parser("delivery", help="查投递回执：某天到底发出去没有")
-    sdl.add_argument("--date", help="YYYY-MM-DD（默认今天）")
+    sdl.add_argument("--date", help="YYYY-MM-DD（默认工作区时区的今天）")
     sdl.add_argument("--json", action="store_true")
     sdl.set_defaults(func=cmd_delivery)
 
@@ -4850,12 +5065,15 @@ def main(argv: list[str] | None = None) -> int:
     sdr.add_argument("--target", required=True, help="投到哪个渠道 / 设备")
     sdr.add_argument("--result", required=True, help="ok / fail")
     sdr.add_argument("--error", help="失败原因，一行话")
-    sdr.add_argument("--at", help="投递时刻 ISO（默认现在）")
+    sdr.add_argument("--at", help="投递时刻 ISO（默认现在；没带偏移时按工作区时区解释）")
     sdr.set_defaults(func=cmd_delivery_record)
 
     sa = sub.add_parser("ack")
     sa.add_argument("--window")
-    sa.add_argument("--text")
+    sa.add_argument(
+        "--text",
+        help="用户原话；含「推迟半小时」等改期短语时自动识别为同日 snooze（显式 --snooze 优先）",
+    )
     sa.add_argument("--now")
     sa.add_argument("--date", help="只结束 YYYY-MM-DD 这一天的窗口（外部回调必填）")
     sa.add_argument("--source", choices=["external"], help="来源；外部平台适配器用 external")
@@ -5000,6 +5218,14 @@ def main(argv: list[str] | None = None) -> int:
     saw.add_argument("--valid-from", dest="valid_from", help="生效日期 YYYY-MM-DD")
     saw.add_argument("--valid-until", dest="valid_until", help="失效日期 YYYY-MM-DD")
     saw.add_argument(
+        "--by-month-day",
+        "--byMonthDay",
+        dest="by_month_day",
+        action="append",
+        metavar="N",
+        help="每月固定日 1–31（可重复或逗号分隔，如 1 或 1,15）；与 --oneoff/--date 互斥",
+    )
+    saw.add_argument(
         "--oneoff",
         action="store_true",
         help="一次性窗口：当天只响一次（expectFires 固定 1）",
@@ -5112,7 +5338,7 @@ def main(argv: list[str] | None = None) -> int:
 
     sb = sub.add_parser("backup", help="把档案压成 zip 写到其他本地盘（每日 plan 会自动跑一次）")
     sb.add_argument("--to", action="append", help="目标目录，可重复；不写则自动挑非源盘")
-    sb.add_argument("--keep", type=int, default=0, help="每个盘保留几份（默认取配置，30）")
+    sb.add_argument("--keep", type=int, default=0, help="每个盘保留几份（默认取配置，14）")
     sb.set_defaults(func=archive.cmd_backup)
 
     sg = sub.add_parser("gitarchive", help="把档案按天提交进私人 git 仓库并推送（GitHub/Gitee/自建都行）")
