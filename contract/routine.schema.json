@@ -23,6 +23,10 @@
       "pattern": "^[+-][0-9]{2}:[0-9]{2}$",
       "description": "旧格式固定 UTC 偏移（如 {{TZ_OFFSET}}），仅作缺 timezone 时的兼容回退；不跟随夏令时。"
     },
+    "timezoneSource": {
+      "enum": ["detected", "manual", "default"],
+      "description": "这个时区是谁定的：detected=采用本机探测值；manual=用户手动选的（与探测不同时 status 会标「手动设定」）；default=探测失败后用了默认建议。安装器写入，仅供排查。"
+    },
     "dateTypes": {
       "type": "object",
       "description": "日期类型判定规则。holidayOverrides 优先级最高。",

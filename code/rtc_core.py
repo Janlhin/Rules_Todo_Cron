@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import hashlib
+import importlib.metadata
 import json
 import os
 import re
@@ -127,6 +128,15 @@ def _load_zoneinfo(name: str) -> ZoneInfo | None:
         return None
 
 
+def zone_loadable(name: str) -> bool:
+    """这台机器上能不能加载这个 IANA 名（缺 tzdata、名字非法都算不能）。
+
+    「能写进配置」不等于「能算对」：装完才发现加载不了，就该当场说，
+    而不是让它退成固定偏移后只在别处留一条 NOTICE。
+    """
+    return bool(name) and _load_zoneinfo(name) is not None
+
+
 def resolve_tz(routine: dict[str, Any]) -> tzinfo:
     """解析时刻表运行时区：优先 IANA 名，回退旧固定偏移。
 
@@ -161,6 +171,48 @@ def now_for(routine: dict[str, Any]) -> datetime:
 def zone_label(routine: dict[str, Any]) -> str:
     """写进状态/快照的时区标识：优先 IANA 名，旧配置退回偏移字符串。"""
     return str(routine.get("timezone") or routine.get("tzOffset") or DEFAULT_TZ_NAME)
+
+
+# 少数时区给一个人读的名字；没登记的就用 IANA 名，不猜。
+_ZONE_FRIENDLY = {"Asia/Shanghai": "北京时间"}
+
+
+def utc_offset_text(at: datetime) -> str:
+    """``+0800`` → ``+08:00``；给人读的偏移一律带冒号。"""
+    raw = at.strftime("%z")
+    return f"{raw[:3]}:{raw[3:]}" if len(raw) == 5 else raw
+
+
+def zone_badge(routine: dict[str, Any], at: datetime) -> str:
+    """统一的时区标注，形如 ``北京时间 UTC+08:00``。
+
+    四处人类可读输出（``status`` / ``now`` / ``status --context`` / 导出提示）
+    都调它，同一时刻自然得到同一个字符串——各自拼一份迟早会各说各话。
+    用户手动选过时区时追加「手动设定」，方便排查「为什么和本机不一样」。
+    """
+    name = zone_label(routine)
+    off = utc_offset_text(at)
+    base = f"{_ZONE_FRIENDLY.get(name, name)} UTC{off}" if "/" in name else f"固定偏移 UTC{off}"
+    if str(routine.get("timezoneSource") or "") == "manual":
+        return base + "（手动设定）"
+    return base
+
+
+def tzdata_version() -> str | None:
+    """本机 IANA 时区库版本（``tzdata`` 包）。用系统库时返回 None。
+
+    tzdb 的版本决定历史换算对不对（例：中国 1986–1991 年实行过夏令时），
+    所以 status 要把装的是哪一版打出来，而不是只说「能加载」。
+    """
+    try:
+        return importlib.metadata.version("tzdata")
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+
+def tzdata_label() -> str:
+    version = tzdata_version()
+    return f"tzdata {version}" if version else "tzdata 未安装（用系统时区库）"
 
 
 def set_workspace(path: Path) -> None:

@@ -213,6 +213,144 @@ class TestInstallRun(unittest.TestCase):
         )
 
 
+class TestTimezoneInit(unittest.TestCase):
+    """#177：初始化时探测本机时区、请用户确认、校验 tzdata。
+
+    口径：探测是建议、确认是权力；探测失败不静默套 +08:00；非交互安装不能挂住
+    CI / 宿主；落盘只写 IANA 名（`tzOffset` 只作旧格式兼容）。
+    """
+
+    def setUp(self):
+        # 安装器默认会挑 D:/E: 当备份盘；单测里必须隔离，不能往真实盘写。
+        self._drive_patch = mock.patch.object(install, "backup_targets_for", return_value=[])
+        self._drive_patch.start()
+        self.addCleanup(self._drive_patch.stop)
+
+    def _choose(self, **kw):
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            result, error = install.choose_timezone(**kw)
+        return result, error, out.getvalue() + err.getvalue()
+
+    def test_detect_prefers_tz_env(self):
+        with mock.patch.dict(os.environ, {"TZ": "America/New_York"}):
+            name, source = install.detect_timezone()
+        self.assertEqual(name, "America/New_York")
+        self.assertIn("TZ", source)
+
+    def test_detect_failure_returns_no_name_and_says_so(self):
+        """容器 / 读不到系统时区时：不猜 IANA 名，说明里带当前偏移供人判断。"""
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("TZ", None)
+            with mock.patch.object(install, "_iana_from_system", return_value=(None, "")):
+                name, note = install.detect_timezone()
+        self.assertIsNone(name, "探测不到时不能假装知道 IANA 名")
+        self.assertIn("偏移", note)
+
+    def test_enter_accepts_detected_value(self):
+        result, error, out = self._choose(
+            detected=("Asia/Tokyo", "测试来源"), allow_prompt=True, prompt=lambda _: ""
+        )
+        self.assertIsNone(error, error)
+        assert result is not None
+        self.assertEqual(result["timezone"], "Asia/Tokyo")
+        self.assertEqual(result["source"], "detected")
+        self.assertIn("Asia/Tokyo", out, "确认提示里必须打印探测值")
+
+    def test_user_choice_overrides_detection_and_is_marked_manual(self):
+        result, error, _ = self._choose(
+            detected=("Asia/Tokyo", "测试来源"), allow_prompt=True, prompt=lambda _: "America/New_York"
+        )
+        self.assertIsNone(error, error)
+        assert result is not None
+        self.assertEqual(result["timezone"], "America/New_York")
+        self.assertEqual(result["source"], "manual", "用户选择与探测不同的必须标手动设定")
+        self.assertEqual(result["tzOffset"], "-05:00", "tzOffset 要按所选时区算，供旧格式回退")
+
+    def test_non_interactive_uses_detected_without_asking(self):
+        def boom(_prompt: str) -> str:
+            raise AssertionError("非交互安装不许提问——会把 CI / 宿主挂住")
+
+        result, error, _ = self._choose(detected=("Asia/Tokyo", "测试来源"), allow_prompt=False, prompt=boom)
+        self.assertIsNone(error, error)
+        assert result is not None
+        self.assertEqual(result["timezone"], "Asia/Tokyo")
+        self.assertEqual(result["source"], "detected")
+
+    def test_non_interactive_without_detection_uses_default_but_flags_it(self):
+        result, error, _ = self._choose(detected=(None, "读不到"), allow_prompt=False)
+        self.assertIsNone(error, error)
+        assert result is not None
+        self.assertEqual(result["timezone"], install.DEFAULT_TZ)
+        self.assertEqual(result["source"], "default")
+        self.assertEqual(result["note"], "读不到")
+
+    def test_explicit_timezone_wins(self):
+        result, error, _ = self._choose(
+            explicit="America/New_York", detected=("Asia/Shanghai", "测试来源"), allow_prompt=True
+        )
+        self.assertIsNone(error, error)
+        assert result is not None
+        self.assertEqual(result["timezone"], "America/New_York")
+        self.assertEqual(result["source"], "manual")
+
+    def _run(self, base: Path, **over):
+        fields = {
+            "workspace": str(base / "ws"),
+            "harness_scripts_dir": str(base / "scripts"),
+            "harness_skills_dir": str(base / "skills"),
+            "code_src": None,
+            "tz_offset": None,
+            "dry_run": False,
+            "setup_cron": False,
+            "no_ics": True,
+            "no_git": True,
+        }
+        fields.update(over)
+        args = Namespace(**fields)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = install.run(args)
+        return rc, out.getvalue() + err.getvalue()
+
+    def test_run_writes_iana_name_and_source(self):
+        base = Path(tempfile.mkdtemp(prefix="rtc-tzinit-"))
+        rc, out = self._run(base, timezone="America/New_York", yes=True)
+        self.assertEqual(rc, 0, out)
+        data = json.loads((base / "ws" / "rules" / "routines.json").read_text(encoding="utf-8"))
+        self.assertEqual(data["timezone"], "America/New_York")
+        self.assertEqual(data["timezoneSource"], "manual")
+        self.assertRegex(data["tzOffset"], r"^[+-]\d{2}:\d{2}$", "旧格式字段要继续写，便于回退")
+
+    def test_run_rejects_unknown_iana_before_writing(self):
+        base = Path(tempfile.mkdtemp(prefix="rtc-tzbad-"))
+        rc, out = self._run(base, timezone="Mars/Olympus", yes=True)
+        self.assertEqual(rc, 4, out)
+        self.assertIn("Mars/Olympus", out)
+        self.assertFalse((base / "ws").exists(), "非法时区不该留下半装的工作区")
+
+    def test_missing_tzdata_refuses_to_install(self):
+        """缺 tzdata 时宁可装不上：带病安装等于全程静默走固定偏移（#177 核心）。"""
+        base = Path(tempfile.mkdtemp(prefix="rtc-notz-"))
+
+        def no_zone(_name: str) -> object:
+            raise install.ZoneInfoNotFoundError("no tzdata")
+
+        with mock.patch.object(install, "ZoneInfo", side_effect=no_zone):
+            rc, out = self._run(base, yes=True)
+        self.assertNotEqual(rc, 0, "缺 tzdata 必须拒绝继续")
+        self.assertIn("pip install tzdata", out)
+        self.assertFalse((base / "ws").exists(), "拒绝继续时不该写工作区")
+
+    def test_dry_run_does_not_write(self):
+        base = Path(tempfile.mkdtemp(prefix="rtc-tzdry-"))
+        rc, out = self._run(base, dry_run=True)
+        self.assertEqual(rc, 0, out)
+        self.assertFalse((base / "ws").exists(), "--dry-run 不该写任何文件")
+        self.assertIn("时区", out, "--dry-run 也要把选定/探测到的时区打出来")
+
+
 class TestScaffoldWorkspace(unittest.TestCase):
     """装完就得是一个「能跑」的工作区，而不是让用户面对空白模板。"""
 

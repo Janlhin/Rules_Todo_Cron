@@ -603,7 +603,7 @@ def now_context(args: argparse.Namespace) -> int:
             f"[RTC 时间] {now.isoformat()} 周{_WEEKDAY_CN[now.weekday()]}",
             f"planDate={plan_date or '无账本'}{'（已过期）' if stale else ''}",
             f"planKind={kind}",
-            f"时区 {core.zone_label(routine)}",
+            f"时区 {core.zone_badge(routine, now)}",
         ]
     )
     print(head)
@@ -621,13 +621,33 @@ def now_context(args: argparse.Namespace) -> int:
     return 0
 
 
+def _zone_lines(routine: dict[str, Any], badge: str) -> None:
+    """status 的两行时区事实：标注什么时区、装的是哪一版 tzdb。
+
+    版本必须显示：tzdb 决定历史换算（含 1986–1991 中国夏令时），
+    只说「能加载」不解决问题。名加载不了时当场降级说明，不留给 NOTICE 吞掉。
+    """
+    print(f"  时区  {badge}")
+    print(f"  {core.tzdata_label()}")
+    name = str(routine.get("timezone") or "")
+    if name and not core.zone_loadable(name):
+        offset = str(routine.get("tzOffset") or core.DEFAULT_OFFSET)
+        print(
+            f"  ⚠ 时区 {name} 加载不了（缺 tzdata 或名字非法），已按固定偏移 {offset} 运行；"
+            "装 tzdata 后重跑 plan"
+        )
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     if getattr(args, "context", False):
         return now_context(args)
     routine = core.load_routine()
     state = core.load_state()
     rtc_now = rtc_now_warning()
+    now = core.now_for(routine)
+    badge = core.zone_badge(routine, now)
     if not state:
+        _zone_lines(routine, badge)
         print("尚无计划。先跑：python rtc.py plan")
         if rtc_now:
             print(f"  ⚠ {rtc_now}")
@@ -649,7 +669,6 @@ def cmd_status(args: argparse.Namespace) -> int:
     backup = _backup_status()
     paused = core.load_pause()
     delivery = core.delivery_summary(state["planDate"])
-    now = core.now_for(routine)
     ledger_date = state["planDate"]
     ledger_stale = ledger_date != now.date().isoformat()
     missing: list[str] = []
@@ -660,8 +679,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     stuck = core.pending_intents(state, now.date().isoformat())
     stuck_ids = [it["window"] for it in stuck]
     if args.json:
-        # rtc_now_warning 只在 RTC_NOW 真存在时出现：正常运行时 status 的 JSON 与以前
-        # 逐字节一致（既有消费者不受影响），出问题时才多一个字段。
+        # 告警只在 RTC_NOW 真存在时出现；时区字段始终随状态一起给出。
         payload = {
             "planDate": state["planDate"],
             "ledger_date": ledger_date,
@@ -673,6 +691,9 @@ def cmd_status(args: argparse.Namespace) -> int:
             "backup": backup,
             "paused": paused,
             "delivery": delivery,
+            "timezone": core.zone_label(routine),
+            "timezone_badge": badge,
+            "tzdata": core.tzdata_version(),
             "windows": rows,
         }
         if rtc_now:
@@ -680,6 +701,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
     print(f"{state['planDate']}  {state['planKind']}  rev={state['rev']}")
+    _zone_lines(routine, badge)
     if rtc_now:
         print(f"  ⚠ {rtc_now}")
     if ledger_stale:
@@ -810,10 +832,12 @@ def cmd_now(args: argparse.Namespace) -> int:
     stale = bool(plan_date) and plan_date != day.isoformat()
     nxt = None if stale or not plan_available else _next_pending(state, now, tz)
     tz_key = getattr(tz, "key", None)
+    badge = core.zone_badge(routine, now)
     tz_info = {
         "name": core.zone_label(routine),
         "kind": "iana" if tz_key else "fixed_offset",
         "utcOffset": _utc_offset(now),
+        "badge": badge,
     }
     payload = {
         "now": now.isoformat(),
@@ -822,6 +846,7 @@ def cmd_now(args: argparse.Namespace) -> int:
         "weekday": "周" + "一二三四五六日"[day.weekday()],
         "dateKind": kind,
         "timezone": tz_info,
+        "tzdata": core.tzdata_version(),
         "workspace": str(core.WORKSPACE),
         "plan": {
             "available": plan_available,
@@ -837,7 +862,8 @@ def cmd_now(args: argparse.Namespace) -> int:
         return 0
     print(f"{day.isoformat()} {payload['time']} {tz_info['utcOffset']}  {payload['weekday']}")
     tz_how = "IANA，夏令时自动跟随" if tz_key else "固定偏移（没有 IANA 名）"
-    print(f"时区  {tz_info['name']}（{tz_how}）")
+    print(f"时区  {badge} · {tz_how}")
+    print(f"tzdata  {core.tzdata_label()}")
     print(f"工作区  {core.WORKSPACE}")
     kind_cn = _KIND_CN.get(kind, kind)
     if not plan_available:
@@ -928,7 +954,7 @@ def _timetable_summary(routine: dict[str, Any]) -> dict[str, Any]:
 def render_brief(routine: dict[str, Any], state: dict[str, Any] | None, now: datetime) -> list[str]:
     """一页行程：现在在响什么、有没有欠着没结的、接下来是什么、今天的账。"""
     weekday = "一二三四五六日"[now.weekday()]
-    head = f"今日行程（{now.strftime('%m-%d')} 周{weekday}）"
+    head = f"今日行程（{now.strftime('%m-%d')} 周{weekday} · {core.zone_badge(routine, now)}）"
     alert = (
         []
         if _recurring_count(routine)

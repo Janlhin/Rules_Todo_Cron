@@ -428,6 +428,15 @@ def _event_year(event: dict[str, Any]) -> int:
     return datetime.fromisoformat(str(event["start"])).year
 
 
+def _export_zone_hint() -> str:
+    """导出提示里的时区标注；时刻表读不出来也不能让导出失败（只读命令）。"""
+    try:
+        routine = core.load_routine(read_only=True)
+    except core.Validation:
+        routine = {}
+    return core.zone_badge(routine, core.now_for(routine))
+
+
 def cmd_export(args: argparse.Namespace) -> int:
     """把事件导出为 RFC 5545 `.ics`；序列化 / 折行 / 转义 / 跨年分组全部走 P2 层。
 
@@ -452,7 +461,7 @@ def cmd_export(args: argparse.Namespace) -> int:
         year = min(_event_year(ev) for ev in evs)
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(ics.render_calendar(evs, year=year), encoding="utf-8", newline="")
-        print(f"已导出 {out}", file=sys.stderr)
+        print(f"已导出 {out}（时区 {_export_zone_hint()}）", file=sys.stderr)
         return 0
 
     tmp = Path(tempfile.mkdtemp(prefix="rtc-export-"))
@@ -461,7 +470,7 @@ def cmd_export(args: argparse.Namespace) -> int:
         out.mkdir(parents=True, exist_ok=True)
         for src in written:
             shutil.copyfile(src, out / src.name)
-        print(f"已导出 {len(written)} 个年份文件到 {out}", file=sys.stderr)
+        print(f"已导出 {len(written)} 个年份文件到 {out}（时区 {_export_zone_hint()}）", file=sys.stderr)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     return 0

@@ -585,6 +585,15 @@ class TestExport(_WorkspaceCase):
         self.assertTrue(any(line.startswith(" ") for line in lines), "长行应按 75 octet 折行")
 
 
+def _status_compat(out: str) -> str:
+    """status --json 的旧字段兼容视图：#177 允许新增 timezone_badge / tzdata。"""
+    data = json.loads(out)
+    data.pop("timezone", None)
+    data.pop("timezone_badge", None)
+    data.pop("tzdata", None)
+    return json.dumps(data, ensure_ascii=False, sort_keys=True, indent=2)
+
+
 def _capture_five(ws: Path) -> dict[str, dict[str, str]]:
     commands: dict[str, list[str]] = {
         "status": [sys.executable, str(RTC), "--workspace", str(ws), "status", "--json"],
@@ -596,7 +605,8 @@ def _capture_five(ws: Path) -> dict[str, dict[str, str]]:
     snap: dict[str, dict[str, str]] = {}
     for name, cmd in commands.items():
         rc, out, err = _run(cmd)
-        snap[name] = {"rc": str(rc), "stdout": _sha(out), "stderr": _sha(err)}
+        payload = _status_compat(out) if name == "status" else out
+        snap[name] = {"rc": str(rc), "stdout": _sha(payload), "stderr": _sha(err)}
     return snap
 
 
@@ -670,7 +680,8 @@ class TestOldCommandsByteIdentical(unittest.TestCase):
             base_snap: dict[str, dict[str, str]] = {}
             for name, cmd in commands_base.items():
                 rc, out, err = _run(cmd)
-                base_snap[name] = {"rc": str(rc), "stdout": _sha(out), "stderr": _sha(err)}
+                payload = _status_compat(out) if name == "status" else out
+                base_snap[name] = {"rc": str(rc), "stdout": _sha(payload), "stderr": _sha(err)}
 
             mine_snap = _capture_five(ws_mine)
             for name in base_snap:
