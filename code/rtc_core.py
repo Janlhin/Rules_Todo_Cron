@@ -263,9 +263,10 @@ def _exclusive_file_lock(path: Path) -> Iterator[None]:
     acquired = False
     try:
         while True:
-            fd = os.open(str(lock), os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0), 0o600)
-            os.set_inheritable(fd, False)
+            fd = None
             try:
+                fd = os.open(str(lock), os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0), 0o600)
+                os.set_inheritable(fd, False)
                 if os.name == "nt":
                     import msvcrt
 
@@ -280,8 +281,12 @@ def _exclusive_file_lock(path: Path) -> Iterator[None]:
                     posix = cast(Any, fcntl)
                     posix.flock(fd, posix.LOCK_EX | posix.LOCK_NB)
             except OSError as ex:
-                os.close(fd)
-                fd = None
+                # Windows 上别的进程持锁时 os.open(O_RDWR) 也可能撞 sharing
+                # violation（PermissionError/EACCES），与 locking 失败一样要重试，
+                # 否则会冒泡到审计边界被吞掉，导致并发追加少一条。
+                if fd is not None:
+                    os.close(fd)
+                    fd = None
                 if ex.errno not in (errno.EACCES, errno.EAGAIN):
                     raise
                 if _time.monotonic() >= deadline:
