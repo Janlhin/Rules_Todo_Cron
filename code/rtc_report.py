@@ -14,11 +14,15 @@
 
 用法（宿主 cron 的 --script 直接调用，不带参数）：
     python rtc_report.py --workspace <dir> [--date YYYY-MM-DD]
+
+调试/回放时可用环境变量 RTC_NOW 覆盖「现在」（与 rtc_plan.py / rtc_due.py 同口径，
+仅本地手工测试用）；`--date` 显式给出时优先于 RTC_NOW。
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -108,11 +112,16 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.date:
+            # 显式 --date 优先于 RTC_NOW：回放指定日期时不该被环境变量改写。
             day = date.fromisoformat(args.date)
         else:
             # 早报按工作区时区算「今天」，不能跟着宿主机系统时区跑。
             routine = core.load_routine(read_only=True)
-            day = datetime.now(core.resolve_tz(routine)).date()
+            tz = core.resolve_tz(routine)
+            # RTC_NOW 与 plan / due 同一个解析口径：带偏移就照它，不带就按工作区时区解释。
+            raw_now = os.environ.get("RTC_NOW")
+            now = core.parse_iso(raw_now, tz) if raw_now else datetime.now(tz)
+            day = now.date()
     except ValueError:
         print(f"rtc_report: 日期看不懂：{args.date}（要 YYYY-MM-DD）", file=sys.stderr)
         return 3

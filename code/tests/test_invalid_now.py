@@ -73,6 +73,23 @@ class TestInvalidNow(RtcCase):
                 self.assertIn("校验失败", result.stderr)
                 self.assertNotIn("Traceback", result.stderr)
 
+    def test_invalid_rtc_now_report_wrapper(self):
+        """rtc_report 与 plan / due 同口径：非法 RTC_NOW 退 3，且不抛栈（#181）。"""
+        repo = Path(__file__).resolve().parents[2]
+        for bad in ("abc", "2026-13-99T99:99", "2026-12-05T09:00:00+99:00"):
+            with self.subTest(bad=bad):
+                result = subprocess.run(
+                    [sys.executable, str(repo / "code" / "rtc_report.py"), "--workspace", str(self.ws)],
+                    env=dict(os.environ, RTC_NOW=bad, PYTHONIOENCODING="utf-8"),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                )
+                self.assertEqual(result.returncode, 3, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertIn("rtc_report:", result.stderr)
+
     def test_valid_parse_semantics(self):
         tz = timezone(timedelta(hours=8))
         for value in ["2026-12-05T09:00:00+08:00", "2026-12-05T09:00:00", "2026-12-05T01:00:00Z"]:

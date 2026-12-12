@@ -15,10 +15,11 @@
   5. （可选 --smoke）注入一条两分钟后的一次性提醒，轮询确认它真的触发了。
 
 用法：
-  python install.py --workspace C:/path/to/rtc-workspace [--smoke] [--smoke-wait SEC]
-                   [--with-host] [--harness-scripts-dir DIR] [--harness-skills-dir DIR]
-                   [--skills-category NAME] [--code-src DIR] [--tz-offset "+08:00"]
-                   [--dry-run] [--force] [--setup-cron] [--no-ics] [--no-git]
+  python install.py --workspace C:/path/to/rtc-workspace [--smoke] [--smoke-wait SEC] [--with-host]
+                   [--harness-scripts-dir DIR] [--harness-skills-dir DIR] [--skills-category NAME]
+                   [--code-src DIR] [--timezone Asia/Shanghai | --tz-offset "+08:00"]
+                   [--yes] [--dry-run] [--force] [--setup-cron] [--no-ics] [--no-git]
+                   [--with-evening-report] [--with-followup]
 
 说明：
   - 本脚本只用标准库，跨平台。
@@ -27,8 +28,17 @@
     只本地提交，不会假装推送；要异地备份再往 rules/backup.json 的 git.remotes 里加地址。
   - --no-ics / --no-git 可显式关掉对应默认层。
   - --dry-run 只打印将要做什么，不写任何文件。
+  - 装完写 <workspace>/state/installed.json（version / tzdata / installedAt / harness），
+    回滚时按它比对到当时的版本，不靠记忆；重复安装幂等覆盖，写失败只告警不挡安装。
+  - 时区：不给 --timezone 时先探测本机（TZ 环境变量 → /etc/localtime → /etc/timezone
+    → Windows 注册表），在真人终端里打印探测值并请用户确认一次，回车即采用；
+    --yes（别名 --non-interactive）直接采用探测值、绝不提问，供 CI / 宿主调用。
+    探测不到 IANA 名时不静默套 +08:00：显式提示并给出默认建议。落盘前校验
+    ZoneInfo 可加载；缺 tzdata 一律拒绝继续（`pip install tzdata` 后重跑）。
   - --setup-cron 会尝试调用 "hermes cron create"；需要网关在跑且已配对渠道，
-    默认不执行（只打印命令供手动运行）。
+    默认不执行（只打印命令供手动运行）。它只执行基础三条，可选汇报 job 永远只打印。
+  - --with-evening-report / --with-followup 只让本脚本额外打印可选汇报 job 的
+    模板命令，默认关闭、不擅自建 cron；早晚回执 / 兜底各一套，判定链路始终零模型。
   - --smoke 需要宿主的定时器在跑（Hermes 即网关 + 两条 cron）。超时不等于装坏，
     只是"提醒响了没"这件事无法在本次安装里被证实。
 """
@@ -38,6 +48,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import copy
+import importlib
 import json
 import os
 import re
@@ -45,21 +56,40 @@ import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from datetime import datetime, timedelta
+from importlib import metadata
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 DEFAULT_TZ = "Asia/Shanghai"
 DEFAULT_OFFSET = "+08:00"
 SMOKE_LABEL = "【安装自检】链路测试"
 SMOKE_LEAD_MIN = 2  # 自检提醒定在「现在 + 2 分钟」
-SMOKE_WINDOW_MIN = 4  # 窗口宽 4 分钟：无论当前是第几分钟，都必然覆盖到一个 5 分钟刻度
+SMOKE_WINDOW_MIN = 5  # 窗口宽 5 分钟（= 一个 tick，rtc_once 的最小宽度）：必然覆盖到一个 5 分钟刻度
 SMOKE_DEFAULT_WAIT = 330
+
+# 安装留痕：装完写了什么版本、有没有 IANA 时区库、什么时候装的、装在哪个宿主。
+# 回滚时按这份文件比对，不靠记忆（issue #183 ⑥）。
+INSTALL_MANIFEST_REL = "state/installed.json"
+BACKUP_KEEP_DEFAULT = 14  # 每个备份盘留最近 14 份（约半月冷备）
+
+# 宿主 cron / 桌面应用拉起的进程 PATH 常常比用户 shell 干净，git 按这些绝对路径兜底。
+_GIT_FALLBACKS = (
+    r"C:\Program Files\Git\cmd\git.exe",
+    r"C:\Program Files (x86)\Git\cmd\git.exe",
+    r"C:\Program Files\Git\bin\git.exe",
+    "/usr/bin/git",
+    "/usr/local/bin/git",
+    "/opt/homebrew/bin/git",
+)
 
 DEFAULT_ROUTINE = {
     "version": 1,
     "timezone": DEFAULT_TZ,
     "tzOffset": DEFAULT_OFFSET,
+    "timezoneSource": "default",
     "dateTypes": {
         "workday": [1, 2, 3, 4, 5],
         "weekend": [0, 6],
@@ -132,8 +162,264 @@ ERRORS_HEADER = """# errors.md — 出过什么错
 ```
 YYYY-MM-DD HH:MM  场景 → 后果 → 下次怎么做
 ```
-
 """
+
+
+# ---------------------------------------------------------------- 时区探测与确认
+#
+# 时区是初始化的一次性事实：装的时候就问清楚、写死 IANA 名，之后每条记录
+# 都按它算。判定原则是「探测是建议，确认是权力」——探测结果只作默认值，
+# 用户的选择永远优先；探测不出来时也绝不静默套用 +08:00。
+
+
+# Windows 时区名 → IANA 名。只是启发式映射（注册表里读不到 IANA 名），
+# 所以它永远只是「建议默认」，落盘前还要过 ZoneInfo 校验、并由用户确认。
+WINDOWS_ZONE_TO_IANA = {
+    "China Standard Time": "Asia/Shanghai",
+    "Taipei Standard Time": "Asia/Taipei",
+    "Tokyo Standard Time": "Asia/Tokyo",
+    "Korea Standard Time": "Asia/Seoul",
+    "Singapore Standard Time": "Asia/Singapore",
+    "India Standard Time": "Asia/Kolkata",
+    "W. Europe Standard Time": "Europe/Berlin",
+    "GMT Standard Time": "Europe/London",
+    "Eastern Standard Time": "America/New_York",
+    "Central Standard Time": "America/Chicago",
+    "Pacific Standard Time": "America/Los_Angeles",
+    "AUS Eastern Standard Time": "Australia/Sydney",
+}
+
+
+# Windows 的 time.tzname 在中文系统上是「中国标准时间」这类本地化名字；
+# 注册表读不到时再拿它兜一层。映射不全也无所谓——探测只是建议，用户确认才算数。
+TZNAME_TO_IANA = {
+    "China Standard Time": "Asia/Shanghai",
+    "中国标准时间": "Asia/Shanghai",
+    "Taipei Standard Time": "Asia/Taipei",
+    "台北標準時間": "Asia/Taipei",
+    "Tokyo Standard Time": "Asia/Tokyo",
+    "日本標準時": "Asia/Tokyo",
+    "Korea Standard Time": "Asia/Seoul",
+    "대한민국 표준시": "Asia/Seoul",
+    "Singapore Standard Time": "Asia/Singapore",
+    "新加坡标准时间": "Asia/Singapore",
+    "India Standard Time": "Asia/Kolkata",
+    "印度标准时间": "Asia/Kolkata",
+    "GMT Standard Time": "Europe/London",
+    "Greenwich Mean Time": "Europe/London",
+    "W. Europe Standard Time": "Europe/Berlin",
+    "中欧标准时间": "Europe/Berlin",
+    "Eastern Standard Time": "America/New_York",
+    "美国东部标准时间": "America/New_York",
+    "Pacific Standard Time": "America/Los_Angeles",
+    "美国太平洋标准时间": "America/Los_Angeles",
+}
+
+
+def load_zone(name: str) -> ZoneInfo | None:
+    """能不能在这台机器上加载这个 IANA 名（缺 tzdata / 名字非法都返回 None）。"""
+    if not name:
+        return None
+    try:
+        return ZoneInfo(name)
+    except (ZoneInfoNotFoundError, KeyError, ValueError, OSError):
+        return None
+
+
+def format_offset(at: datetime) -> str:
+    """``+0800`` → ``+08:00``：给人读、也给旧 ``tzOffset`` 兼容格式用。"""
+    raw = at.strftime("%z")
+    return f"{raw[:3]}:{raw[3:]}" if len(raw) == 5 else DEFAULT_OFFSET
+
+
+def local_offset() -> str:
+    """本机当前固定偏移（探测不到 IANA 名时的最后依据）。"""
+    return format_offset(datetime.now().astimezone())
+
+
+def offset_for(name: str) -> str:
+    """按 IANA 名算出此刻的偏移；名字不可加载时回退到本机偏移。"""
+    zone = load_zone(name)
+    return format_offset(datetime.now(zone)) if zone is not None else local_offset()
+
+
+def _windows_zone_key() -> str | None:
+    try:
+        winreg = cast(Any, importlib.import_module("winreg"))
+    except ImportError:  # 非 Windows（或裁剪过的解释器）
+        return None
+    try:
+        path = r"SYSTEM\CurrentControlSet\TimeZoneInformation"
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path) as key:
+            value, _ = winreg.QueryValueEx(key, "TimeZoneKeyName")
+    except OSError:
+        return None
+    return str(value) if value else None
+
+
+def _iana_from_system() -> tuple[str | None, str]:
+    """从系统里读 IANA 名。返回 (名字, 来源说明)；读不到返回 (None, "")。"""
+    # POSIX 主流发行版：/etc/localtime 是指向 .../zoneinfo/<IANA 名> 的链接
+    target = os.path.realpath("/etc/localtime")
+    idx = target.find("zoneinfo")
+    if idx >= 0:
+        cand = target[idx + len("zoneinfo") :].lstrip("/\\").replace("\\", "/")
+        if load_zone(cand) is not None:
+            return cand, "/etc/localtime"
+    # Debian / Alpine 一类：/etc/timezone 里直接写着名字
+    try:
+        text = Path("/etc/timezone").read_text(encoding="utf-8").strip().splitlines()
+    except (OSError, UnicodeDecodeError):
+        text = []
+    if text and load_zone(text[0]) is not None:
+        return text[0], "/etc/timezone"
+    # Windows：注册表只有微软自己的时区名，靠静态映射表翻成 IANA
+    if os.name == "nt":
+        key = _windows_zone_key()
+        iana = WINDOWS_ZONE_TO_IANA.get(key or "")
+        if iana and load_zone(iana) is not None:
+            return iana, f"Windows 时区 {key}"
+        tzname = time.tzname[0] if time.tzname else ""
+        iana = TZNAME_TO_IANA.get(tzname)
+        if iana and load_zone(iana) is not None:
+            return iana, f"Windows 本地时区名 {tzname}"
+    return None, ""
+
+
+def detect_timezone() -> tuple[str | None, str]:
+    """探测本机时区，返回 (IANA 名或 None, 人读说明)。
+
+    顺序即优先级：``TZ`` 环境变量（CI / 容器里的显式意图）→ 系统时区源
+    （``/etc/localtime``、``/etc/timezone``、Windows 注册表）。都没有时
+    **不猜 IANA 名**，只把本机固定偏移作为建议写进说明，交给用户确认。
+    """
+    env = os.environ.get("TZ", "").strip()
+    if env and load_zone(env) is not None:
+        return env, "TZ 环境变量"
+    name, source = _iana_from_system()
+    if name:
+        return name, source
+    return None, f"本机读不到 IANA 名（当前固定偏移 {local_offset()}）"
+
+
+def ensure_tzdata() -> str | None:
+    """落盘前先证明这台机器真能算时区；不能就拒绝继续。
+
+    以前这里只记一条 NOTICE：装完一切「正常」，实际全程退成固定偏移，
+    夏令时 / 跨时区 / 历史回溯全失效，而用户看不到任何报错。宁可装不上。
+    """
+    try:
+        ZoneInfo("Asia/Shanghai")
+    except (ZoneInfoNotFoundError, KeyError, ValueError, OSError):
+        return (
+            "本机没有可用的 IANA 时区库（ZoneInfo('Asia/Shanghai') 加载失败）。"
+            "安装器拒绝继续：否则所有时间会静默退成固定偏移。"
+            "先执行 `pip install tzdata` 再重跑。"
+        )
+    return None
+
+
+def _normalized_offset(offset: str | None) -> str | None:
+    """校验旧格式偏移；非法返回 None（由调用方决定回退）。"""
+    if not offset:
+        return None
+    match = re.fullmatch(r"([+-])(\d{2}):(\d{2})", str(offset))
+    if not match:
+        return None
+    hour, minute = int(match.group(2)), int(match.group(3))
+    if hour > 14 or minute > 59 or (hour == 14 and minute):
+        return None
+    return str(offset)
+
+
+def choose_timezone(
+    *,
+    explicit: str | None = None,
+    tz_offset: str | None = None,
+    allow_prompt: bool = False,
+    prompt: Callable[[str], str] | None = None,
+    detected: tuple[str | None, str] | None = None,
+    attempts: int = 3,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """定下这次安装的时区。返回 (结果, 错误说明)。
+
+    结果里的 ``source`` 决定用户看到什么：``detected``（采用探测值）、
+    ``manual``（用户选的、且与探测不同）、``default``（探测失败，用了默认建议）。
+    只有 ``manual`` 会写进 ``timezoneSource``，让 ``status`` 标「手动设定」。
+    """
+    det_name, det_note = detected if detected is not None else detect_timezone()
+    fixed = _normalized_offset(tz_offset)
+
+    if explicit:
+        name = explicit.strip()
+        if load_zone(name) is None:
+            return None, (
+                f"--timezone 不是可加载的 IANA 名：{explicit!r}。"
+                f"例：Asia/Shanghai；若本机缺 tzdata 先 `pip install tzdata`"
+            )
+        source = "detected" if det_name == name else "manual"
+        return {
+            "timezone": name,
+            "tzOffset": fixed or offset_for(name),
+            "source": source,
+            "note": det_note if det_name else "本机探测不到 IANA 名",
+            "detected": det_name,
+        }, None
+
+    if not allow_prompt:
+        if det_name:
+            return {
+                "timezone": det_name,
+                "tzOffset": fixed or offset_for(det_name),
+                "source": "detected",
+                "note": det_note,
+                "detected": det_name,
+            }, None
+        return {
+            "timezone": DEFAULT_TZ,
+            "tzOffset": fixed or local_offset(),
+            "source": "default",
+            "note": det_note,
+            "detected": None,
+        }, None
+
+    ask = prompt or input
+    default_name = det_name or DEFAULT_TZ
+    default_off = offset_for(default_name)
+    if det_name:
+        print(f"[install] 探测到的时区：{default_name}（UTC{default_off}），来源 {det_note}")
+    else:
+        print(f"[install] ⚠ 无法确定时区：{det_note}；建议默认 {default_name}（UTC{default_off}）")
+    print(f"[install] 确认一下：回车采用 {default_name}，或直接输入 IANA 名（如 America/New_York）")
+    name = ""
+    source = "default"
+    for _ in range(attempts):
+        try:
+            answer = ask(f"[install] 时区 [{default_name}]：").strip()
+        except EOFError:
+            answer = ""
+        if not answer:
+            name = default_name
+            source = "detected" if det_name else "default"
+            break
+        if load_zone(answer) is not None:
+            name = answer
+            source = "detected" if det_name == answer else "manual"
+            break
+        print(
+            f"[install] {answer!r} 不是可加载的 IANA 名，再给一次机会（回车用 {default_name}）",
+            file=sys.stderr,
+        )
+    else:
+        return None, f"时区输入多次无效：请用 --timezone 指定 IANA 名（本机可加载的默认 {DEFAULT_TZ}）"
+    note = f"探测值 {det_name or '无'}；你选了 {name}" if source == "manual" else det_note
+    return {
+        "timezone": name,
+        "tzOffset": fixed or offset_for(name),
+        "source": source,
+        "note": note,
+        "detected": det_name,
+    }, None
 
 
 def default_scripts_dir() -> Path:
@@ -254,9 +540,22 @@ def install_skills(
     return installed
 
 
-def default_routine() -> dict[str, Any]:
-    """开箱默认时刻表。**不是空白模板**——装完就能响，用户第一分钟能看到效果。"""
-    return copy.deepcopy(DEFAULT_ROUTINE)
+def default_routine(
+    timezone: str = DEFAULT_TZ,
+    tz_offset: str = DEFAULT_OFFSET,
+    timezone_source: str = "default",
+) -> dict[str, Any]:
+    """开箱默认时刻表。**不是空白模板**——装完就能响，用户第一分钟能看到效果。
+
+    时区三项由安装器定下：``timezone`` 写 IANA 名（#91 起数据模型只认它），
+    ``tzOffset`` 保留给旧读路径兼容，``timezoneSource`` 记录它是探测来的、
+    用户手选的、还是探测失败后的默认建议——用户手选的要能一眼看出来。
+    """
+    routine = copy.deepcopy(DEFAULT_ROUTINE)
+    routine["timezone"] = timezone
+    routine["tzOffset"] = tz_offset
+    routine["timezoneSource"] = timezone_source
+    return routine
 
 
 def _write_text(path: Path, text: str) -> None:
@@ -264,6 +563,85 @@ def _write_text(path: Path, text: str) -> None:
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(text, encoding="utf-8")
     os.replace(tmp, path)
+
+
+# ---------------------------------------------------------------- 安装留痕
+
+
+def _git_exe() -> str:
+    found = shutil.which("git")
+    if found:
+        return found
+    for cand in _GIT_FALLBACKS:
+        if Path(cand).is_file():
+            return cand
+    return "git"
+
+
+def repo_version(repo: Path) -> str | None:
+    """安装版本：优先 git commit sha，其次已安装包版本，都没有就 null（不猜）。
+
+    只取可复现来源——回滚时要能拿这个值精确 checkout 回安装当时的状态。
+    """
+    git = _git_exe()
+    try:
+        proc = _run_quiet([git, "-C", str(repo), "rev-parse", "HEAD"])
+    except OSError:
+        proc = None
+    sha = ((proc.stdout if proc else "") or "").strip()
+    if proc is not None and proc.returncode == 0 and len(sha) == 40:
+        return sha
+    try:
+        return metadata.version("rtc-kit")
+    except metadata.PackageNotFoundError:
+        return None
+
+
+def tzdata_version() -> str | None:
+    """IANA 时区库版本；Windows 上没装 tzdata 时为 null（走系统库，属正常）。"""
+    try:
+        return metadata.version("tzdata")
+    except metadata.PackageNotFoundError:
+        return None
+
+
+def detect_harness(scripts_dir: Path | None) -> str:
+    """从脚本落点认宿主：hermes / workbuddy / generic。"""
+    text = str(scripts_dir or "").lower()
+    if "hermes" in text:
+        return "hermes"
+    if "workbuddy" in text:
+        return "workbuddy"
+    return "generic"
+
+
+def install_manifest(scripts_dir: Path, repo: Path, harness: str | None = None) -> dict[str, Any]:
+    """本次安装的留痕内容（纯函数，便于测试）。"""
+    return {
+        "version": repo_version(repo),
+        "tzdata": tzdata_version(),
+        "installedAt": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "harness": harness or detect_harness(scripts_dir),
+    }
+
+
+def write_install_manifest(workspace: Path, manifest: dict[str, Any], dry_run: bool) -> Path | None:
+    """写 ``<workspace>/state/installed.json``：重复安装幂等覆盖，写失败不挡安装。"""
+    path = workspace / INSTALL_MANIFEST_REL
+    body = json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"
+    if dry_run:
+        print(f"[install] 将写入安装留痕 {path}：{json.dumps(manifest, ensure_ascii=False)}")
+        return None
+    try:
+        _write_text(path, body)
+    except OSError as e:
+        print(f"[install] 安装留痕写入失败（不影响安装本身）：{e}", file=sys.stderr)
+        return None
+    print(
+        f"[install] 安装留痕：{path}（version={manifest.get('version') or '未知'}，"
+        f"tzdata={manifest.get('tzdata') or '系统库'}）"
+    )
+    return path
 
 
 def backup_targets_for(workspace: Path) -> list[str]:
@@ -303,7 +681,7 @@ def backup_config_for(workspace: Path, no_git: bool = False) -> dict[str, Any]:
         "targets": targets,
         "cloud": None,  # 可选异地层：云盘挂载目录，填了才启用
         "nas": None,  # 可选异地层：NAS 挂载目录，填了才启用
-        "keep": 30,
+        "keep": BACKUP_KEEP_DEFAULT,
         "zipEveryDays": 7,  # Git 每天记变更；完整 zip 默认每周一份冷备
     }
     git = None if no_git else default_git_config(targets)
@@ -316,7 +694,8 @@ def ensure_backup_defaults(workspace: Path, dry_run: bool, no_git: bool = False)
     """给已存在的 backup.json 补默认层，不覆盖用户已经写过的值。
 
     老安装器生成的配置没有 `git` 段；重装时如果只「跳过已存在」，Git 层永远
-    不会自动打开。这里只补缺失键，用户写过的 targets / remotes / keep 一律不动。
+    不会自动打开。这里只补缺失键，用户写过的 targets / remotes / keep 一律不动
+    （缺 `keep` 时补 14；已写成 30 的是用户值，要改只能 `--force` 重写配置）。
     """
     path = workspace / "rules" / "backup.json"
     if not path.is_file():
@@ -333,7 +712,7 @@ def ensure_backup_defaults(workspace: Path, dry_run: bool, no_git: bool = False)
         data["targets"] = backup_targets_for(workspace)
         added.append("targets")
     if "keep" not in data:
-        data["keep"] = 30
+        data["keep"] = BACKUP_KEEP_DEFAULT
         added.append("keep")
     if "zipEveryDays" not in data:
         data["zipEveryDays"] = 7
@@ -381,6 +760,9 @@ def scaffold_workspace(
     dry_run: bool,
     force: bool = False,
     no_git: bool = False,
+    timezone: str = DEFAULT_TZ,
+    tz_offset: str = DEFAULT_OFFSET,
+    timezone_source: str = "default",
 ) -> dict[str, str]:
     """搭工作区骨架。已存在的**用户文件**一律不覆盖（除非 force）。
 
@@ -390,7 +772,10 @@ def scaffold_workspace(
     作息与承诺，重装一次把它们清空，等于把用户的日程丢了——比装不上更糟。
     """
     files = {
-        "rules/routines.json": json.dumps(default_routine(), ensure_ascii=False, indent=2) + "\n",
+        "rules/routines.json": json.dumps(
+            default_routine(timezone, tz_offset, timezone_source), ensure_ascii=False, indent=2
+        )
+        + "\n",
         "rules/backup.json": json.dumps(backup_config_for(workspace, no_git), ensure_ascii=False, indent=2)
         + "\n",
         "errors.md": ERRORS_HEADER,
@@ -563,6 +948,61 @@ def register_host_project(workspace: Path, dry_run: bool, name: str = "rtc") -> 
     return 0
 
 
+def optional_cron_templates(args: argparse.Namespace) -> list[str]:
+    """可选汇报 job 的打印模板（只返回文本，永远不执行）。
+
+    默认两条都关闭：不显式加开关就只返回一条提示，不动现有三条 cron。
+    早晚各用一套回执 / 兜底窗口，互不覆盖；互斥规则按份各自二选一，但
+    `plan` 当前是全局校验，所以早晚必须统一模式（推荐都用 report-fallback）。
+    """
+    evening = bool(getattr(args, "with_evening_report", False))
+    followup = bool(getattr(args, "with_followup", False))
+    tz = getattr(args, "tz_offset", DEFAULT_OFFSET)
+
+    if not evening and not followup:
+        return ["  默认两条都关闭：加 --with-evening-report / --with-followup 才打印模板。"]
+
+    lines: list[str] = []
+    if evening:
+        cmd_evening = (
+            f'hermes cron create "0 21 * * *" --name rtc-report-evening '
+            f"--script rtc_report.py --skill alarm-clock "
+            f"--deliver <target> --failure-deliver <target> "
+            f"--catch-up off --timezone {tz}"
+        )
+        lines.extend(
+            [
+                "  —— 晚报（可选，21:00 agent cron + 21:10 兜底）——",
+                f"  {cmd_evening}",
+                "  兜底窗口：时刻表配 21:10 的 `brief-evening-fallback`（format: report-fallback）；"
+                "与早报 09:10 的 `brief-morning-fallback` 是两套独立窗口 / 回执，互不覆盖。",
+                "  晚报投完记 `delivery-record --window report-evening --result ok`；"
+                "没回执 21:10 用静态汇报补发。",
+                "  互斥（早晚各自一套）：每份汇报只能在 report（due 直接出稿）与 "
+                "report-fallback（模型写 + 回执兜底）里二选一；"
+                "plan 当前做全局校验，早晚必须统一选同一种（推荐都用 report-fallback），否则拒绝。",
+            ]
+        )
+    if followup:
+        cmd_followup = (
+            f'hermes cron create "0 17 * * 5" --name rtc-followup '
+            f"--script rtc_report.py --skill alarm-clock "
+            f"--deliver <target> --failure-deliver <target> "
+            f"--catch-up off --timezone {tz}"
+        )
+        lines.extend(
+            [
+                "  —— 跟进催办（可选，每周五 17:00；也可复用周一 rtc-plan 的周报，不加 cron）——",
+                f"  {cmd_followup}",
+                "  素材：tasks.md 的 Today 未完成 + 账本 missed / 未确认；"
+                "投完记 `delivery-record --window followup --result ok`。",
+                "  复用方案：什么都不加——周一 06:00 的 rtc-plan 已带 📊 上周（…）周报。",
+            ]
+        )
+    lines.append("  这些命令只打印、不执行：和上面三条一样由你手动在网关里跑；判定链路始终零模型。")
+    return lines
+
+
 def run(args: argparse.Namespace) -> int:
     repo = Path(__file__).resolve().parent
     code_src = Path(args.code_src) if args.code_src else (repo / "code")
@@ -575,23 +1015,51 @@ def run(args: argparse.Namespace) -> int:
     no_git = bool(getattr(args, "no_git", False))
 
     # --tz-offset 会拼进 shell 命令；只接受 +HH:MM / -HH:MM，避免命令注入。
-    tz_match = re.fullmatch(r"([+-])(\d{2}):(\d{2})", str(args.tz_offset))
-    if tz_match:
-        tz_hour, tz_minute = int(tz_match.group(2)), int(tz_match.group(3))
-    else:
-        tz_hour = tz_minute = -1
-    if not tz_match or tz_hour > 14 or tz_minute > 59 or (tz_hour == 14 and tz_minute):
+    tz_offset_arg = getattr(args, "tz_offset", None)
+    if tz_offset_arg is not None and _normalized_offset(str(tz_offset_arg)) is None:
         print(
-            f"[install] --tz-offset 应为 +HH:MM 或 -HH:MM（最大 ±14:00），收到 {args.tz_offset!r}",
+            f"[install] --tz-offset 应为 +HH:MM 或 -HH:MM（最大 ±14:00），收到 {tz_offset_arg!r}",
             file=sys.stderr,
         )
         return 3
+
+    # 时区库不可用就直接拒绝：带病装出来的工作区，时间全是错的且没人知道。
+    blocked = ensure_tzdata()
+    if blocked:
+        print(f"[install] {blocked}", file=sys.stderr)
+        return 4
 
     print(f"[install] repo          = {repo}")
     print(f"[install] code_src       = {code_src}")
     print(f"[install] scripts_dir    = {scripts_dir}")
     print(f"[install] skills_dir     = {skills_dir}")
     print(f"[install] workspace      = {workspace}")
+
+    # 时区：探测给建议，--timezone 显式优先，交互时问一次（--yes 跳过）。
+    # --dry-run 从不提问：验收脚本常在真人终端里跑，停下来问时区会把它挂住。
+    choice, tz_err = choose_timezone(
+        explicit=getattr(args, "timezone", None),
+        tz_offset=str(tz_offset_arg) if isinstance(tz_offset_arg, str) else None,
+        allow_prompt=bool(getattr(args, "interactive", False))
+        and not bool(getattr(args, "yes", False))
+        and not dry_run,
+    )
+    if choice is None:
+        print(f"[install] {tz_err}", file=sys.stderr)
+        return 4
+    tz_name = str(choice["timezone"])
+    tz_off = str(choice["tzOffset"])
+    tz_source = str(choice["source"])
+    source_cn = {"detected": "自动探测", "manual": "手动设定", "default": "默认建议（未能探测）"}
+    print(f"[install] 时区          = {tz_name}（UTC{tz_off}，{source_cn.get(tz_source, tz_source)}）")
+    if tz_source != "default" and choice.get("note"):
+        print(f"[install] 探测来源：{choice['note']}")
+    if tz_source == "default":
+        print(
+            f"[install] ⚠ {choice.get('note') or '无法确定本机时区'}：先按默认建议 {tz_name} 安装；"
+            "要别的时区用 --timezone <IANA 名>，改完重跑一次 plan",
+            file=sys.stderr,
+        )
 
     if dry_run:
         print("[install] --dry-run：以下动作不会真正写入")
@@ -629,7 +1097,9 @@ def run(args: argparse.Namespace) -> int:
 
     # 3/5 工作区骨架
     print("\n[install] 3/5 搭工作区骨架")
-    scaffold = scaffold_workspace(repo, scripts_dir, workspace, dry_run, force, no_git)
+    scaffold = scaffold_workspace(
+        repo, scripts_dir, workspace, dry_run, force, no_git, tz_name, tz_off, tz_source
+    )
     for rel in ("rules/routines.json", "rules/backup.json", "AGENTS.md", "tasks.md", "errors.md"):
         state = scaffold.get(rel, "?")
         label = {
@@ -656,8 +1126,12 @@ def run(args: argparse.Namespace) -> int:
                 pass
         tgts = cfg.get("targets") or []
         every = cfg.get("zipEveryDays", 7)
+        keep_n = cfg.get("keep") or BACKUP_KEEP_DEFAULT
         if tgts:
-            print(f"[install] 本地 zip 冷备目标：{'、'.join(tgts)}（每 {every} 天一份，每个盘留最近 30 份）")
+            print(
+                f"[install] 本地 zip 冷备目标：{'、'.join(tgts)}"
+                f"（每 {every} 天一份，每个盘留最近 {keep_n} 份）"
+            )
         else:
             print(
                 "[install] 未找到第二块本地盘：本地 zip 暂不启用。"
@@ -692,6 +1166,9 @@ def run(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
 
+    # 安装留痕：回滚按 state/installed.json 比对，不靠记忆
+    write_install_manifest(workspace, install_manifest(scripts_dir, repo), dry_run)
+
     # 4/5 宿主登记（可选）
     if getattr(args, "with_host", False):
         print("\n[install] 4/5 登记宿主项目")
@@ -719,18 +1196,18 @@ def run(args: argparse.Namespace) -> int:
     cmd_plan = (
         f'hermes cron create "0 6 * * *" --name rtc-plan --no-agent '
         f"--script rtc_plan.py --deliver <target> --failure-deliver <target> "
-        f"--catch-up on --timezone {args.tz_offset}"
+        f"--catch-up on --timezone {tz_name}"
     )
     cmd_due = (
         f'hermes cron create "*/5 * * * *" --name rtc-due --no-agent '
         f"--script rtc_due.py --deliver <target> --failure-deliver <target> "
-        f"--catch-up off --timezone {args.tz_offset}"
+        f"--catch-up off --timezone {tz_name}"
     )
     cmd_report = (
         f'hermes cron create "0 9 * * *" --name rtc-report '
         f"--script rtc_report.py --skill alarm-clock "
         f"--deliver <target> --failure-deliver <target> "
-        f"--catch-up off --timezone {args.tz_offset}"
+        f"--catch-up off --timezone {tz_name}"
     )
     print(f"  {cmd_plan}")
     print(f"  {cmd_due}")
@@ -742,6 +1219,9 @@ def run(args: argparse.Namespace) -> int:
         "09:00 模型写完并投递后记一条 `delivery-record --window report --result ok`；"
         "有回执兜底静默，没回执就补发（有文件发文件正文，没文件发静态汇报）。"
     )
+    print("\n[install] 可选汇报 job（默认关闭；只打印模板，不擅自建 cron）：")
+    for line in optional_cron_templates(args):
+        print(line)
 
     if getattr(args, "setup_cron", False) and not dry_run:
         for cmd in (cmd_plan, cmd_due, cmd_report):
@@ -779,7 +1259,23 @@ def main() -> int:
         help="技能写在 skills/<类别>/<技能>/ 下的类别名；宿主按父目录识别，默认 rtc；传空串则平铺",
     )
     ap.add_argument("--code-src", default=None, help="源码 code/ 目录（默认脚本所在仓库的 code/）")
-    ap.add_argument("--tz-offset", default=DEFAULT_OFFSET, help="工作区时区偏移，默认 +08:00")
+    ap.add_argument(
+        "--timezone",
+        default=None,
+        help="IANA 时区名（如 Asia/Shanghai）；不给就探测本机时区并请你确认",
+    )
+    ap.add_argument(
+        "--tz-offset",
+        default=None,
+        help="旧格式固定偏移 +HH:MM（仅作 tzOffset 兼容字段；默认按所选时区算）",
+    )
+    ap.add_argument(
+        "--yes",
+        "--non-interactive",
+        dest="yes",
+        action="store_true",
+        help="不问时区：直接采用探测值（探测不到则采用默认建议），CI / 宿主里用",
+    )
     ap.add_argument("--dry-run", action="store_true", help="只打印，不写文件")
     ap.add_argument("--force", action="store_true", help="覆盖已存在的工作区文件（会丢用户数据，慎用）")
     ap.add_argument("--no-ics", action="store_true", help="不默认迁移 calendar/*.ics（只保留旧账本）")
@@ -793,7 +1289,20 @@ def main() -> int:
         help=f"自检最多等多少秒（默认 {SMOKE_DEFAULT_WAIT}）",
     )
     ap.add_argument("--setup-cron", action="store_true", help="尝试执行 hermes cron create（需网关在跑）")
-    return run(ap.parse_args())
+    ap.add_argument(
+        "--with-evening-report",
+        action="store_true",
+        help="额外打印 21:00 晚报 job 模板（默认关闭，只打印不建 cron）",
+    )
+    ap.add_argument(
+        "--with-followup",
+        action="store_true",
+        help="额外打印周五 17:00 跟进催办 job 模板（默认关闭，只打印不建 cron）",
+    )
+    args = ap.parse_args()
+    # 交互提问只在真人终端里发生：管道 / CI / 宿主调用一律不阻塞。
+    args.interactive = sys.stdin.isatty()
+    return run(args)
 
 
 if __name__ == "__main__":

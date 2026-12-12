@@ -347,12 +347,12 @@ D:\RTC-Backup\Hermes_RTC_Backup\     # Git 主账本（根目录每天 commit）
 | `state/archive/` | 一次性归档（如模型写的 issues 快照），不进每日备份 |
 
 **多久一次、留几份**：Git 每天提交一次（同一天重复跑只补真实变化）；完整 zip 默认每
-7 天一份，每个盘留最近 30 份。单份大小随 `history.db` / `audit.jsonl` 增长，不再是固定几十 KB。
+7 天一份，每个盘留最近 14 份（issue #183 ⑤）。单份大小随 `history.db` / `audit.jsonl` 增长，不再是固定几十 KB。
 
 **想改目标盘、保留天数或 zip 间隔**，写一份 `rules/backup.json`：
 
 ```json
-{"targets": ["D:\\RTC-Backup", "E:\\RTC-Backup"], "keep": 30, "zipEveryDays": 7}
+{"targets": ["D:\\RTC-Backup", "E:\\RTC-Backup"], "keep": 14, "zipEveryDays": 7}
 ```
 
 `zipEveryDays` 设成 `0` 表示不要自动 zip，只保留手动 `backup`；设成 `1` 就退回每天一份。
@@ -413,7 +413,7 @@ zip 只防「盘坏」，不防「机器没了 / 换电脑」。Git 主账本把
 ```json
 {
   "targets": ["D:\\RTC-Backup", "E:\\RTC-Backup"],
-  "keep": 30,
+  "keep": 14,
   "zipEveryDays": 7,
   "git": {
     "dir": "D:\\RTC-Backup\\Hermes_RTC_Backup",
@@ -558,7 +558,7 @@ copy tasks.md tasks.bad.md
 copy state\backups\tasks.20261117-153829.md tasks.md
 ```
 
-底稿份数按 `rules/backup.json` 的 `keep` 滚动（默认 30），最旧的先删；
+底稿份数按 `rules/backup.json` 的 `keep` 滚动（默认 14），最旧的先删；
 它们同时进每日 zip 和 git 归档，所以「上周某天」的版本也能找回来。
 
 
