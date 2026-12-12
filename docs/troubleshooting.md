@@ -188,7 +188,7 @@ hermes project list
 | 有项目但 `primary` 不是你的工作区 | 绑错地方了 | `hermes project set-primary <项目> "<WORKSPACE_DIR>"` |
 | 项目对、仍答错 | 模型没读 `AGENTS.md` 的行程区块 | 见下一节 |
 
-**为什么模板会骗人：** 仓库里 `rules/routines.example.md` 是**说明书**（11 KB，
+**为什么模板会骗人：** 仓库里 `rules/routines.example.md` 是**说明书**（约 18.9 KiB，
 带各种提醒类型的写法），不是运行配置。真配置只有一份：`rules/routines.json`。
 模型读到前者会非常自信地宣布"你什么都没配"——这句话本身没有任何依据。
 
@@ -333,7 +333,7 @@ D:\RTC-Backup\Hermes_RTC_Backup\     # Git 主账本（根目录每天 commit）
 **单独跑 `code/metrics.mjs` 时的两个坑**：
 
 1. **必须带 `--state <工作区>/state`**。脚本默认只认自己所在目录，裸跑会去找 `<代码目录>/alarms.json`，找不到就打印「metrics 失败：找不到 …」并结束。
-2. **失败时退出码仍是 0**——消息走 stdout。所以判断它有没有成功，要看输出里有没有「失败」，不能看 `$LASTEXITCODE`。日常不用它：`plan` 已经内置同步，且那条路径有测试覆盖。
+2. **失败时退出码是 1**（成功为 0）——失败消息走 stderr（`console.error`），stdout 只有正常输出。判断它有没有成功，看 `$LASTEXITCODE` 最稳；只抓 stdout 的调用方看不到「失败」那行。日常不用它：`plan` 已经内置同步，且那条路径有测试覆盖。
 
 **哪些东西不会进备份**（`BACKUP_FILES` 是显式白名单，不是「打包整个目录」）：
 

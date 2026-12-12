@@ -20,9 +20,9 @@
 
 - **日期**：2026-11-16
 - **决策**：Python 侧统一用 `ruff`（Lint + 格式）与 `mypy`（类型），测试沿用 `unittest` + `coverage.py`。
-- **背景**：仓库此前没有任何静态检查，缺陷只能靠 149 条行为测试与人工 review；`code/rtc.py` 已 2721 行，类型漂移无从拦截。
+- **背景**：仓库此前没有任何静态检查，缺陷只能靠 149 条行为测试（2026-11-16 快照，`3357457` 树上实测）与人工 review；`code/rtc.py` 已 2721 行，类型漂移无从拦截。
 - **被采纳**：`ruff format` + `ruff check`（规则集 `E,F,W,I,B,UP,SIM`）+ `mypy`（在 `pyproject.toml` 配置）。两者都在 `scripts/verify.ps1` 与 CI 中执行。
-- **被否决**：① 引入 `black` + `isort` + `flake8` 三件套——三套配置、三套规则，冲突时会被互相豁免；② 迁移到 `pytest`——149 条用例全为 `unittest` 风格，迁移属机械性大改，与本轮「先建门禁」目标无关，单独提案再做。
+- **被否决**：① 引入 `black` + `isort` + `flake8` 三件套——三套配置、三套规则，冲突时会被互相豁免；② 迁移到 `pytest`——149 条用例（同上快照）全为 `unittest` 风格，迁移属机械性大改，与本轮「先建门禁」目标无关，单独提案再做。
 - **影响**：`pyproject.toml`、CI、`scripts/verify.ps1`；代码需一次性格式化（独立提交）。
 - **复审条件**：ruff 规则集若与既有约定冲突，新增豁免必须写明理由与到期时间。
 
@@ -83,9 +83,9 @@
 - **决策**：`code/rtc.py` 拆成 `rtc_core` / `rtc_archive` / `rtc_metrics` / `rtc_brief` 四个平铺模块（不建包目录），`rtc.py` 只剩入口薄壳：被 import 时用 `sys.modules` 别名指向 `rtc_core`，直接执行时调 `rtc_core.main()`。
 - **背景**：拆分前 2788 行、8 个互不相干的领域挤在一个文件，`rtc.py` 已是多次 PR 的唯一冲突热点。但测试与调用方依赖「`import rtc` 是唯一命名空间」：`rtc_due.py` 调 `rtc.main()`，测试替换 `rtc.atomic_write` / `rtc.file_digest` 并直接读写 `rtc.STATE` / `rtc.ROUTINE`。若普通 `from rtc_core import *`，替换落在另一个模块对象上，`atomic_write` 内部的 `file_digest` 仍是原函数，回滚竞态等 4 条用例会假绿。
 - **被采纳**：模块间用 `import rtc_archive as archive` + `archive.xxx()` 的属性查找（调用时解析，替换立即生效）；`rtc.py` 别名回 `rtc_core` 保住单一命名空间。
-- **被否决**：① `code/rtc/` 包结构（`__init__.py`）——脚本被拷到宿主目录平铺执行，加包会让 `python rtc.py` 失效；② 改测试或改调用方去适配新命名空间——本轮要求「149 条测试一条不改」。
+- **被否决**：① `code/rtc/` 包结构（`__init__.py`）——脚本被拷到宿主目录平铺执行，加包会让 `python rtc.py` 失效；② 改测试或改调用方去适配新命名空间——本轮要求「149 条测试一条不改」（同上快照）。
 - **影响**：`code/` 五个文件、`install.py` 的拷贝清单（少拷一个模块，宿主的 `import rtc_core` 直接崩）、`code/README.md` 的文件表。
-- **复审条件**：`rtc_core.py` 仍是最大文件（约 1800 行）；若继续增长，按命令组再拆，但必须保持「一次一个 commit、拆前拆后输出逐字节一致」。
+- **复审条件**：`rtc_core.py` 仍是最大文件（当前 5104 行；决策当时约 1800 行）；若继续增长，按命令组再拆，但必须保持「一次一个 commit、拆前拆后输出逐字节一致」。
 
 ## D-009 覆盖率阈值由「逐季上调」改为「直接落在目标值」
 
@@ -156,7 +156,7 @@
   **P0 只读映射 / 影子投影（不改写真相源）**
   - 进入条件：本 ADR 合入；契约与写入路径零改动；现有 `routines.json` + `alarms.json` 仍是唯一真相。
   - 内容：在只读层（查询、`brief`、`.ics` 导出视图）加 Event 投影，从现有布尔字段推导五维；影子模型只算不写；附投影回旧字段的一致性自检。
-  - 机器判据：新增测试对现有 fixtures 投影五维——`uid` 非空且同一事件改期前后 `uid` 不变；`rrule` 为空与 `oneOff=true` 一一对应；`deadline` 等于 `dueDate`；`status` 映射落在允许集合内；投影与旧字段推导不一致的样例数 = 0。判据命令：`python -m unittest discover -s code/tests -p "test_event_projection.py"` 退出 0。
+  - 机器判据：新增测试对现有 fixtures 投影五维——`uid` 非空且同一事件改期前后 `uid` 不变；`rrule` 为空与 `oneOff=true` 一一对应；`deadline` 等于 `dueDate`；`status` 映射落在允许集合内；投影与旧字段推导不一致的样例数 = 0。判据命令：`python -m unittest discover -s code/tests -p "test_events_p1.py"` 退出 0（投影用例在 `TestWindowProjection`：覆盖 `rrule` 空与 `oneOff` 对应、`deadline` 等于 `dueDate`、`status` 落在允许集合、`uid` 改期前后稳定；独立的投影一致性套件从未落地，故「投影与旧字段推导不一致的样例数 = 0」一项当前没有机器判据）。
   - 回滚：删除投影模块与对应测试；旧链路无任何改动，无数据需要回退。
   - 影响面：`.ics` 导出只读消费投影；**事件级 UID 由稳定事件身份生成，不能沿用 `ocid`**（`ocid` 是 occurrence 实例身份，二者必须在投影里分开；实例级导出另走 RECURRENCE-ID 思路，本期不展开）；审计 / history 不写新表，`history.db` 不改 schema。
 
@@ -211,6 +211,11 @@
   | O-02 | `uid` 格式与生成规则 | ① `<slug>-<时间戳>@rtc-kit` 本地生成（可读，撞号靠时间戳兜底）；② UUIDv4 + 域名后缀（唯一性强，不可读）；③ 收敛现有 `id@rtc` / `id@YYYY-MM-DD` 双形态为一种（迁移期双形态并存，对账成本高） |
   | O-03 | 双写期间真相源口径 | ① 旧 JSON 为准、新模型纯派生（推荐，最稳；代价：P2 前新模型不能独立决策）；② 双写对等、字段级冲突裁决（代价：冲突规则复杂，漂移面最大）；③ 直接以新模型为准、旧字段兼容回写（代价：等于提前进入写切换，回滚成本高） |
   | O-04 | `rrule` 存储位置 | ① 存进 routine 配置文件（与窗口同处，可读；代价：旧解析器需容错未知字段）；② 影子/投影层生成，不进主配置（主配置干净；代价：每次查询要推导）；③ 未来落 `.ics` 标准字段（跨代可读好；代价：与现状 `.ics` 只读定位冲突） |
+
+- **待裁决回填（2026-12-12，只记录既有结论，不改本决策口径）**：
+  - O-01 / O-02 由 D-017 采纳③ 定下：`owner` 默认 `self`、替别人记 `other:<name>`；`uid` = UUIDv4 + `@rtc-kit`，旧 id / ocid 进 `aliases`。
+  - O-03 分两段：P1 期间按 D-017 以旧 JSON 为准、新模型纯派生；P2 起按 D-020 以 `calendar/<YYYY>.ics` 为唯一真相、旧 `routines.json` / `alarms.json` 迁移后转只读历史。
+  - O-04 由 D-017 采纳③ 与 D-020 采纳⑤ 定下：RRULE 直接存 RFC 5545 标准字符串，随事件记录落 `.ics` 的 `RRULE` 属性；解析与展开引擎见 D-018。
 - **影响**：本 PR 仅文档层追加本 ADR；目标态后续会触及 `contract/*.schema.json`、`code/rtc_core.py`、`code/rtc_ics.py` 与对应测试，均在后续分期提案中落地，本 PR 不改代码与契约。
 - **复审条件**：进入 P1 前复核投影一致性数据；五维取值口径在 O-01 ~ O-04 裁决后回填本 ADR；任一期判据连续不达标，回退上一期并在本文件新增决策条说明。
 
@@ -223,6 +228,7 @@
 - **被否决**：① 把意图字段塞进 `alarms.json`——账本由 plan 生成，cancel 失败时账本不变，意图无处可塞；② 新建一套意图告警节流——`guard.json` 已按天去重，两套口径会出现「一边报过、一边没报」；③ 意图永久有效——用户改主意后窗口会被无限期压制；④ ack 侧同款核对一并做——属 #17 P2，跨范围，单列后续提案。
 - **影响**：`code/rtc_core.py`（意图登记 / 清理 / 核对）、`code/rtc_brief.py`（status 展示）、`docs/behavior-contract.md` §5d、`docs/architecture.md`、`code/tests/`。
 - **复审条件**：ack 侧核对落地（#17 P2）时，评审本文件是否扩展为通用「用户意图簿」。
+- **复审回填（2026-12-12，只记录既有结论）**：ack 侧核对已落地——意图登记按 `kind` 分流，`INTENT_KINDS = ("cancel", "ack")` 且 `register_ack_intent` 在位（`code/rtc_core.py:864`、`:942`）。评审结论：旁路文件仍按天 TTL、仍不进契约 schema，未升级为通用意图簿；本条目「取消意图」的范围不变。
 
 ## D-015 L0/L1 中文时间解析用标准库自研，不引第三方 NLU 库
 
@@ -234,6 +240,7 @@
 - **检索记录**：按「标准库 → 已有依赖 → 注册表」顺序评估；标准库 `re` + `zoneinfo` 已覆盖本轮封闭词表；仓库既有依赖（jsonschema / coverage 等）与时间解析无关；未从注册表安装任何新包。
 - **影响**：`code/rtc_nlu.py`、`code/rtc_once.py`、`code/tests/test_nlu.py`、`docs/nlu-l0-l1.md`、`docs/behavior-contract.md`、`docs/README.md`、`TASKS.md` 待补台账。
 - **复审条件**：若后续接 RRULE 周期事件、裸周几缺时刻的交互确认、或 L2 模型兜底，单独立项；开放表达不在本模块内消化。
+- **现状回填（2026-12-12，只记录既有结论）**：被采纳④「只被 `rtc_once.py` import」已不成立——事件写命令层在 `create --when` 路径惰性 import 本模块（`code/rtc_event_cmd.py:226`），隔离测试的允许清单也已含该文件（`code/tests/test_nlu.py:485`）。判定链路（`plan` / `due` / `ack` 与核心模块）仍不 import，模块级隔离边界不变。
 
 ## D-016 取消撤销的痕迹复用审计流，只恢复当天账本实例（FR-3.4）
 
@@ -249,7 +256,7 @@
 
 - **日期**：2026-11-28
 - **决策**：L2 行程本第一段（P1）先建 Event 一等公民契约与离线投影，影子账本 `state/events.json` 由旧 `routines.json` / `alarms.json` 投影生成；旧 schema 与旧命令面原样保留，P2 起 `.ics` 才成为源真相，本 JSON 转只读缓存。
-- **背景**：L2 要把一次性 / 周期 / 倒计时 / DDL 统一成带稳定 `uid`、`kind`、RRULE、`owner`、`deadline`、`status` 的事件一等公民。但旧 `routine` / `alarm-state` schema 被 373 条回归与旧命令逐字节口径钉死，直接改旧 schema 会把行为改动与模型迁移混在一起。
+- **背景**：L2 要把一次性 / 周期 / 倒计时 / DDL 统一成带稳定 `uid`、`kind`、RRULE、`owner`、`deadline`、`status` 的事件一等公民。但旧 `routine` / `alarm-state` schema 被 373 条回归（2026-11-28 快照，`bfb90d7b` 树上实测；该日合入投影用例后为 410）与旧命令逐字节口径钉死，直接改旧 schema 会把行为改动与模型迁移混在一起。
 - **被采纳**：① 新 `contract/event.schema.json` 与旧两份 schema 并存，旧 schema 一字不动；② `rtc_events.py` 纯标准库做影子账本读写、旧窗口 → Event 投影、旧 id ↔ uid 双向别名；`rtc_migrate.py` 是离线迁移骨架，默认 dry-run、写前自动备份、幂等跳过、`--rollback` 可恢复；③ 默认口径：`owner` 默认 `self`、替别人记 `other:<name>`；`uid` = UUIDv4 + `@rtc-kit`，旧 id / ocid 进 `aliases`；`rrule` 直接存 RFC 5545 标准字符串，不造自研 DSL；④ 事件栈不进 `plan` / `due` / `ack` tick 热路径，静态断言测试守住。
 - **被否决**：① 直接改旧 `alarm-state` / `routine` schema 承载事件字段——旧命令面与既有测试会被波及，违背「一条不改全绿」；② P1 就写 `.ics` 真相源——日历序列化是 P2 的事，提前做会把两套真相源缝在一起；③ 事件模块被 `due` / `plan` 直接 import——tick 路径变重，违反确定性与零第三方依赖边界。
 - **影响**：`contract/event.schema.json`、`code/rtc_events.py`、`code/rtc_migrate.py`、`code/tests/test_events_p1.py`、`docs/architecture.md`、`docs/behavior-contract.md` §5g、`contract/README.md`、`code/README.md`、`TASKS.md` T-016。
@@ -299,7 +306,7 @@
 - **背景**：L2 验收要求任意日期 / 年份 / 跨年可查、关键词与类型 / 归属筛选、`.ics` 导出。occurrence 引擎在 P3、`.ics` 序列化在 P2，两段先后合入 P6 查询层；旧命令输出又被既有回归钉死，查询层不能改写旧窗口读路径。
 - **被采纳**：① 新区块独立模块 `rtc_query.py`，纯标准库、不被 tick 热路径 import；② 区间三选一（`--date` / `--year` / `--from`+`--to`），筛选 `--q`（大小写不敏感子串、AND）/ `--kind once|recurring` / `--owner self|other:<name>`，口径与 #112 对齐、待收敛；③ 筛选在事件定义层做，命中后再展开实例；`once` 按 start 落区间，`recurring` 按引擎半开窗口展开，跨年事件两年各自出对应实例；④ 查询实例条数预算 `2000`，超限退出 4 提示收窄范围，不卡死、不静默截断；引擎侧 `MAX_OCCURRENCES` / `MAX_SCAN_YEARS` 双硬上限兜底死循环；⑤ 空结果退出 0，`--json` 纯 JSON 走 stdout，诊断走 stderr；⑥ 旧窗口行 `type` 补进 history 查询 SELECT（展示面不变），映射 once/recurring。
 - **被否决**：① P6 自己写一份 RRULE occurrence 展开——引擎归 P3，重复实现会在合流时打架；② P6 自写 `.ics` 序列化——复用 P2 模块，避免两套序列化口径；③ 合并两条来源时按别名去重——影子账本与执行历史是两个视角，并列展示更不容易让用户误以为旧窗口被事件取代；④ 把 `--q` 分词或接 LLM 兜底——L2 保持确定性，不支持的表达明确无命中。
-- **影响**：`code/rtc_query.py`、`code/rtc_core.py`（新子命令接线）、`code/rtc_history.py`（SELECT 补 `type`）、`code/tests/test_query_p6.py`、`docs/behavior-contract.md` §5d、`code/README.md`、`TASKS.md` T-021。
+- **影响**：`code/rtc_query.py`、`code/rtc_core.py`（新子命令接线）、`code/rtc_history.py`（SELECT 补 `type`）、`code/tests/test_query_p6.py`、`docs/behavior-contract.md` §5d、`code/README.md`、`TASKS.md` T-023。
 - **复审条件**：#112 收敛后合并事件侧与旧命令侧的 `--q` / `--kind` 匹配函数；事件 `title` / 标签字段由 P5 写入侧落地后扩 `--q` 检索池；occurrence 级取消 / 改期（单条实例推迟、取消）留待后续阶段。
 
 ## D-023 宿主落地口径：每轮注入落在 user 消息末尾、RTC_NOW 只告警、备份留 14 份、安装留痕

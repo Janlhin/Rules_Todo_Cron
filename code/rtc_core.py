@@ -2443,7 +2443,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
     )
     if recurring == 0 and not event_windows:
         print(
-            "plan: 时刻表里只有一次性提醒，没有日常窗口——今天不会有日常提醒；改时刻表见 rules/routines.md",
+            "plan: 时刻表里只有一次性提醒，没有日常窗口——今天不会有日常提醒；改时刻表见 rules/routines.json",
             file=sys.stderr,
         )
 
