@@ -2538,6 +2538,20 @@ def _due_eval(
         errors=errors,
     )
     rebuilt = old is None or old.get("planDate") != today
+    # 停摆归档先落在旧账本上：一旦写入冲突，planDate 还没推进，下一 tick 仍会重试，
+    # 错过的窗口不会因同一次 plan 补建而永久失去 host_outage 记录。
+    # 归档写成后提示立即投递——它是已落盘的事实，不该被后续 fire 写入冲突吞掉。
+    if recovery_report.outage and not recovery_report.already_handled:
+        for line in errors:
+            print(f"due: 恢复归档跳过坏窗口（{line}）", file=sys.stderr)
+        try:
+            recovery_line = _apply_recovery(old or {}, routine, now, recovery_report, rebuilt=rebuilt)
+        except Conflict as e:
+            print(f"due: 恢复归档写入冲突（{e}），本次静默，下一 tick 重试", file=sys.stderr)
+            raise _DueConflict() from e
+        if recovery_line:
+            print(recovery_line)
+
     if not state or state.get("planDate") != today:
         # 昨天 06:00 的 plan 会把今天的账本先预排好；跨日第一轮直接激活，
         # 这样 00:xx 的窗口在 06:00 之前就已经存在（issue #75）。
@@ -2577,23 +2591,14 @@ def _due_eval(
     #
     # 但告警先攒着、不立刻投递：状态写入可能冲突，而契约（#4 §11）要求冲突时
     # stdout 必须为空。先喊一嗓子「有事」再发现压根没写进账本，等于对用户撒谎。
-    recovery_line = ""
-    if recovery_report.outage and not recovery_report.already_handled:
-        for line in errors:
-            print(f"due: 恢复归档跳过坏窗口（{line}）", file=sys.stderr)
-        recovery_line = _apply_recovery(state, routine, now, recovery_report, rebuilt=rebuilt)
-
+    # 恢复提示不在这里攒：它对应的归档已经落盘，见上面的即时投递。
     pending: list[tuple[str, str]] = []
 
     def flush_alerts() -> None:
         """状态操作定论之后再投递；冲突路径不调用它（PR #79 复审 1）。"""
-        nonlocal recovery_line
         for key, line in pending:
             emit_alert_once(key, line, now)
         pending.clear()
-        if recovery_line:
-            print(recovery_line)
-            recovery_line = ""
 
     if not pause_covers(load_pause(), now.date()):
         skipped: list[str] = []
