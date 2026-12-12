@@ -197,7 +197,7 @@ def _create_from_phrase(
 ) -> tuple[datetime, datetime, str | None]:
     """``--when`` 中文短语 → (start, end, rrule)。
 
-    映射口径（D-018 ⑩）：``event.start = parsed.dtstart.isoformat()``；``end`` 按
+    映射口径（D-021 ⓪）：``event.start = parsed.dtstart.isoformat()``；``end`` 按
     默认窗口宽度派生；``rrule`` 原样存解析器产出的 RFC 5545 字符串，一次性为 None。
     不支持 / 词表外短语沿用解析器既有失败出口，退出 2，不接 LLM、不降级。
     """

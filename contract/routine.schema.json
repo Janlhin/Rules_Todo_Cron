@@ -23,6 +23,10 @@
       "pattern": "^[+-][0-9]{2}:[0-9]{2}$",
       "description": "旧格式固定 UTC 偏移（如 {{TZ_OFFSET}}），仅作缺 timezone 时的兼容回退；不跟随夏令时。"
     },
+    "timezoneSource": {
+      "enum": ["detected", "manual", "default"],
+      "description": "这个时区是谁定的：detected=采用本机探测值；manual=用户手动选的（与探测不同时 status 会标「手动设定」）；default=探测失败后用了默认建议。安装器写入，仅供排查。"
+    },
     "dateTypes": {
       "type": "object",
       "description": "日期类型判定规则。holidayOverrides 优先级最高。",
@@ -103,6 +107,13 @@
           "type": "array",
           "items": { "enum": ["workday", "weekend", "holiday"] },
           "description": "空/省略 = 每天都生效"
+        },
+        "byMonthDay": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "type": "integer", "minimum": 1, "maximum": 31 },
+          "description": "只在每月的这些日期生效（1–31，可多值）。生效条件是本字段、validFrom/validUntil、dateTypes 三者同时满足：任何一个不满足，这一天就不生成这个窗口（合法空日，不是配置错误）。小月没有 31 号就自然跳过，不补到月末。省略或空数组 = 每天都可以（旧配置行为不变）。不能与 oneOff 同时使用"
         },
         "oneOff": {
           "type": "boolean",

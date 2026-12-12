@@ -1,0 +1,4 @@
+# Windows 登录钩子注册命令（照抄；路径已按本工作区填好）：
+schtasks /Create /TN "RTC-kit Boot Wake" /TR "pwsh -NoLogo -NoProfile -File \"{{WORKSPACE_DIR}}\hooks\rtc-boot-wake.ps1\"" /SC ONLOGON /RL LIMITED /F
+# 说明：ONLOGON = 登录时以当前用户跑，不需要管理员；要开机即跑（未登录也跑）改用 /SC ONSTART 并以管理员注册。
+# 本命令只登记触发器；拉起模型、写宿主执行记录仍由宿主完成（issue #104 边界）。

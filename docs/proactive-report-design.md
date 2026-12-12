@@ -12,11 +12,11 @@
 
 | 能力 | 位置 | 状态 |
 |---|---|---|
-| 09:00 agent cron 写 `state/reports/<日期>.md` | `install.py:595` `hermes cron create ... --skill alarm-clock` | 已有 |
+| 09:00 agent cron 写 `state/reports/<日期>.md` | `install.py:729-734` `hermes cron create "0 9 * * *" --name rtc-report --skill alarm-clock` | 已有 |
 | 判定链路零模型调用 | `docs/behavior-contract.md:447` | 已有（早报是唯一例外） |
 | `report-fallback` 兜底窗口 + 回执压住 | `code/rtc_core.py:2453/2526`、`code/rtc_brief.py:1060` | 已有 |
 | 素材：`tasks.md` / `notes/<日期>.md` / 账本 tally / 投递回执 | `code/rtc_brief.py:1009/1060` | 已有 |
-| 回执 `delivery-record` / 查询 `delivery` | `code/rtc_core.py:1721-1819` | 已有 |
+| 回执 `delivery-record` / 查询 `delivery` | `code/rtc_core.py:1846-1940`（`record_delivery` 1846-1868、`delivery_summary` 1893-1910、`cmd_delivery` 1913-1930、`cmd_delivery_record` 1933-1940） | 已有 |
 
 缺的是三件：**晚报时点**、**模型主动知道「该写哪一份」的入口**、**素材交给模型的确定性接口**。
 

@@ -188,7 +188,7 @@ hermes project list
 | 有项目但 `primary` 不是你的工作区 | 绑错地方了 | `hermes project set-primary <项目> "<WORKSPACE_DIR>"` |
 | 项目对、仍答错 | 模型没读 `AGENTS.md` 的行程区块 | 见下一节 |
 
-**为什么模板会骗人：** 仓库里 `rules/routines.example.md` 是**说明书**（11 KB，
+**为什么模板会骗人：** 仓库里 `rules/routines.example.md` 是**说明书**（约 18.9 KiB，
 带各种提醒类型的写法），不是运行配置。真配置只有一份：`rules/routines.json`。
 模型读到前者会非常自信地宣布"你什么都没配"——这句话本身没有任何依据。
 
@@ -333,7 +333,7 @@ D:\RTC-Backup\Hermes_RTC_Backup\     # Git 主账本（根目录每天 commit）
 **单独跑 `code/metrics.mjs` 时的两个坑**：
 
 1. **必须带 `--state <工作区>/state`**。脚本默认只认自己所在目录，裸跑会去找 `<代码目录>/alarms.json`，找不到就打印「metrics 失败：找不到 …」并结束。
-2. **失败时退出码仍是 0**——消息走 stdout。所以判断它有没有成功，要看输出里有没有「失败」，不能看 `$LASTEXITCODE`。日常不用它：`plan` 已经内置同步，且那条路径有测试覆盖。
+2. **失败时退出码是 1**（成功为 0）——失败消息走 stderr（`console.error`），stdout 只有正常输出。判断它有没有成功，看 `$LASTEXITCODE` 最稳；只抓 stdout 的调用方看不到「失败」那行。日常不用它：`plan` 已经内置同步，且那条路径有测试覆盖。
 
 **哪些东西不会进备份**（`BACKUP_FILES` 是显式白名单，不是「打包整个目录」）：
 
@@ -347,12 +347,12 @@ D:\RTC-Backup\Hermes_RTC_Backup\     # Git 主账本（根目录每天 commit）
 | `state/archive/` | 一次性归档（如模型写的 issues 快照），不进每日备份 |
 
 **多久一次、留几份**：Git 每天提交一次（同一天重复跑只补真实变化）；完整 zip 默认每
-7 天一份，每个盘留最近 30 份。单份大小随 `history.db` / `audit.jsonl` 增长，不再是固定几十 KB。
+7 天一份，每个盘留最近 14 份（issue #183 ⑤）。单份大小随 `history.db` / `audit.jsonl` 增长，不再是固定几十 KB。
 
 **想改目标盘、保留天数或 zip 间隔**，写一份 `rules/backup.json`：
 
 ```json
-{"targets": ["D:\\RTC-Backup", "E:\\RTC-Backup"], "keep": 30, "zipEveryDays": 7}
+{"targets": ["D:\\RTC-Backup", "E:\\RTC-Backup"], "keep": 14, "zipEveryDays": 7}
 ```
 
 `zipEveryDays` 设成 `0` 表示不要自动 zip，只保留手动 `backup`；设成 `1` 就退回每天一份。
@@ -413,7 +413,7 @@ zip 只防「盘坏」，不防「机器没了 / 换电脑」。Git 主账本把
 ```json
 {
   "targets": ["D:\\RTC-Backup", "E:\\RTC-Backup"],
-  "keep": 30,
+  "keep": 14,
   "zipEveryDays": 7,
   "git": {
     "dir": "D:\\RTC-Backup\\Hermes_RTC_Backup",
@@ -558,7 +558,7 @@ copy tasks.md tasks.bad.md
 copy state\backups\tasks.20261117-153829.md tasks.md
 ```
 
-底稿份数按 `rules/backup.json` 的 `keep` 滚动（默认 30），最旧的先删；
+底稿份数按 `rules/backup.json` 的 `keep` 滚动（默认 14），最旧的先删；
 它们同时进每日 zip 和 git 归档，所以「上周某天」的版本也能找回来。
 
 

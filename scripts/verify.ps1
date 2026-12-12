@@ -63,6 +63,10 @@ try {
             & pwsh -NoLogo -NoProfile -File (Join-Path $PSScriptRoot 'check-conflict-markers.ps1')
         }
 
+        Step 'TypeScript 类型生成漂移' {
+            & $py (Join-Path $PSScriptRoot 'generate_types.py') --check
+        }
+
         Step '文档链接可达' {
             & pwsh -NoLogo -NoProfile -File (Join-Path $PSScriptRoot 'check-doc-links.ps1')
         }

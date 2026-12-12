@@ -121,8 +121,8 @@
       ]
     },
     "state": {
-      "enum": ["pending", "ringing", "acked", "delivered", "missed", "skipped", "cancelled"],
-      "description": "pending→ringing→(acked|delivered|missed|cancelled)；delivered = 一次性窗口已送达（无需确认）；cancelled = 被用户取消；补建时窗口已过则 skipped"
+      "enum": ["pending", "ringing", "acked", "delivered", "missed", "never_fired", "skipped", "cancelled"],
+      "description": "pending→ringing→(acked|delivered|missed|never_fired|cancelled)；delivered = 一次性窗口已送达（无需确认）；missed = 响过但没确认；never_fired = 整窗一次都没响（与 missed 区分，只告知不要求补确认）；cancelled = 被用户取消；补建时窗口已过则 skipped"
     },
     "historyEntry": {
       "type": "object",

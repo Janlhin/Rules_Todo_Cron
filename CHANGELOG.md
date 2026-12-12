@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- 2026-12-08：一次性提醒不再因为 tick 晚半秒而整条漏响：`rtc_once.py` 的 `--window-min` 默认值与下限提到 **5 分钟**（= 一个 `due` tick，显式小于 5 拒绝，退出 `2`）；一次性窗口的结束点统一加 **90 秒宽限**（`one_off_effective_end`，命中 / 过期转 `missed` / `plan` 过期判定三处共用），周期与倒计时窗口判定逐字不变（issue #173）。
 - 2026-12-05：备份清单补上 L2 真相层与审计流：`calendar/**/*.ics`、`state/history.db`（SQLite 一致性快照，含 WAL 已提交事务）、`state/audit.jsonl`、`state/events.json` 现在都会进本地 zip / gitarchive / remote-sync；此前白名单停在旧账本，备份包缺少这些文件。
 - 2026-12-05：安装器默认开启三层：本地多盘 zip、本地 Git 镜像（有第二块盘时，`--no-git` 可关）、`calendar/*.ics` 迁移（`--no-ics` 可关）；老 `backup.json` 重装时自动补 `git` 段但不覆盖用户已有值。Git 无远端时只本地提交，status 显示「git 已提交」。
 - 2026-11-29：RRULE 展开修正两处边界：省略 `window_to` 时 `UNTIL` 端点不再被半开查询上界丢掉；`WEEKLY` 候选按相对 `WKST` 的顺序排序，`WKST=SU` 不再出现周日/周一次序颠倒。
