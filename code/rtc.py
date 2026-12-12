@@ -4,7 +4,7 @@
 实现已按职责拆到 rtc_core / rtc_archive / rtc_metrics / rtc_brief，命令面一字未改：
 
   python rtc.py --workspace <dir> plan   [--now ISO] [--force]
-  python rtc.py --workspace <dir> due    [--now ISO]
+  python rtc.py --workspace <dir> due    [--now ISO] [--dry-run]
   python rtc.py --workspace <dir> ack    [--window ID] [--text TXT] [--now ISO]
       [--date YYYY-MM-DD] [--source external --event-id ID] [--snooze N]
   python rtc.py --workspace <dir> status [--json]

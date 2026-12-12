@@ -2588,18 +2588,112 @@ def _pre_fire_candidates(w: dict[str, Any], now: datetime) -> list[dict[str, Any
     return cands
 
 
+# dry-run 影子副本不搬的目录：判定链路一行都不读它们，搬了只是白等 IO。
+# ``archive/`` 是旧版按日期留的完整快照（只被备份工具清理/统计，不进 plan/due 判定）；
+# ``.git/`` 是 gitarchive 的仓库；``__pycache__`` 与 ``*.pyc`` 是解释器缓存。
+_DRY_RUN_IGNORE_DIRS = frozenset({".git", "__pycache__"})
+
+# ``state/backups/`` 只保留这一份：时刻表被写坏时 ``_restore_from_last_backup``
+# 会读它自愈，属于判定输入；同目录的 tasks 底稿 / 坏件 / 手改证据都只是留痕。
+_DRY_RUN_KEEP_BACKUP = "routines.program-last.json"
+
+
+def _dry_run_ignore(dir_path: str, names: list[str]) -> set[str]:
+    """``shutil.copytree`` 的 ignore：甩掉判定不读的历史、版本库与缓存。"""
+    try:
+        rel = Path(dir_path).resolve().relative_to(WORKSPACE.resolve())
+    except (OSError, ValueError):
+        rel = Path()
+    ignored = {n for n in names if n in _DRY_RUN_IGNORE_DIRS or n.endswith(".pyc")}
+    if rel == Path("."):
+        ignored.add("archive")
+    elif rel == Path("state"):
+        # 整目录先跳过，下面只把自愈要读的那份底稿补拷回来。
+        ignored.add("backups")
+    return ignored
+
+
+def _dry_run_shadow(parent: str | None = None) -> Path:
+    """把工作区复制到临时目录；``due --dry-run`` 的落盘动作全部落在副本里。
+
+    副本与真实工作区对齐：判定读的是真实时刻表 / 账本，推演中要写出去的状态、
+    历史、审计、心跳、简报块都只碰副本，真实文件一个字节不动。旧归档、git 仓库、
+    Python 缓存这些判定不读的大块数据不搬（见 ``_dry_run_ignore``），但时刻表自愈
+    依赖的 ``state/backups/routines.program-last.json`` 必须补进来。
+    """
+    shadow = Path(tempfile.mkdtemp(prefix="rtc-dryrun-", dir=parent))
+    if WORKSPACE.exists():
+        shutil.copytree(WORKSPACE, shadow, dirs_exist_ok=True, ignore=_dry_run_ignore)
+        keep = WORKSPACE / "state" / BACKUP_DIR / _DRY_RUN_KEEP_BACKUP
+        if keep.is_file():
+            dest = shadow / "state" / BACKUP_DIR
+            dest.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(keep, dest / _DRY_RUN_KEEP_BACKUP)
+    # 备份配置只控制外部副作用，不是提醒判定输入；预演不得沿用绝对路径或远端。
+    backup = shadow / "rules" / "backup.json"
+    backup.parent.mkdir(parents=True, exist_ok=True)
+    backup.write_text("{}", encoding="utf-8")
+    return shadow
+
+
+def _dry_run_diff(pre: dict[str, Any] | None, post: dict[str, Any] | None) -> list[str]:
+    """对比推演前后的账本窗口，列出「本来会写什么、为什么」。"""
+    lines: list[str] = []
+    if not post:
+        lines.append("本来不会生成账本变更（没有可推演的状态）。")
+        return lines
+    pre_wins = {w["id"]: w for w in (pre or {}).get("windows", [])}
+    for w in post.get("windows", []):
+        before = pre_wins.get(w["id"])
+        label = w.get("label") or w["id"]
+        fires = int(w.get("fireCount") or 0)
+        state = str(w.get("state"))
+        reason = str(w.get("missedReason") or "")
+        if before is None:
+            lines.append(f"本来会排进账本：{label}（{state}）")
+            continue
+        before_fires = int(before.get("fireCount") or 0)
+        before_state = str(before.get("state"))
+        if fires > before_fires:
+            lines.append(f"本来会开火：{label}（第 {fires} 次）")
+        elif state == "missed":
+            lines.append(f"本来会记为 missed：{label}（{reason or 'window_expired'}）")
+        elif state != before_state:
+            lines.append(f"本来会收口：{label} {before_state} → {state}")
+    return lines
+
+
 def cmd_due(args: argparse.Namespace) -> int:
+    if not getattr(args, "dry_run", False):
+        return _cmd_due(args)
+    real_ws = WORKSPACE
+    with tempfile.TemporaryDirectory(prefix="rtc-preview-") as parent:
+        try:
+            set_workspace(_dry_run_shadow(parent))
+            return _cmd_due(args)
+        finally:
+            set_workspace(real_ws)
+
+
+def _cmd_due(args: argparse.Namespace) -> int:
     """due 入口：先进心跳 attemptAt，判定完整走完才补 lastOkAt。
 
     `_due_eval` 的所有 return 0（含「正确判定为静默」）都算判定完整走完；
     异常（Validation / Conflict 冒泡到 main 的非 0 退出）不会走到 ok 标记，
     于是 lastOkAt 停在最后一次真正成功的判定上——这正是外部看门狗要读的值。
+
+    `--dry-run` 把整份工作区复制到临时影子目录再跑同一套判定：账本 / 历史 /
+    审计 / 心跳 / 简报块的写入全部落在副本里，真实工作区字节不动，只在 stdout
+    说明本来会写什么。切换与还原工作区由 ``cmd_due`` 的外层负责，这里只认当下
+    的 ``WORKSPACE``。
     """
+    dry_run = bool(getattr(args, "dry_run", False))
     routine = load_routine()
     for line in take_notices():
         print(line)
     tz = resolve_tz(routine)
     now = parse_iso(args.now, tz) if args.now else now_for(routine)
+    pre_state = deepcopy(load_state()) if dry_run else None
     # 先记下「本次刷新之前」的心跳：自检要看的是上一次到底有没有判完，
     # 不能拿自己刚写的 attemptAt 冒充证据。
     hb_before = read_heartbeat()
@@ -2627,6 +2721,14 @@ def cmd_due(args: argparse.Namespace) -> int:
             ):
                 emit_alert_once("self:" + line, line, now)
         touch_heartbeat(now, ok=True)  # lastOkAt：判定完整走完（含静默）
+    if dry_run:
+        post_state = load_state()
+        print(
+            "[dry-run] 预演模式：以下判定在临时副本上推演；真实账本（alarms.json / "
+            "history.db / audit.jsonl / 心跳 / 简报块）一字节未写。"
+        )
+        for line in _dry_run_diff(pre_state, post_state):
+            print(f"[dry-run] {line}")
     return rc
 
 
@@ -5039,6 +5141,11 @@ def main(argv: list[str] | None = None) -> int:
 
     sd = sub.add_parser("due")
     sd.add_argument("--now")
+    sd.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="只预演本次 tick 判定，不写账本 / 历史 / 审计 / 心跳（验证用）",
+    )
     sd.add_argument(
         "--bootstrap",
         action="store_true",
