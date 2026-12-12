@@ -53,10 +53,17 @@ class TestMissedChain(RtcCase):
             self.assertEqual(w["fireCount"], 0)
             self.assertIsNone(w["missedReason"])
 
+            # 先真实响一次、但没确认；窗口过期后才判 missed（#180：零触发不算 missed）
+            rc, out, err = self.cli("due", now=f"{d}T07:00:00+08:00")
+            self.assertEqual(rc, 0, err)
+            w = self.window("wake")
+            self.assertEqual(w["state"], "ringing", f"{d} 到点应真的响")
+            self.assertEqual(w["fireCount"], 1)
+
             rc, out, err = self.cli("due", now=f"{d}T08:00:00+08:00")
             self.assertEqual(rc, 0, err)
             w = self.window("wake")
-            self.assertEqual(w["state"], "missed", f"{d} 过期未确认应判 missed")
+            self.assertEqual(w["state"], "missed", f"{d} 响过没确认应判 missed")
             self.assertEqual(w["missedReason"], "window_expired")
 
         # 第 N+1 天照常重建，不继承前一天的 missed
@@ -74,7 +81,7 @@ class TestMissedChain(RtcCase):
         self.assertEqual([e["target"] for e in missed], ["wake"] * 3)
         self.assertEqual([e["ts"][:10] for e in missed], days)
         for e in missed:
-            self.assertEqual(e["old"]["window"]["state"], "pending")
+            self.assertEqual(e["old"]["window"]["state"], "ringing")
             self.assertEqual(e["new"]["window"]["state"], "missed")
             self.assertEqual(e["new"]["window"]["missedReason"], "window_expired")
 
@@ -85,6 +92,7 @@ class TestMissedChain(RtcCase):
 
     def test_same_day_reply_after_missed_recovers(self):
         self.cli("plan", now="2026-11-10T06:00:00+08:00")
+        self.cli("due", now="2026-11-10T07:00:00+08:00")
         self.cli("due", now="2026-11-10T08:00:00+08:00")
         self.assertEqual(self.window("wake")["state"], "missed")
 
@@ -97,6 +105,7 @@ class TestMissedChain(RtcCase):
 
     def test_prebuilt_next_day_still_pending_after_missed(self):
         self.cli("plan", now="2026-11-10T06:00:00+08:00")
+        self.cli("due", now="2026-11-10T07:00:00+08:00")
         self.cli("due", now="2026-11-10T08:00:00+08:00")
         self.assertEqual(self.window("wake")["state"], "missed")
 

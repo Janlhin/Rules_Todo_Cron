@@ -8,11 +8,11 @@
 |---|---|
 | `openclaw.md` | 以某个 OpenClaw 版本为例，说明触发器、载荷类型、投递约束 |
 | `hermes.md` | 以 Hermes Agent 为例：`--no-agent` 脚本载荷、空输出即静默、入口包装器 |
-| `jobs.example.json` | 四条触发器的声明式参数（**模板，不是可直接执行的配置**） |
-| `boot-wake.*.tmpl` | 开机/登录唤醒钩子模板：ps1 启动脚本、schtasks 命令文本、systemd unit（issue #104） |
+| `jobs.example.json` | 三条常规定时触发器（`rtc-plan` / `rtc-due` / `rtc-report`）的声明式参数（**模板，不是可直接执行的配置**） |
+| `boot-wake.*.tmpl` | 开机/登录唤醒钩子模板：ps1 启动脚本、schtasks 命令文本、systemd unit（issue #104；与三条 cron 并列的额外入口） |
 | `README.md` | 本文件 |
 
-## 适配一个新的运行时，需要回答六个问题
+## 适配一个新的运行时，需要回答七个问题
 
 1. **触发器**： cron 表达式？是否支持时区？最小粒度多少？
 2. **载荷种类**：有没有「跑一段代码但不调用模型」的类型？没有的话，每次唤醒都要付一次模型调用

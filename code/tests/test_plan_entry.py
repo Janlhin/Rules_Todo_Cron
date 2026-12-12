@@ -43,13 +43,28 @@ class TestPlanEntry(RtcCase):
         return proc.returncode, proc.stdout, proc.stderr
 
     def test_plain_run_generates_ledger_with_empty_stdout(self):
-        """不带 RTC_NOW：用时刻表时区的今天出账，成功时 stdout 必须为空（cron 静默约定）。"""
+        """不带 RTC_NOW：用时刻表时区的今天出账，成功时 stdout 必须为空（cron 静默约定）。
+
+        例外是周一的周报：`plan` 会把 `metrics.weekly_report` 直接打到 stdout 随投递
+        发出（文档化行为，见 SKILL.md「周报不归你」）。所以周一只允许一个**尾部的**
+        周报块，它之前必须没有别的输出；其余每一天都要求完全静默。
+        """
         routine = base_routine()
         self.write_routine(routine)
         app_today = core.now_for(routine).date()
         rc, out, err = self.run_entry()
         self.assertEqual(rc, 0, err)
-        self.assertEqual(out, "", "plan 正常时 stdout 必须静默")
+        lines = out.splitlines()
+        head = lines
+        if app_today.weekday() == 0:
+            idx = next((i for i, ln in enumerate(lines) if ln.startswith("📊 上周（")), None)
+            if idx is not None:
+                self.assertTrue(
+                    all(ln == "" for ln in lines[:idx]),
+                    f"周报必须是唯一输出、且在尾部，实际：{out!r}",
+                )
+                head = lines[:idx]
+        self.assertEqual("\n".join(head), "", "plan 正常时 stdout 必须静默")
         state = self.state()
         self.assertEqual(state["planDate"], app_today.isoformat())
         self.assertEqual(state["generatedBy"], "rtc-plan", "入口必须委派 plan，不能跑去 due")

@@ -4,7 +4,7 @@
 实现已按职责拆到 rtc_core / rtc_archive / rtc_metrics / rtc_brief，命令面一字未改：
 
   python rtc.py --workspace <dir> plan   [--now ISO] [--force]
-  python rtc.py --workspace <dir> due    [--now ISO]
+  python rtc.py --workspace <dir> due    [--now ISO] [--dry-run]
   python rtc.py --workspace <dir> ack    [--window ID] [--text TXT] [--now ISO]
       [--date YYYY-MM-DD] [--source external --event-id ID] [--snooze N]
   python rtc.py --workspace <dir> status [--json]
@@ -22,7 +22,7 @@
   python rtc.py --workspace <dir> add-window --id ID --label TXT
       --start HH:MM --end HH:MM [--interval N] [--repeat N] [--ack TXT ...] [--format T]
       [--expect-fires N] [--valid-from YYYY-MM-DD] [--valid-until YYYY-MM-DD]
-      [--oneoff [--date YYYY-MM-DD]] [--update] [--dry-run]
+      [--by-month-day N ...] [--oneoff [--date YYYY-MM-DD]] [--update] [--dry-run]
       （「明天 9 点提醒我寄东西」= --oneoff --date 2026-11-20，日期绝不写进 --start）
   python rtc.py --workspace <dir> metrics sync|report|schedule [--date YYYY-MM-DD]
 

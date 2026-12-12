@@ -10,6 +10,7 @@
 | `alarm-state.schema.json` | 运行状态账本：窗口状态机、ack、missed、跨日归档 |
 | `task.schema.json` | 任务：ID、状态、截止日、分区 |
 | `event.schema.json` | L2 事件一等公民：title、稳定 uid、kind、起止、RRULE、owner、deadline、status、reminderPolicy（preRemind / ddlLadder / snooze）、旧 id 别名（P1 影子账本；P5 落事件级 CRUD；P2 起 `.ics` 为准） |
+| `jscalendar.schema.json` | JSCalendar（RFC 8984）Event 子集：`start` 只收本地时间或 UTC 形式、`timeZone` 必填（UTC 可省但要显式）、允许 `x-rtc:*` 与未知属性（#182 模型层，见 `../docs/time-model.md`） |
 | `examples/*.json` | 可直接校验的示例实例 |
 
 ## 怎么用
@@ -32,7 +33,7 @@ npx ajv-cli validate -s contract/routine.schema.json -d /tmp/routines.json \
 
 | 项 | 取值 |
 |---|---|
-| 校验器 | Python `jsonschema`（`>=4.20,<5`） |
+| 校验器 | Python `jsonschema`（`>=4.23`，与 `pyproject.toml` 的依赖下界一致） |
 | 规范版本 | Draft 2020-12（`Draft202012Validator`） |
 | `format` 断言 | **开启**（`format_checker=Draft202012Validator.FORMAT_CHECKER`） |
 | 执行点 | `code/tests/test_rtc.py` 的 `TestSchema` / `TestContractExamples` / `TestMainlineRegression`，随 `scripts/verify.ps1` 一起跑 |

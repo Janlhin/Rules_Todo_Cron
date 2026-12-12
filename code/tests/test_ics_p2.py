@@ -77,7 +77,7 @@ class RoundtripCase(unittest.TestCase):
 
     def test_status_mapping_to_ics_and_back(self):
         for status, ics_status in [
-            ("done", "COMPLETED"),
+            ("done", "CONFIRMED"),
             ("cancelled", "CANCELLED"),
             ("scheduled", "CONFIRMED"),
             ("ringing", "CONFIRMED"),
@@ -87,6 +87,14 @@ class RoundtripCase(unittest.TestCase):
             self.assertIn(f"STATUS:{ics_status}", text, status)
             back = _parse_one(text)
             self.assertEqual(back["status"], status, "X-RTC-STATUS 必须保住原枚举")
+
+    def test_vevent_never_emits_todo_status_values(self):
+        """VEVENT 的 STATUS 不许出现 COMPLETED —— 那是 VTODO 语义（RFC 5545 §3.8.1.11）。"""
+        for status in ("done", "cancelled", "scheduled", "ringing", "missed", "unknown"):
+            text = ics.render_calendar([make_event(status=status)], year=2026)
+            self.assertNotIn("STATUS:COMPLETED", text, f"{status} 不该写出 VTODO 的状态值")
+            self.assertNotIn("STATUS:NEEDS-ACTION", text, status)
+            self.assertNotIn("STATUS:IN-PROCESS", text, status)
 
     def test_unknown_properties_preserved(self):
         ev = make_event(unknown=["X-RTC-EXTRA:keep-me", "X-OTHER:42"])

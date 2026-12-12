@@ -37,7 +37,7 @@ BACKUP_MARK = "state/.backup-last.json"
 BACKUP_GLOB = "RTC-*.zip"
 BACKUP_PREFIX = "RTC"
 
-BACKUP_KEEP = 30
+BACKUP_KEEP = 14
 
 # zip 现在只是冷备：Git 每天记变更，zip 默认每 7 天打一份完整的“傻瓜恢复包”。
 # 0 表示不在每日 plan 里自动打 zip，只保留手动 `backup`。
@@ -353,11 +353,20 @@ def backup_now(targets: list[Path], keep: int, day: str) -> tuple[list[Path], li
                     pass
                 continue
 
-        # 每个目标盘只留最近 keep 份（新旧前缀合并计数）
+        # 每个目标盘只留最近 keep 份（新旧前缀合并计数）。
+        # 排序按文件名里的日期、**不按字符串**：改过 zipPrefix 之后盘里会同时有
+        # `RTC-*` 与 `<新前缀>-*`，字符串序会把整组前缀排到前面，prune 就可能删掉
+        # 比它新的包。当天的包一律不删——那是今天唯一的冷备。
+        today_day = _zip_day(Path(f"{prefix}-{day.replace('-', '')}.zip"), prefix) or date.min
         for t in targets:
+            if keep <= 0:
+                continue
             try:
-                files = sorted({path for pattern in _zip_globs(prefix) for path in t.glob(pattern)})
-                for old in files[:-keep] if keep > 0 else []:
+                globbed = {path for pattern in _zip_globs(prefix) for path in t.glob(pattern)}
+                ordered = sorted(globbed, key=lambda p: (_zip_day(p, prefix) or date.min, p.name))
+                for old in ordered[:-keep]:
+                    if (_zip_day(old, prefix) or date.min) >= today_day:
+                        continue
                     old.unlink()
             except OSError:
                 pass
@@ -523,11 +532,39 @@ def git_archive_config() -> dict[str, Any]:
     return g if isinstance(g, dict) else {}
 
 
+# git 的常见落点：宿主 cron / 桌面应用拉起的进程，PATH 往往比用户 shell 干净，
+# 只有 Program Files 这种机器级路径也未必被继承。PATH 找不到时按这些绝对路径兜底，
+# 免得「装了 git 却报 git 不可用」。
+_GIT_CANDIDATES = (
+    r"C:\Program Files\Git\cmd\git.exe",
+    r"C:\Program Files (x86)\Git\cmd\git.exe",
+    r"C:\Program Files\Git\bin\git.exe",
+    "/usr/bin/git",
+    "/usr/local/bin/git",
+    "/opt/homebrew/bin/git",
+)
+
+
+def git_exe() -> str:
+    """定位 git 可执行文件：PATH 优先，再试常见安装路径，最后退回裸名 "git"。"""
+    found = shutil.which("git")
+    if found:
+        return found
+    candidates = list(_GIT_CANDIDATES)
+    local = Path.home() / "AppData" / "Local" / "Programs" / "Git" / "cmd" / "git.exe"
+    candidates.append(str(local))
+    for cand in candidates:
+        p = Path(cand)
+        if p.is_file():
+            return str(p)
+    return "git"
+
+
 def _git(args: list[str], cwd: Path, timeout: int = 120) -> tuple[int, str]:
     try:
         p = subprocess.run(
             [
-                "git",
+                git_exe(),
                 "-c",
                 "user.name=RTC",
                 "-c",

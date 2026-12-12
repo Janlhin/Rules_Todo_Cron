@@ -399,6 +399,15 @@ def _run(cmd: list[str]) -> tuple[int, str, str]:
     return p.returncode, p.stdout, p.stderr
 
 
+def _status_compat(out: str) -> str:
+    """status --json 的旧字段兼容视图：#177 允许新增 timezone_badge / tzdata。"""
+    data = json.loads(out)
+    data.pop("timezone", None)
+    data.pop("timezone_badge", None)
+    data.pop("tzdata", None)
+    return json.dumps(data, ensure_ascii=False, sort_keys=True, indent=2)
+
+
 def _five(rtc: Path, report: Path, ws: Path) -> dict[str, dict[str, str]]:
     """拍五条旧命令的退出码 / stdout / stderr 的 SHA256 快照。"""
     cmds: dict[str, list[str]] = {
@@ -411,9 +420,10 @@ def _five(rtc: Path, report: Path, ws: Path) -> dict[str, dict[str, str]]:
     snap: dict[str, dict[str, str]] = {}
     for name, cmd in cmds.items():
         rc, out, err = _run(cmd)
+        payload = _status_compat(out) if name == "status" else out
         snap[name] = {
             "rc": hashlib.sha256(str(rc).encode("utf-8")).hexdigest(),
-            "stdout": hashlib.sha256(out.encode("utf-8")).hexdigest(),
+            "stdout": hashlib.sha256(payload.encode("utf-8")).hexdigest(),
             "stderr": hashlib.sha256(err.encode("utf-8")).hexdigest(),
         }
     return snap

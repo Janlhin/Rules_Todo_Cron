@@ -44,8 +44,24 @@ zip 里是这些文件（缺哪个说明那天那个文件还不存在，不是�
 `state/calendar-index.db` 刻意不在 zip 里：它是 `.ics` 的派生只读索引，恢复 `.ics` 后
 重建即可，不能把缓存当真相。
 
-每个目标盘保留最近 `keep` 份（默认 30），更早的靠 `state/schedule/` 里的快照本身留住。
+每个目标盘保留最近 `keep` 份（默认 14，见 `rules/backup.json`），更早的靠 `state/schedule/` 里的快照本身留住。
 Git 主账本则在仓库根目录每天 commit，历史本身不会因为 zip 轮换而丢失。
+
+### `state/installed.json`：装的是哪个版本
+
+每次 `python install.py` 收尾都会写 `<工作区>/state/installed.json`（`--dry-run` 不写；
+重装幂等覆盖；写失败只告警，不影响安装本身）：
+
+| 字段 | 值 | 用途 |
+|---|---|---|
+| `version` | git commit sha；无 git 时退到包版本 `rtc-kit`；都没有则 `null` | 回滚时 `git checkout <version>` 精确回到安装当时 |
+| `tzdata` | IANA 时区库版本；`null` 表示走系统库（Windows 上正常） | 判断时刻计算用的是哪套时区数据 |
+| `installedAt` | ISO 8601，带时区偏移 | 对上「哪次装的」，以及哪些备份在它之前 |
+| `harness` | `hermes` / `workbuddy` / `generic` | 换宿主、换机器时先看这一项 |
+
+**回滚按这个文件比对，不靠记忆**：先看 `version` 把仓库切回那个提交，再看
+`installedAt` 选那之后的备份恢复数据。`harness` 或 `version` 与预期不符时，先确认
+「是不是换了宿主 / 换了工作区」，再去动数据。
 
 ---
 

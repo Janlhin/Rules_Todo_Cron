@@ -11,8 +11,12 @@
 | 业务契约 | plan → due → ack → rollover 的状态转换、输出与退出码 | [behavior-contract.md](behavior-contract.md) |
 | 意图旁路账本 | intents.json 结构、幂等键、TTL、告警节流与人工确认路径 | [intent-ledger.md](intent-ledger.md) |
 | 时区模型 | IANA 时区、旧固定偏移回退、DST 与双时区换算口径 | [timezone.md](timezone.md) |
+| 时间模型（JSCalendar） | JSCalendar 对象 / RFC 9557 字符串 / ICS 出口三层分工、单向生成、冲突与 DST 策略、默认值不写回 | [time-model.md](time-model.md) |
+| ICS 交换契约 | RFC 5546 安全子集：PUBLISH / UID / DTSTAMP / SEQUENCE，不做 iTIP 调度 | [ics-contract.md](ics-contract.md) |
 | NLU L0/L1 | 确定性中文时间解析：支持范围、不支持清单、歧义口径与依赖纪律 | [nlu-l0-l1.md](nlu-l0-l1.md) |
 | 渠道 adapter 抽象 | 可插拔渠道设计层、配置与 dry-run 验收、用户待定事项 | [channel-adapter.md](channel-adapter.md) |
+| 通知送达网关 | 渠道聚合层：一条消息多路投递、逐路留账与失败不静默 | [notify-gateway.md](notify-gateway.md) |
+| 早晚报主动写作（方案调研） | 素材来源、兜底窗口与单一输出所有者：让模型按时点成文而不是被临时问 | [proactive-report-design.md](proactive-report-design.md) |
 | 组提醒与 ack 挑选 | 联播窗口 `--repeat/--interval` 用法、停止口径与自动挑选优先级 | [repeat-windows.md](repeat-windows.md) |
 | 来源与许可边界 | 与上游项目的关系、许可结论 | [attribution.md](attribution.md) |
 
