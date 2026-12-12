@@ -42,6 +42,21 @@
           "type": "array",
           "description": "重复规则（RFC 8984 recurrenceRules）。只描述规则，不预展开实例——展开属于读取方能承受时才做（见 docs/time-model.md §7）。",
           "items": { "$ref": "#/$defs/recurrenceRule" }
+        },
+        "alerts": {
+          "type": "array",
+          "description": "默认提醒（RFC 8984 alerts），如提前 15 分钟 display。动作只接受 display；多通道由宿主交付层负责。",
+          "items": { "$ref": "#/$defs/alert" }
+        },
+        "alertOverrides": {
+          "type": "object",
+          "description": "按 recurrenceId 覆盖单条实例的提醒（RFC 8984 alertOverrides）。",
+          "additionalProperties": { "$ref": "#/$defs/alert" }
+        },
+        "recurrenceOverrides": {
+          "type": "object",
+          "description": "按 recurrenceId 覆盖单条实例的字段（RFC 8984 recurrenceOverrides），如改期或取消。",
+          "additionalProperties": { "$ref": "#/$defs/partialEvent" }
         }
       },
       "allOf": [
@@ -81,6 +96,29 @@
       "description": "ISO 8601 时长（RFC 8984 duration），例 PT25M / P1D / PT1H30M；允许负值。至少要有一个数字与一个单位，不接受裸 P / PT。",
       "pattern": "^-?P([0-9]+W|([0-9]+Y)?([0-9]+M)?([0-9]+D)?(T([0-9]+H)?([0-9]+M)?([0-9]+S)?)?)$",
       "not": { "pattern": "(P|T)$" }
+    },
+    "alert": {
+      "type": "object",
+      "required": ["action", "trigger"],
+      "properties": {
+        "action": { "enum": ["display"], "description": "提醒动作。RTC 只建模 display；投递渠道由宿主层决定。" },
+        "trigger": { "$ref": "#/$defs/duration", "description": "相对触发点，取负值表示提前，如 -PT15M。" },
+        "relatedTo": { "enum": ["start", "end"], "description": "触发点锚在事件起点还是终点，默认 start。" }
+      },
+      "additionalProperties": true
+    },
+    "partialEvent": {
+      "type": "object",
+      "description": "实例级覆盖：只写要改的字段，不重复完整 Event。",
+      "properties": {
+        "start": { "$ref": "#/$defs/localOrUtc" },
+        "timeZone": { "type": "string", "minLength": 1 },
+        "duration": { "$ref": "#/$defs/duration" },
+        "title": { "type": "string", "minLength": 1 },
+        "status": { "enum": ["confirmed", "cancelled", "tentative"] },
+        "alerts": { "type": "array", "items": { "$ref": "#/$defs/alert" } }
+      },
+      "additionalProperties": true
     },
     "recurrenceRule": {
       "type": "object",

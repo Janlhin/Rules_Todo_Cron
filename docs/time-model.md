@@ -143,7 +143,25 @@ P4 之前的历史行为，必须保持逐字节兼容，不要在迁移前改�
 - 展开只发生在需要判定的那一侧（`plan` 生成当日窗口），且必须可重算、幂等；
 - 规则变更只改规则本身，不回溯改已落盘的历史实例——已确认的实例是合法历史（#160 语义）。
 
-## 9. 边界：本阶段不做什么
+## 9. RTC 窗口 → JSCalendar 映射（#199）
+
+标准属性优先，`x-rtc:` 只保留标准无法表达的调度审计字段。
+
+| RTC 窗口字段 | JSCalendar 位置 | 说明 |
+|---|---|---|
+| `id` / `ocid` | `uid` | 稳定身份；改期、取消都不换 |
+| `start` / `end` | `start` + `duration` | 本地墙钟配 `timeZone`，UTC 形式以 `Z` 结尾 |
+| `dateTypes` / `validFrom` / `validUntil` | `recurrenceRules`（`byDay` / `until`） | 只写规则，不预展开实例 |
+| `intervalMin` + `expectFires` | `recurrenceRules`（`frequency: minutely`, `interval`, `count`） | 同时保留 `x-rtc:expectFires` 供审计核对 |
+| `preRemind` / `ddlLadder` | `alerts`（`trigger: -PT…`, `relatedTo: start|end`） | 动作只建模 `display`；投递渠道由宿主层决定 |
+| 单条实例改期 / 取消 | `recurrenceOverrides[recurrenceId]` | 只写被改字段；取消写 `status: cancelled` |
+| 单条实例改提醒 | `alertOverrides[recurrenceId]` | 覆盖该实例的 `alerts`，不改全局规则 |
+| `state` / `ackedAt` / `missedReason` / `fireCount` | `x-rtc:*` | 运行账本与审计，不属于 JSCalendar 事件定义 |
+
+`recurrenceOverrides` / `alertOverrides` 是**例外**，不是预展开结果（§8）；没有例外的长期周期仍然只有一行规则。
+RFC 5545 ICS 导出保持同一身份与 `SEQUENCE` 口径（#198），RFC 9557 字符串仍只由对象单向生成（§3）。
+
+## 10. 边界：本阶段不做什么
 
 | 项 | 状态 |
 |---|---|
@@ -153,7 +171,7 @@ P4 之前的历史行为，必须保持逐字节兼容，不要在迁移前改�
 | 9557 字符串反向解析 | **永不做**（§3） |
 | 新旧格式双写 | 不做；P4 一次性切换，旧文件归档 `state/legacy/` 作回滚点 |
 
-## 10. 验证
+## 11. 验证
 
 ```bash
 python code/tests/test_jscalendar.py

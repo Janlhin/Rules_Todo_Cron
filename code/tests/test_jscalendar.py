@@ -438,5 +438,54 @@ class DefaultsConstantCase(unittest.TestCase):
             jsc.DEFAULTS["duration"] = "P1D"  # type: ignore[index]
 
 
+@unittest.skipUnless(HAVE_JSONSCHEMA, "本解释器没有 jsonschema")
+class SchedulingContractCase(unittest.TestCase):
+    """#199：RTC 提醒/周期语义映射到 JSCalendar 标准属性，schema 与运行时同口径。"""
+
+    def _scheduled(self, **extra: object) -> dict[str, object]:
+        obj = _event(
+            recurrenceRules=[{"frequency": "daily", "count": 10}],
+            alerts=[{"action": "display", "trigger": "-PT15M", "relatedTo": "start"}],
+            **{"x-rtc:expectFires": 10},
+        )
+        obj.update(extra)
+        return obj
+
+    def test_schema_accepts_alerts_and_overrides(self):
+        obj = self._scheduled(
+            recurrenceOverrides={"2026-12-08T07:00:00": {"status": "cancelled"}},
+            alertOverrides={"2026-12-09T07:00:00": {"action": "display", "trigger": "-PT5M"}},
+        )
+        self.assertEqual(_errors(obj), [])
+        jsc.validate_event(obj)
+
+    def test_schema_rejects_bad_alert_shape(self):
+        for bad in (
+            {"action": "email", "trigger": "-PT15M"},
+            {"action": "display", "trigger": "15M"},
+            {"action": "display", "trigger": "-PT15M", "relatedTo": "middle"},
+        ):
+            obj = self._scheduled(alerts=[bad])
+            self.assertTrue(_errors(obj), f"schema 应拒绝 alert={bad!r}")
+
+    def test_runtime_validator_rejects_bad_alert_shape(self):
+        with self.assertRaisesRegex(jsc.JSCalendarError, "action"):
+            jsc.validate_event(self._scheduled(alerts=[{"action": "email", "trigger": "-PT15M"}]))
+        with self.assertRaisesRegex(jsc.JSCalendarError, "trigger"):
+            jsc.validate_event(self._scheduled(alerts=[{"action": "display", "trigger": "PT"}]))
+
+    def test_runtime_validator_rejects_bad_overrides(self):
+        with self.assertRaisesRegex(jsc.JSCalendarError, "recurrenceId"):
+            jsc.validate_event(self._scheduled(recurrenceOverrides={"": {"status": "cancelled"}}))
+        with self.assertRaisesRegex(jsc.JSCalendarError, "status"):
+            jsc.validate_event(self._scheduled(recurrenceOverrides={"2026-12-08": {"status": "done"}}))
+
+    def test_private_expect_fires_survives_standard_mapping(self):
+        obj = self._scheduled()
+        jsc.validate_event(obj)
+        self.assertEqual(obj["x-rtc:expectFires"], 10)
+        self.assertIn("alerts", jsc.serialize_event(obj))
+
+
 if __name__ == "__main__":
     unittest.main()

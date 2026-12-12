@@ -115,6 +115,9 @@ _RECURRENCE_FREQUENCIES = frozenset(
 )
 
 
+_ALERT_ACTIONS = frozenset({"display"})
+
+
 class JSCalendarError(ValueError):
     """对象或 RFC 9557 生成被契约拒绝：冲突与歧义必须显式失败，禁止静默兜底。"""
 
@@ -230,6 +233,37 @@ def _check_extension_key(key: object) -> None:
         raise JSCalendarError(f"私有扩展必须写成 x-rtc:<名字>（字母数字开头）：{key!r}")
 
 
+def _check_alerts(value: object, what: str) -> None:
+    """RFC 8984 alerts 的运行期薄校验（与 schema 同口径，不展开实例）。"""
+    if value is None:
+        return
+    if not isinstance(value, list):
+        raise JSCalendarError(f"{what} 必须是数组")
+    for alert in value:
+        if not isinstance(alert, Mapping):
+            raise JSCalendarError(f"{what} 项必须是对象：{alert!r}")
+        if alert.get("action") not in _ALERT_ACTIONS:
+            raise JSCalendarError(f"{what} action 只支持 display：{alert.get('action')!r}")
+        trigger = alert.get("trigger")
+        if not isinstance(trigger, str) or not _valid_duration(trigger):
+            raise JSCalendarError(f"{what} trigger 必须是 ISO 8601 时长：{trigger!r}")
+        related = alert.get("relatedTo")
+        if related is not None and related not in ("start", "end"):
+            raise JSCalendarError(f"{what} relatedTo 只能是 start / end：{related!r}")
+
+
+def _check_partial_event(value: Mapping[str, Any], what: str) -> None:
+    """recurrenceOverrides 的值只写要改的字段；形状错了当场拒绝。"""
+    if "start" in value and not isinstance(value["start"], str):
+        raise JSCalendarError(f"{what}.start 必须是字符串")
+    if "duration" in value and not _valid_duration(str(value["duration"])):
+        raise JSCalendarError(f"{what}.duration 不是合法时长：{value['duration']!r}")
+    if "status" in value and value["status"] not in ("confirmed", "cancelled", "tentative"):
+        raise JSCalendarError(f"{what}.status 不在 RFC 8984 枚举内：{value['status']!r}")
+    if "alerts" in value:
+        _check_alerts(value["alerts"], f"{what}.alerts")
+
+
 def strip_defaults(obj: Mapping[str, Any]) -> dict[str, Any]:
     """序列化前整理：必填永远保留；自有可选与 ``x-rtc:*`` 的 ``None``/默认值裁掉；未知属性原样保留。
 
@@ -311,6 +345,22 @@ def validate_event(obj: Mapping[str, Any]) -> None:
         for rule in rules:
             if not isinstance(rule, Mapping) or rule.get("frequency") not in _RECURRENCE_FREQUENCIES:
                 raise JSCalendarError(f"recurrenceRules 项缺少合法 frequency：{rule!r}")
+    _check_alerts(obj.get("alerts"), "alerts")
+    for name in ("alertOverrides", "recurrenceOverrides"):
+        raw = obj.get(name)
+        if raw is None:
+            continue
+        if not isinstance(raw, Mapping):
+            raise JSCalendarError(f"{name} 必须是按 recurrenceId 索引的对象")
+        for key, value in raw.items():
+            if not isinstance(key, str) or not key:
+                raise JSCalendarError(f"{name} 的 recurrenceId 必须是非空字符串：{key!r}")
+            if not isinstance(value, Mapping):
+                raise JSCalendarError(f"{name}[{key}] 必须是对象")
+            if name == "alertOverrides":
+                _check_alerts([value], f"{name}[{key}]")
+            else:
+                _check_partial_event(value, f"{name}[{key}]")
     for key in obj:
         if isinstance(key, str) and key.startswith("x-"):
             _check_extension_key(key)
