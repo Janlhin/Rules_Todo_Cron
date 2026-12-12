@@ -70,6 +70,24 @@ _REQUIRED_KEYS: tuple[str, ...] = ("@type", "uid", "start")
 #: ``title`` 不在表里：显式空串是「缺信息」，按 schema 拒绝，不当成默认值悄悄裁掉。
 DEFAULTS: Mapping[str, object] = MappingProxyType({"@type": "Event", "duration": "PT0S"})
 
+#: 本层自有的可选属性：``None`` 视为缺省，序列化时裁掉；未知属性不在此列。
+_OWNED_OPTIONAL: frozenset[str] = frozenset(
+    {
+        "timeZone",
+        "duration",
+        "title",
+        "description",
+        "status",
+        "privacy",
+        "created",
+        "updated",
+        "recurrenceRules",
+    }
+)
+
+#: RTC 自有扩展前缀：``None`` 同样视为缺省，裁掉。
+_EXTENSION_PREFIX = "x-rtc:"
+
 #: 序列化时的字段顺序，其余（含 ``x-rtc:*``）按字典序追加，保证内容可复现。
 _FIELD_ORDER: tuple[str, ...] = (
     "@type",
@@ -213,12 +231,23 @@ def _check_extension_key(key: object) -> None:
 
 
 def strip_defaults(obj: Mapping[str, Any]) -> dict[str, Any]:
-    """等于默认值的属性不写回；``None`` 也不写回（可选属性的空值不是「有值」）。"""
+    """序列化前整理：必填永远保留；自有可选与 ``x-rtc:*`` 的 ``None``/默认值裁掉；未知属性原样保留。
+
+    「``None`` ≡ 缺省」只对本层自己读写的键成立；未知键（含其它厂商前缀）连同 ``None``
+    一并原样吞吐，不递归进值内部。
+    """
     out: dict[str, Any] = {}
     for key, value in obj.items():
-        if key not in _REQUIRED_KEYS and (value is None or (key in DEFAULTS and DEFAULTS[key] == value)):
-            continue
-        out[key] = value
+        if key in _REQUIRED_KEYS:
+            out[key] = value
+        elif key in _OWNED_OPTIONAL or key.startswith(_EXTENSION_PREFIX):
+            if value is None:
+                continue
+            if key in DEFAULTS and DEFAULTS[key] == value:
+                continue
+            out[key] = value
+        else:
+            out[key] = value
     return out
 
 
