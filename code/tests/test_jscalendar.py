@@ -384,6 +384,43 @@ class UnknownPropertyCase(unittest.TestCase):
         self.assertEqual(jsc.serialize_event(again), jsc.serialize_event(obj))
 
 
+class OwnedOptionalCoverageCase(unittest.TestCase):
+    """_OWNED_OPTIONAL must cover every optional Event property the schema declares.
+
+    Otherwise a null on that property is kept as if it were an unknown property.
+    """
+
+    def test_owned_list_covers_schema_event_properties(self):
+        schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+        declared = set(schema["$defs"]["event"]["properties"])
+        optional = declared - set(jsc._REQUIRED_KEYS)
+        missing = sorted(optional - set(jsc._OWNED_OPTIONAL))
+        self.assertEqual(missing, [], f"declared in the schema but not listed as owned optional: {missing}")
+
+    def test_alert_and_override_nulls_dropped(self):
+        obj = _event(alerts=None, alertOverrides=None, recurrenceOverrides=None)
+        out = json.loads(jsc.serialize_event(obj))
+        for key in ("alerts", "alertOverrides", "recurrenceOverrides"):
+            self.assertNotIn(key, out)
+
+    def test_alert_and_override_values_kept(self):
+        alerts = [{"action": "display", "trigger": "-PT15M"}]
+        overrides = {"2026-12-13T09:00:00": {"status": "cancelled"}}
+        obj = _event(alerts=alerts, recurrenceOverrides=overrides)
+        again = jsc.load_event(jsc.serialize_event(obj))
+        self.assertEqual(again["alerts"], alerts)
+        self.assertEqual(again["recurrenceOverrides"], overrides)
+
+    @unittest.skipUnless(HAVE_JSONSCHEMA, "本解释器没有 jsonschema")
+    def test_serialized_owned_nulls_pass_schema(self):
+        # timeZone excluded: a local start without timeZone is rejected by design (time-model §5).
+        schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+        optional = set(schema["$defs"]["event"]["properties"]) - set(jsc._REQUIRED_KEYS)
+        nulls = {key: None for key in sorted(optional) if key != "timeZone"}
+        out = json.loads(jsc.serialize_event(_event(**nulls)))
+        self.assertEqual(_errors(out), [])
+
+
 class WindowProjectionCase(unittest.TestCase):
     """从现有账本窗口字段投影，缺字段不补默认值。"""
 
