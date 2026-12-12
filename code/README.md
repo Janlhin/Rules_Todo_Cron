@@ -14,6 +14,7 @@
 | `rtc_calindex.py` | L2 事件 SQL 只读索引：`state/calendar-index.db`，`rebuild` 从全部 `.ics` 重建，与直扫逐条对账 | 仅标准库 |
 | `rtc_migrate.py` | 离线迁移工具：旧窗口 → 事件影子账本（P1）；`--to-ics` 迁到 `.ics` + 索引，并从 `.ics` 重建影子视图（P2，dry-run/备份/幂等/rollback） | 仅标准库 |
 | `rtc_recovery.py` | 停摆恢复：陈旧心跳 + 账本滞后双证据识别、停摆期间错过的窗口归档、恢复提示文本 | 仅标准库 |
+| `rtc_wake.py` | 重启唤醒素材生成器（issue #104）：errors.md 待复盘 + 账本对账 + 未完成汇报，只读不调模型；同一停摆幂等一次 | 仅标准库 |
 | `rtc_event_cmd.py` | L2 P5 事件级 CRUD：`create` / `edit` / `complete` / `cancel`（含当天 `--undo`）+ owner / deadline / reminderPolicy；`create --when` 接 NLU 短语（惰性 import `rtc_nlu`）；事件写命令层，不进 tick 热路径 | 仅标准库 |
 | `rtc_query.py` | L2 P6 只读查询：事件 + 旧窗口合并视图，日期/年份/区间与关键词/类型/归属筛选；`recurring` 交 `rtc_rrule` 按区间展开 occurrence 实例（带 `ocid`），`show` 按事件定义返回，`export --ics` 走 P2 序列化层；不写状态、不进 tick 热路径 | 仅标准库 |
 | `rtc_brief.py` | 行程简报（写回 `AGENTS.md`）与 `schedule` / `history` / `events` / `stats` / `status` 的展示 | 仅标准库 |

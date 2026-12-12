@@ -19,7 +19,7 @@
                    [--harness-scripts-dir DIR] [--harness-skills-dir DIR] [--skills-category NAME]
                    [--code-src DIR] [--timezone Asia/Shanghai | --tz-offset "+08:00"]
                    [--yes] [--dry-run] [--force] [--setup-cron] [--no-ics] [--no-git]
-                   [--with-evening-report] [--with-followup]
+                   [--with-evening-report] [--with-followup] [--boot-hook]
 
 说明：
   - 本脚本只用标准库，跨平台。
@@ -948,6 +948,38 @@ def register_host_project(workspace: Path, dry_run: bool, name: str = "rtc") -> 
     return 0
 
 
+BOOT_HOOK_TEMPLATES = (
+    ("rtc-boot-wake.ps1", "platform/boot-wake.ps1.tmpl"),
+    ("rtc-boot-wake.schtasks.txt", "platform/boot-wake.schtasks.txt.tmpl"),
+    ("rtc-boot-wake.service", "platform/boot-wake.service.tmpl"),
+)
+
+
+def install_boot_hook(repo: Path, scripts_dir: Path, workspace: Path, dry_run: bool) -> list[str]:
+    """生成开机/登录唤醒钩子生成物（issue #104）。
+
+    模板里只有 ``{{CODE_DIR}}`` / ``{{WORKSPACE_DIR}}`` 占位符；安装时填死写进
+    ``<workspace>/hooks/``。脚本顺序固定：先 ``due --bootstrap`` 修账本，再
+    ``rtc_wake.py`` 出素材。真正拉起模型、写宿主执行记录不在本脚本职责内。
+    """
+    hooks_dir = workspace / "hooks"
+    generated: list[str] = []
+    for dst_name, rel in BOOT_HOOK_TEMPLATES:
+        tpl = repo / rel
+        if not tpl.is_file():
+            print(f"[install] 跳过开机钩子模板缺失：{rel}", file=sys.stderr)
+            continue
+        text = substitute_skill(tpl.read_text(encoding="utf-8"), scripts_dir, workspace)
+        if dry_run:
+            print(f"[install] 将写入开机钩子 {hooks_dir / dst_name}")
+        else:
+            hooks_dir.mkdir(parents=True, exist_ok=True)
+            _write_text(hooks_dir / dst_name, text)
+            print(f"[install] 已写入开机钩子 {dst_name}")
+        generated.append(dst_name)
+    return generated
+
+
 def optional_cron_templates(args: argparse.Namespace) -> list[str]:
     """可选汇报 job 的打印模板（只返回文本，永远不执行）。
 
@@ -1236,6 +1268,15 @@ def run(args: argparse.Namespace) -> int:
             if rc != 0:
                 print(f"[install] 命令返回 {rc}，请检查网关与权限", file=sys.stderr)
 
+    # 6/6 开机唤醒钩子（可选，issue #104）
+    if getattr(args, "boot_hook", False):
+        print("\n[install] 6/6 生成开机唤醒钩子")
+        install_boot_hook(repo, scripts_dir, workspace, dry_run)
+        print("  顺序：先 due --bootstrap 修账本，再 rtc_wake.py 出恢复素材；")
+        print("  真正拉起模型、写宿主执行记录由宿主完成（见 docs/boot-wake.md）。")
+    else:
+        print("\n[install] 6/6 开机唤醒钩子：未要求（加 --boot-hook 生成）")
+
     if smoke_rc == 1:
         return 1
     if smoke_rc == 2:
@@ -1289,6 +1330,11 @@ def main() -> int:
         help=f"自检最多等多少秒（默认 {SMOKE_DEFAULT_WAIT}）",
     )
     ap.add_argument("--setup-cron", action="store_true", help="尝试执行 hermes cron create（需网关在跑）")
+    ap.add_argument(
+        "--boot-hook",
+        action="store_true",
+        help="生成开机/登录唤醒钩子生成物（启动脚本 + 注册命令文本），默认关，不改既有安装行为",
+    )
     ap.add_argument(
         "--with-evening-report",
         action="store_true",
