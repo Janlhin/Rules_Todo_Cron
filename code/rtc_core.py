@@ -470,6 +470,7 @@ _ROUTINE_KEYS = ("version", "alarmWindows", "dateTypes")
 _WINDOW_KEYS = frozenset(
     {
         "ackHints",
+        "byMonthDay",
         "canceled",
         "checklist",
         "checklistRepeat",
@@ -514,9 +515,42 @@ def parse_duration_minutes(value: Any, *, field: str, window_id: str | None = No
     return n if m.group(2) == "m" else n * 60
 
 
+def _check_month_days(w: dict[str, Any]) -> None:
+    """byMonthDay 的形状校验：1–31 的整数数组，不重复；空数组等同未设置。
+
+    这里只拦「写错了」的形态。真正的生效判定在 `month_rule_allows`：
+    不在名单里的日期是**合法空日**，不是配置错误——不能拿去告警。
+
+    越界 / 重复 / 与 oneOff 并用都是契约级约束（`contract/routine.schema.json`
+    已经声明），按「未知字段」同一口径退 ContractViolation：直接拒绝、不触发
+    自愈，否则底稿会把用户刚写下的其它改动一起抹掉（issue #185）。
+    """
+    raw = w.get("byMonthDay")
+    if raw is None:
+        return
+    wid = w.get("id") or "?"
+    if not isinstance(raw, list):
+        raise ContractViolation(f"窗口 {wid} 的 byMonthDay 应为日期数组（如 [1, 15]），实际是 {raw!r}")
+    seen: set[int] = set()
+    for value in raw:
+        # bool 是 int 的子类：true/false 混进来必须是错误，不能悄悄当成 1/0
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ContractViolation(f"窗口 {wid} 的 byMonthDay 只接受 1–31 的整数，收到 {value!r}")
+        if not 1 <= value <= 31:
+            raise ContractViolation(f"窗口 {wid} 的 byMonthDay 只接受 1–31，收到 {value}")
+        if value in seen:
+            raise ContractViolation(f"窗口 {wid} 的 byMonthDay 有重复日期：{value}（同一月份日只该写一次）")
+        seen.add(value)
+    if raw and w.get("oneOff"):
+        raise ContractViolation(
+            f"窗口 {wid} 的 byMonthDay 不能与 oneOff 同时使用：一次性提醒只活一天，月规则在它身上没有意义"
+        )
+
+
 def _check_window_policy(w: dict[str, Any]) -> None:
-    """提前提醒 / 阶梯策略的形状校验。缺省字段不参与判定，旧配置行为不变。"""
+    """提前提醒 / 阶梯 / 每月固定日的形状校验。缺省字段不参与判定，旧配置行为不变。"""
     wid = w.get("id")
+    _check_month_days(w)
     if w.get("preRemind") is not None:
         parse_duration_minutes(w["preRemind"], field="preRemind", window_id=wid)
     ladder = w.get("ddlLadder")
@@ -1176,6 +1210,17 @@ def in_valid_range(w: dict[str, Any], day_iso: str) -> bool:
     return not (vu and day_iso > vu)
 
 
+def month_rule_allows(w: dict[str, Any], d: date) -> bool:
+    """「每月固定日」是否允许这一天（issue #185）。
+
+    省略 byMonthDay / 空数组 = 不限制，一律允许——旧配置走的还是这条，
+    行为与引入该字段前逐字节一致。不在名单里的一个月日只是「今天不生成」，
+    属于合法空日，不是配置错误。
+    """
+    days = w.get("byMonthDay") or []
+    return not days or d.day in [int(x) for x in days]
+
+
 def day_disabled(routine: dict[str, Any], kind: str) -> bool:
     """该日期类型被契约显式禁用（weekendAlarms / holidayAlarms = false）。
 
@@ -1335,8 +1380,15 @@ def build_windows(
     # 显式跳过的日期（推迟产生的）——这一天不响
     skipped = [w for w in ranged if day_iso in (w.get("skipDates") or [])]
     dated = [w for w in ranged if day_iso not in (w.get("skipDates") or [])]
+    # 每月固定日（byMonthDay）：今天不在名单里就不生成这个窗口。
+    # 与有效期同一套降级口径——「今天本来就不该响」是合法空日，不抛错、不告警。
+    # 只有「所有窗口都被月规则挡掉」才是合法空日；只要还有窗口过了月规则、
+    # 只是被 dateTypes 排除，仍按既有的「今天没有任何窗口」报配置问题，别让
+    # 一条月规则把另一条窗口的 dateTypes 写错静默盖住。
+    on_month = [w for w in dated if month_rule_allows(w, d)]
+    month_filtered = bool(dated) and not on_month
     out = []
-    for w in dated:
+    for w in on_month:
         allowed = w.get("dateTypes") or []
         if allowed and kind not in allowed:
             continue
@@ -1426,6 +1478,10 @@ def build_windows(
             return []
         if not dated:
             # 所有窗口都不在有效期内，或都被显式跳过：合法空日，静默。
+            return []
+        if month_filtered:
+            # 今天的月日不在 byMonthDay 名单里：合法空日，静默（不是配置错误，
+            # 不能报「今天没有任何窗口」——那会让 1 号之外每天都像坏了一样）。
             return []
         if skipped:
             # 今天有窗口被显式跳过，其余的又被 dateTypes 排除 → 合法空日
@@ -1716,6 +1772,14 @@ def simulate_day(routine: dict[str, Any], d: date, paused: dict[str, Any] | None
                 skipped.append({"id": w["id"], "reason": "不在有效期"})
             elif day_iso in (w.get("skipDates") or []):
                 skipped.append({"id": w["id"], "reason": "这一天被推迟（postpone）"})
+            elif not month_rule_allows(w, d):
+                # 与「不在有效期」同一套口径：合法空日，不是配置错误
+                skipped.append(
+                    {
+                        "id": w["id"],
+                        "reason": f"不在每月固定日（not_in_month_rule，byMonthDay={w['byMonthDay']}）",
+                    }
+                )
             elif w.get("dateTypes") and kind not in w["dateTypes"]:
                 skipped.append({"id": w["id"], "reason": f"只在这些日期类型响：{'/'.join(w['dateTypes'])}"})
     windows.sort(key=lambda x: x["start"])
@@ -3979,6 +4043,30 @@ def _parse_hhmm(value: str, what: str) -> time | None:
         return None
 
 
+def _parse_by_month_day(values: list[str]) -> tuple[list[int], str | None]:
+    """把 `--by-month-day` 的多次取值 / 逗号写法统一成排序去重的 int 数组。
+
+    `--by-month-day 1 --by-month-day 15` 与 `--by-month-day 1,15` 等价；
+    全角逗号也认（用户从聊天里复制过来常常是「1，15」）。
+    解析完为空 = 用户显式说「不限制」，返回空数组，由调用方按未设置处理。
+    返回 `(数组, 错误说明)`；错误说明非 None 时数组为空、调用方应退 3。
+    """
+    days: set[int] = set()
+    for raw in values:
+        for token in str(raw).replace("，", ",").split(","):
+            token = token.strip()
+            if not token:
+                continue
+            try:
+                n = int(token)
+            except ValueError:
+                return [], f"--by-month-day 只接受 1–31 的整数，收到 {token!r}"
+            if not 1 <= n <= 31:
+                return [], f"--by-month-day 只接受 1–31 的日期，收到 {n}"
+            days.add(n)
+    return sorted(days), None
+
+
 def cmd_add_window(args: argparse.Namespace) -> int:
     """新增或更新一个周期窗口；写入走 digest 守卫 + 统一印章。
 
@@ -4050,6 +4138,24 @@ def cmd_add_window(args: argparse.Namespace) -> int:
         w["validUntil"] = args.valid_until
     if getattr(args, "oneoff", False):
         w["oneOff"] = True
+    # 每月固定日（#185）：`--by-month-day 1` = 每月 1 号；与有效期/日期类型叠加。
+    # 与一次性提醒互斥——一次性的身份就是「那一天」，月规则在它身上没有意义。
+    if getattr(args, "by_month_day", None) is not None:
+        month_days, why = _parse_by_month_day(args.by_month_day)
+        if why:
+            print(f"add-window: {why}", file=sys.stderr)
+            return 3
+        if month_days and (w.get("oneOff") or getattr(args, "oneoff", False)):
+            print("add-window: --by-month-day 不能配 --oneoff（一次性窗口只活一天）", file=sys.stderr)
+            return 3
+        if month_days and getattr(args, "date", None) is not None:
+            print("add-window: --by-month-day 不能配 --date（--date 只服务 --oneoff）", file=sys.stderr)
+            return 3
+        if month_days:
+            w["byMonthDay"] = month_days
+        else:
+            # 空值 = 显式取消月规则（--update 时把旧字段清掉，否则它永远生效）
+            w.pop("byMonthDay", None)
     # 「明天 9 点提醒我」这种一句话诉求：--oneoff + --date 就是它的最短写法。
     # 日期只能落到 validFrom/validUntil，绝不能混进 --start（那是 #80 的现场事故）。
     if getattr(args, "date", None) is not None:
@@ -4183,7 +4289,13 @@ def cmd_add_window(args: argparse.Namespace) -> int:
     )
     print(
         f"add-window: {args.id} 已写入（{w['start']}–{w['end']}，每 {interval} 分钟，"
-        f"共 {computed} 次）；下次 plan 生效",
+        f"共 {computed} 次）"
+        + (
+            "；只在每月 " + "、".join(str(x) for x in w["byMonthDay"]) + " 号生效"
+            if w.get("byMonthDay")
+            else ""
+        )
+        + "；下次 plan 生效",
         file=sys.stderr,
     )
     return 0
@@ -5053,6 +5165,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     saw.add_argument("--valid-from", dest="valid_from", help="生效日期 YYYY-MM-DD")
     saw.add_argument("--valid-until", dest="valid_until", help="失效日期 YYYY-MM-DD")
+    saw.add_argument(
+        "--by-month-day",
+        "--byMonthDay",
+        dest="by_month_day",
+        action="append",
+        metavar="N",
+        help="每月固定日 1–31（可重复或逗号分隔，如 1 或 1,15）；与 --oneoff/--date 互斥",
+    )
     saw.add_argument(
         "--oneoff",
         action="store_true",

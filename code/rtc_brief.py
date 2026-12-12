@@ -56,6 +56,29 @@ def preview_schedule(
     return core.schedule_snapshot(routine, kind, windows, day_iso, "")
 
 
+def month_rule_note(routine: dict[str, Any], day_iso: str) -> str | None:
+    """这一天因「每月固定日」被排除的窗口说明；没有就返回 None。
+
+    这是「今天不生成」而不是「配置有错」：查询视图要说清楚原因，
+    否则用户看到「窗口：（无）」会以为自己刚写的提醒丢了（issue #185）。
+    """
+    try:
+        d = date.fromisoformat(day_iso)
+    except ValueError:
+        return None
+    ids = [
+        str(w.get("id"))
+        for w in routine.get("alarmWindows") or []
+        if (w.get("byMonthDay") or [])
+        and not w.get("disabled")
+        and core.in_valid_range(w, day_iso)
+        and not core.month_rule_allows(w, d)
+    ]
+    if not ids:
+        return None
+    return "每月固定日不匹配（not_in_month_rule），今天不生成：" + "、".join(ids)
+
+
 def outcome_text(r: dict[str, Any]) -> str:
     """把一条执行结果说成人话。"""
     st = str(r.get("state") or "")
@@ -208,6 +231,7 @@ def cmd_schedule(args: argparse.Namespace) -> int:
         return 4
     path = core.SCHEDULE_DIR / f"{args.date}.json"
     s = _read_snapshot(path) if path.exists() else None
+    routine: dict[str, Any] | None = None
     if s is not None:
         source = "快照"
     else:
@@ -215,8 +239,9 @@ def cmd_schedule(args: argparse.Namespace) -> int:
             print(f"schedule: 快照 {path.name} 损坏，改按配置推算", file=sys.stderr)
         # 没有快照：该日期还没到（或那天没跑 plan）。按配置推算。
         errs: list[str] = []
+        routine = core.load_routine()
         try:
-            s = preview_schedule(core.load_routine(), args.date, errs)
+            s = preview_schedule(routine, args.date, errs)
         except core.Validation:
             s = None
         if errs:
@@ -270,6 +295,9 @@ def cmd_schedule(args: argparse.Namespace) -> int:
             print(f"  {'—':<13} {'':<12} （计划里没有，但有结果）  → {outcome_text(results[k])}")
     else:
         print("窗口：（无）")
+        note = month_rule_note(routine, args.date) if routine is not None else None
+        if note:
+            print(f"  {note}")
     if s["rollcalls"]:
         print("播报：")
         for c in s["rollcalls"]:

@@ -104,6 +104,13 @@
           "items": { "enum": ["workday", "weekend", "holiday"] },
           "description": "空/省略 = 每天都生效"
         },
+        "byMonthDay": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "type": "integer", "minimum": 1, "maximum": 31 },
+          "description": "只在每月的这些日期生效（1–31，可多值）。生效条件是本字段、validFrom/validUntil、dateTypes 三者同时满足：任何一个不满足，这一天就不生成这个窗口（合法空日，不是配置错误）。小月没有 31 号就自然跳过，不补到月末。省略或空数组 = 每天都可以（旧配置行为不变）。不能与 oneOff 同时使用"
+        },
         "oneOff": {
           "type": "boolean",
           "description": "true = 一次性提醒：只在 validFrom 当天存在，且只响一次。送达即完成（state=delivered），不需要确认。end 建议比 start 晚 10-15 分钟，用于容忍 cron 恰好错过 start 那一分钟"
