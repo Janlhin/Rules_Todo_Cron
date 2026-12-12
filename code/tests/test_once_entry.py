@@ -29,24 +29,40 @@ from test_rtc import ENV, RtcCase, base_routine  # noqa: E402
 ONCE = REPO / "code" / "rtc_once.py"
 
 
-class TestOnceEntry(RtcCase):
-    """rtc_once.py 写入口：登记一条 oneOff，随后只跑 plan，不碰 due。"""
+def invoke_once(ws: Path, *argv: str):
+    """在给定工作区跑一次 rtc_once.py（子进程），返回 (rc, stdout, stderr)。"""
+    cmd = [sys.executable, str(ONCE), *argv, "--workspace", str(ws)]
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=ENV,
+    )
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+class _OnceCase(RtcCase):
+    """rtc_once.py 用例的共同底座：子进程跑入口 + 读回时刻表窗口。"""
 
     def run_once(self, *argv: str):
-        cmd = [sys.executable, str(ONCE), *argv, "--workspace", str(self.ws)]
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=ENV,
-        )
-        return proc.returncode, proc.stdout, proc.stderr
+        return invoke_once(self.ws, *argv)
 
     def routine_windows(self) -> list[dict]:
         routines = json.loads((self.ws / "rules" / "routines.json").read_text(encoding="utf-8"))
         return routines["alarmWindows"]
+
+    def register(self, at: str, label: str, today: str, *extra: str) -> str:
+        """用 rtc_once.py 登记一条一次性提醒，返回窗口 id。"""
+        rc, out, err = self.run_once(at, label, "--date", today, *extra)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("已登记", out)
+        return f"once-{at.replace(':', '')}-{today.replace('-', '')}"
+
+
+class TestOnceEntry(_OnceCase):
+    """rtc_once.py 写入口：登记一条 oneOff，随后只跑 plan，不碰 due。"""
 
     def test_registers_oneoff_and_never_runs_due(self):
         """成功路径：写 oneOff 窗口、跑 plan --force；不触发 due，响铃计数不涨。"""
@@ -99,23 +115,35 @@ class TestOnceEntry(RtcCase):
         self.assertIn("找不到时刻表", err)
 
     def test_window_min_out_of_range_rejected(self):
-        """--window-min 必须在 1..30 之间。"""
+        """--window-min 必须在 5..30 之间：窄于一个 tick（5 分钟）一律拒绝。"""
         self.write_routine(base_routine())
-        for bad in ("0", "31"):
+        for bad in ("0", "1", "4", "31"):
             with self.subTest(bad=bad):
                 rc, _, err = self.run_once("15:00", "测试", "--window-min", bad)
                 self.assertEqual(rc, 2)
                 self.assertIn("window-min", err)
 
+    def test_window_min_at_tick_width_accepted(self):
+        """--window-min 5（= 一个 tick）是最小合法值：落地就是 5 分钟宽的窗口。"""
+        self.write_routine(base_routine())
+        today = core.now_for(base_routine()).date().isoformat()
+        wid = self.register("15:00", "边界", today, "--window-min", "5")
+        window = next(w for w in self.routine_windows() if w["id"] == wid)
+        self.assertEqual((window["start"], window["end"]), ("15:00", "15:05"))
+
     def test_duplicate_window_rejected(self):
-        """同一时刻同一日期的窗口已存在：拒绝，不重复追加。"""
+        """同一时刻同一日期的窗口已存在：拒绝，不重复追加。
+
+        夹具按当前默认宽度（一个 tick = 5 分钟）写成 15:00–15:05；去重只看 id，
+        宽度不参与判定，但夹具跟着默认值走，免得读用例的人以为默认还是 4 分钟。
+        """
         routine = base_routine()
         routine["alarmWindows"].append(
             {
                 "id": "once-1500-20261118",
                 "label": "旧提醒",
                 "start": "15:00",
-                "end": "15:04",
+                "end": "15:05",
                 "intervalMin": 5,
                 "expectFires": 1,
                 "oneOff": True,
@@ -193,6 +221,148 @@ class TestOnceEntry(RtcCase):
         wake = self.window("wake")
         self.assertNotEqual(wake.get("state"), "acked", "昨天的确认被合并到了今天")
         self.assertFalse(wake.get("ackedAt"), "昨天的 ackedAt 被合并到了今天")
+
+
+class TestOnceTickTolerance(_OnceCase):
+    """issue #173：宿主 tick 晚半秒启动时，一次性窗口仍要投递；宽限只给 oneOff。
+
+    链路固定为「rtc_once 登记 → plan（受控时刻）→ due（受控时刻）」，每个用例都在
+    自己的 tempfile 工作区里跑，不碰真实 state。
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.routine = base_routine()
+        self.write_routine(self.routine)
+        self.today = core.now_for(self.routine).date().isoformat()
+
+    def plan_at(self, hhmmss: str) -> None:
+        rc, out, err = self.cli("plan", "--force", now=f"{self.today}T{hhmmss}+08:00")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out, "", "plan 正常时必须静默")
+
+    def due_at(self, hhmmss: str):
+        return self.cli("due", now=f"{self.today}T{hhmmss}+08:00")
+
+    def test_default_window_is_one_tick_and_fires_on_late_tick(self):
+        """默认宽度 = 一个 tick（5 分钟）；tick 从 11:35:00.5 起步仍要投递。"""
+        wid = self.register("11:31", "出门", self.today)
+        window = next(w for w in self.routine_windows() if w["id"] == wid)
+        self.assertEqual((window["start"], window["end"]), ("11:31", "11:36"), "默认宽度必须是一个 tick")
+
+        self.plan_at("11:29:00")
+        self.assertEqual(self.window(wid)["state"], "pending")
+
+        rc, out, err = self.due_at("11:35:00.500000")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("出门", out, "tick 晚半秒不能变成漏响")
+        self.assertEqual(self.window(wid)["fireCount"], 1)
+        self.assertEqual(self.window(wid)["state"], "delivered", "一次性送达即完成")
+
+    def test_exact_end_tick_still_fires(self):
+        """对照：tick 正好落在 end（11:35:00 整）时照旧命中。"""
+        wid = self.register("11:30", "整点", self.today)
+        self.plan_at("11:29:00")
+
+        rc, out, err = self.due_at("11:35:00")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("整点", out)
+        self.assertEqual(self.window(wid)["fireCount"], 1)
+
+    def test_end_plus_half_second_fires_by_grace(self):
+        """end 正好是 tick 那一分钟：晚 0.5 秒只能靠 90 秒宽限命中。"""
+        wid = self.register("11:30", "宽限", self.today)
+        self.plan_at("11:29:00")
+        self.assertEqual(self.window(wid)["end"], f"{self.today}T11:35:00+08:00")
+
+        rc, out, err = self.due_at("11:35:00.500000")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("宽限", out, "结束点宽限没生效，窗口会以 missed/fireCount=0 收场")
+        self.assertEqual(self.window(wid)["fireCount"], 1)
+        self.assertEqual(self.window(wid)["state"], "delivered")
+
+    def test_plan_just_past_end_keeps_window_pending(self):
+        """11:35:01 才生成计划：结束点在宽限内，不能先标成 skipped / late_plan。"""
+        wid = self.register("11:30", "宽限", self.today)
+        self.plan_at("11:35:01")
+        window = self.window(wid)
+        self.assertEqual(window["state"], "pending", "宽限内生成的计划不该先判过期")
+        self.assertIsNone(window["missedReason"])
+
+        rc, out, err = self.due_at("11:36:00.500000")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("宽限", out)
+
+    def test_next_tick_is_missed_not_backfilled(self):
+        """再下一个 tick（11:40:00.5）仍判 missed：宽限不是无限制追补。"""
+        wid = self.register("11:31", "出门", self.today)
+        self.plan_at("11:29:00")
+
+        rc, out, err = self.due_at("11:40:00.500000")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out, "", "陈旧窗口不许补响")
+        window = self.window(wid)
+        self.assertEqual(window["state"], "missed")
+        self.assertEqual(window["missedReason"], "window_expired")
+        self.assertEqual(window["fireCount"], 0)
+
+    def test_late_night_window_is_clamped_to_day_end(self):
+        """23:5x 的终点被钳到 23:59（已知限制）：宽度不足一个 tick 时靠宽限兜底。
+
+        钳制保留「窗口不跨午夜」的既有约束；代价是 23:56 这类起点落地只有 3 分钟。
+        日内最后一个 tick（23:59:00.5）仍要能命中，别让钳制把深夜提醒变成必漏。
+        """
+        wid = self.register("23:56", "深夜", self.today)
+        window = next(w for w in self.routine_windows() if w["id"] == wid)
+        self.assertEqual((window["start"], window["end"]), ("23:56", "23:59"), "终点钳到当日末")
+
+        self.plan_at("23:58:00")
+        self.assertEqual(self.window(wid)["state"], "pending")
+
+        rc, out, err = self.due_at("23:59:00.500000")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("深夜", out, "钳短后的窗口在日内最后一个 tick 仍要靠宽限命中")
+        self.assertEqual(self.window(wid)["state"], "delivered")
+
+    def test_grace_does_not_apply_to_periodic_window(self):
+        """同一 tick 下：到期后 30 秒，周期窗口判 missed，一次性窗口照常响。"""
+        routine = base_routine()
+        routine["alarmWindows"] = [
+            {
+                "id": "wake",
+                "label": "起床",
+                "start": "07:00",
+                "end": "07:25",
+                "intervalMin": 5,
+                "expectFires": 6,
+                "ackHints": ["起了"],
+            },
+            {
+                "id": "once-0720",
+                "label": "出门",
+                "start": "07:20",
+                "end": "07:25",
+                "intervalMin": 5,
+                "expectFires": 1,
+                "oneOff": True,
+                "ackHints": ["知道了"],
+                "validFrom": self.today,
+                "validUntil": self.today,
+            },
+        ]
+        self.write_routine(routine)
+
+        rc, _, err = self.cli("plan", now=f"{self.today}T06:00:00+08:00")
+        self.assertEqual(rc, 0, err)
+
+        rc, out, err = self.due_at("07:25:00.500000")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("出门", out, "一次性窗口应吃到 90 秒宽限")
+        self.assertNotIn("起床", out, "周期窗口过了 end 就是过了，不能沾宽限")
+        self.assertEqual(self.window("once-0720")["state"], "delivered")
+        wake = self.window("wake")
+        self.assertEqual(wake["state"], "missed", "周期窗口 end 之后 30 秒仍应判 missed")
+        self.assertEqual(wake["missedReason"], "window_expired")
 
 
 if __name__ == "__main__":

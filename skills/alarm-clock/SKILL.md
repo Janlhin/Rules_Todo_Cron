@@ -85,7 +85,7 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} now
 
 cron（`rtc-due`）是 no-agent 脚本，**看不到聊天、也不会处理回复**。所以用户回复「起了 / 好了 / 办了 / 别响了 / 知道了」或任何「停 / 不响了 / 做完了」的意思时，**几乎一定是在回某条 RTC 提醒**——这是你（模型）必须做的动作，不是新请求：
 
-1. 立刻调用 ack。**可以省略 `--window`**，命令会自动挑当前在响 / 刚过期（当天）的窗口：
+1. 立刻调用 ack。**可以省略 `--window`**，命令会自动挑当前在响 / 刚过期（当天）的窗口。**把用户原话原样放进 `--text`，不要自己把中文时间换算成分钟**——解析是代码里的封闭词表做的，不是你做的：
 
 ```
 python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} ack --text "<用户原话>"
@@ -104,16 +104,20 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} ack --text "<用户原�
 
 **missed 后怎么接回**：当天回话仍按上面第 1 步 `ack`（刚过期的 `missed` 在宽限内可确认）；想挪到晚一点用下面的 `ack --snooze N`，只挪今天这一次；清单没勾完走 `check --undo`。跨日之后昨天的 `missed` 已归档，回话直接确认当天新响的那条即可，不用重建整个安排。
 
-**用户说「推迟半小时 / 晚点再叫我 / 再过十分钟」**：这是同日改期，还是走 `ack`，带上 `--snooze`（分钟数），确认与推迟一次完成：
+**用户回「推迟半小时 / 延后 30 分钟 / 改到明天3点 / 再过十分钟」**：还是走同一条 `ack`，**原话往 `--text` 里塞，别自己算 N、别自己填 `--snooze`**：
 
 ```
-python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} ack --snooze 30 --text "<用户原话>"
+python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} ack --text "推迟半小时"
 ```
 
+- 代码里的封闭词表会确定性识别改期短语并换成同日 snooze 分钟数——**你不做时间解析，也不做意图判断**（高频动作不走模型）。
+- 没识别出改期短语（如「知道了」）→ 按普通 ack 确认，不会误改期，退出码 `0`。
 - 只挪**今天这一次**：今天的窗口起止整体后移 N 分钟；时刻表不动，明天照常原时间响。
 - 重复收到同一条推迟回调是幂等的：不会再往后推第二次，退出码 `0`。
-- 推迟结果不能跨过当天 24:00；跨夜会被拒绝（退出码 `3`），这时告诉用户「今天太晚了，这条明天再响」，不要自己改 JSON 硬挪。
-- 退出码 `3` 也可能是分钟数不合法（`0` 或负数）；本批只支持往后推，不支持提前。
+- 识别出但跨日（如「改到明天3点」）或没听懂（如「改到宇宙尽头」）→ 退出码 `3`，stderr 写明原因；照实转述给用户，别自己改 JSON 硬挪。跨日改期请用户另说走 `postpone`。
+- 推迟结果不能跨过当天 24:00；跨夜会被拒绝（退出码 `3`），这时告诉用户「今天太晚了，这条明天再响」。
+- `--snooze N` 仍可用，但只在**用户直接给了数字且你要精确覆盖**时才填；一般回复一律让代码从原话解析。填了 `--snooze` 就以它为准，原话里的改期短语不再生效。
+- 只支持往后推，不支持提前；退出码 `3` 不会留下任何账本改动。
 
 ## §2 改期
 
@@ -239,8 +243,9 @@ python {{CODE_DIR}}/rtc_once.py 15:00 "用户说的事" --workspace {{WORKSPACE_
 要点：
 
 - 它只响一次，**送达即完成**，不需要用户确认
-- 窗口默认 4 分钟（`--window-min` 别改小）：宿主每 5 分钟才检查一次，
-  窗口窄于 4 分钟就可能整条错过
+- 窗口默认 5 分钟（= 一个调度 tick；`--window-min` 最小 5，写 4 会被拒绝）：
+  宿主每 5 分钟才检查一次，窗口窄于 5 分钟就可能整条错过；
+  结束点另有 90 秒宽限（只对一次性生效），tick 晚半秒也不会漏
 - 精确时刻的事（会议、航班）就写那个时刻；「那天做就行」的事（旅游、生日、还款）
   用 `--date` 指那天，并告诉用户「那天任何时候开机都能收到」
 
@@ -349,6 +354,43 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} delivery-record --windo
 - 被回执压住的兜底窗口记 `skipped`（原因 `covered_by_receipt`），**不是** `delivered`——它没送过，别在历史里冒充送达
 - 时刻表里 `format: report` 与 `format: report-fallback` **只能二选一**；同时配置 `plan` 会直接拒绝
 
+### §6.2.2 被汇报 cron 叫醒时：先判该写哪一份
+
+09:00 / 21:00 / 周五 17:00 的 agent cron 会用本技能叫醒你。醒来**先判身份、再动笔**——
+判错了会把正文写进别人的文件、发错时点，或让两份汇报互相覆盖。
+
+按顺序判：
+
+1. **看这次是谁叫你的**：cron 名 / 注入素材的头行就是身份，别凭当前时间猜。
+   `rtc-report` + 素材标题「早报素材」→ 早报；`rtc-report-evening` → 晚报；
+   `rtc-followup` → 跟进催办。
+2. **核对素材包**（代码已取好，你只读、不补数）：
+   - 早报：`rtc_report.py` 注入的昨日执行 / 今日待办 / `{{STATE_DIR}}/notes/<昨天>.md`；
+   - 晚报：当日账本 + `{{STATE_DIR}}/notes/<今天>.md` + 简报块「今天已过」；
+   - 跟进：`tasks.md` 的 Today 未完成 + 账本里的 `missed` / 未确认项。
+3. **素材空 / 读不到 → 什么都别写**，让对应兜底窗口发静态版。不许编内容凑数，
+   也不许拿另一份汇报的素材顶替。
+4. **按 `rules/formats.md` 的对应版式成文**，写到自己那一份文件，**不覆盖别的**：
+   - 早报 `{{STATE_DIR}}/reports/<YYYY-MM-DD>.md`
+   - 晚报 `{{STATE_DIR}}/reports/<YYYY-MM-DD>-evening.md`
+   - 跟进 `{{STATE_DIR}}/reports/<YYYY-MM-DD>-followup.md`
+5. **投完留回执**（窗口按份分开，别拿早报回执去压晚报兜底）：
+
+```bash
+python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} delivery-record --window report --result ok          # 早报
+python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} delivery-record --window report-evening --result ok  # 晚报
+python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} delivery-record --window followup --result ok        # 跟进
+```
+
+- 发送失败记 `--result fail --error "原因"`，兜底窗口会接手补发。
+- 回执是「用户真的收到」的唯一证据，文件存在不算；一份汇报的回执只压住它自己那份的兜底。
+- 周报不归你：周一 06:00 的 `rtc-plan` 用 `metrics.db` 直接出 `📊 上周（…）`，
+  纯代码、无模型、无回执；你不要在周报上写文件或留回执。
+
+> 该不该响、几点响仍由 `plan` / `due` 零模型判定；你只负责「写哪份 + 成文 + 留回执」。
+> 不要自己判断现在该不该发，也不要改时刻表的 `format` 开关——互斥由 `plan` 校验，
+> 早晚必须统一模式（详见 `docs/behavior-contract.md` §8a）。
+
 ## §6.3 送达口径：发出去了 ≠ 收到了
 
 `{{STATE_DIR}}/delivery.log` 没有回执时，系统只知道「投递任务发出去了」，**不知道用户有没有真的收到**。回答「那条提醒收到了吗 / 送到了吗」之前，先按 §0.1 的 `rtc now` 拿到今天，再查回执：
@@ -381,7 +423,9 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} delivery-record --windo
 - ❌ 自己判断「现在该不该响」
 - ❌ 手改 `rules/routines.json` 里的日期（推迟用 `postpone` 命令）
 - ❌ 手改 `rules/routines.json` 里的 `disabled`（停用用 `disable` 命令）
-- ❌ 新建、删除、修改定时任务（已装好的三条——`rtc-plan` / `rtc-due` / `rtc-report`——不许动）
+- ❌ 新建、删除、修改定时任务（已装好的 `rtc-plan` / `rtc-due` / `rtc-report` 不许动；
+  启用了可选汇报 job 时，`rtc-report-evening` / `rtc-followup` 同样不许动——
+  它们只由用户按 `install.py` 打印的模板手动建，不归你建也不归你删）
 - ❌ 顺着投递页脚里的「stop reminder rtc-due」去停任务。`rtc-due` 是所有提醒的心脏，
   停了等于全部不响；用户这么说时先讲清后果（一句话），确认后才动手。同理，
   `rtc-plan` 停了第二天就没有时刻表。

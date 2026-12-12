@@ -9,7 +9,10 @@
 
 from __future__ import annotations
 
+import argparse
+import contextlib
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -275,7 +278,7 @@ class AuditReplayCase(unittest.TestCase):
         self.assertEqual(win["state"], "pending")
         self.assertEqual(win["fireCount"], 0)
 
-    def test_due_missed_writes_audit_record(self):
+    def test_due_expiry_writes_audit_record(self):
         short = _base_routine()
         short["alarmWindows"][0]["end"] = "07:05"
         short["alarmWindows"][0]["expectFires"] = 2
@@ -283,7 +286,7 @@ class AuditReplayCase(unittest.TestCase):
             json.dumps(short, ensure_ascii=False, indent=2), encoding="utf-8"
         )
         self.cli("plan", now=f"{FIXED_DATE}T06:00:00+08:00")
-        # 窗口 07:00–07:05，07:10 才跑 due → 过期未确认，应标 missed 并留痕。
+        # 窗口 07:00–07:05，07:10 才跑 due → 整窗零触发，应标 never_fired 并留痕。
         rc, out, err = self.cli("due", now=f"{FIXED_DATE}T07:10:00+08:00")
         self.assertEqual(rc, 0, err)
         events = audit.read_events()
@@ -292,7 +295,8 @@ class AuditReplayCase(unittest.TestCase):
         self.assertEqual(missed[0]["target"], "wake")
         self.assertEqual(missed[0]["actor"], "program")
         self.assertEqual(missed[0]["old"]["window"]["state"], "pending")
-        self.assertEqual(missed[0]["new"]["window"]["state"], "missed")
+        self.assertEqual(missed[0]["new"]["window"]["state"], "never_fired")
+        self.assertEqual(missed[0]["new"]["window"]["missedReason"], "window_expired")
 
     def test_mixed_expire_and_fire_records_both_and_replays(self):
         """同一 tick 里一个窗口过期、另一个开火：两条留痕都要有，回放要逐字段一致。"""
@@ -353,6 +357,378 @@ class AuditReplayCase(unittest.TestCase):
         self.assertIn("milk", by_id)
         real = next(w for w in routine["alarmWindows"] if w["id"] == "milk")
         self.assertEqual(by_id["milk"], real)
+
+
+def _expiry_with_pre_remind_routine() -> dict:
+    """early 06:00–06:10 会过期；late 07:30 起、提前 30 分钟提醒 → 07:00 同一 tick 两件事。"""
+    r = _base_routine()
+    r["alarmWindows"] = [
+        {
+            "id": "early",
+            "label": "早窗",
+            "start": "06:00",
+            "end": "06:10",
+            "intervalMin": 10,
+            "expectFires": 2,
+            "ackHints": ["早"],
+        },
+        {
+            "id": "late",
+            "label": "晚窗",
+            "start": "07:30",
+            "end": "07:40",
+            "intervalMin": 5,
+            "expectFires": 3,
+            "ackHints": ["晚"],
+            "preRemind": "30m",
+        },
+    ]
+    return r
+
+
+# 回放的已知限制（不在本修复范围内修）：replay_state 用窗口快照 dict.update 合并，
+# 表达不了「删键」。账本在 none/optional 过期、兜底窗口 delivered 等路径上删掉
+# missedReason / missedAt，回放里这两个键会留作 null。所以回放与账本**不是**逐字节相等；
+# 比对时只对账本顶层 windows 里这两个字段把「缺键」与「null」视为同一值，其余字段、
+# 取值、嵌套与列表顺序原样比对。
+_REPLAY_DELETION_FIELDS = ("missedReason", "missedAt")
+
+
+def _replay_comparable(state: dict) -> dict:
+    out = dict(state)
+    windows = state.get("windows")
+    if isinstance(windows, list):
+        out["windows"] = [
+            {k: v for k, v in w.items() if not (k in _REPLAY_DELETION_FIELDS and v is None)}
+            if isinstance(w, dict)
+            else w
+            for w in windows
+        ]
+    return out
+
+
+class ReplayComparableHelperCase(unittest.TestCase):
+    """比对口径本身的单测：只放宽两个文档化字段的「缺键 ≡ null」。"""
+
+    def pair(self, actual_win: dict, replay_win: dict) -> tuple[dict, dict]:
+        base = {"rev": 3, "planDate": FIXED_DATE, "windows": []}
+        a = dict(base, windows=[{"id": "w", "state": "delivered", **actual_win}])
+        r = dict(base, windows=[{"id": "w", "state": "delivered", **replay_win}])
+        return _replay_comparable(a), _replay_comparable(r)
+
+    def test_documented_fields_absent_equals_null(self):
+        a, r = self.pair({}, {"missedReason": None, "missedAt": None})
+        self.assertEqual(a, r)
+
+    def test_unrelated_null_vs_missing_still_mismatches(self):
+        a, r = self.pair({}, {"lastFiredAt": None})
+        self.assertNotEqual(a, r)
+        a, r = self.pair({"ackText": None}, {})
+        self.assertNotEqual(a, r)
+
+    def test_non_null_documented_values_preserved_and_compared(self):
+        a, r = self.pair({"missedReason": "window_expired"}, {"missedReason": "window_expired"})
+        self.assertEqual(a["windows"][0]["missedReason"], "window_expired")
+        self.assertEqual(a, r)
+        a, r = self.pair({"missedReason": "window_expired"}, {"missedReason": "late_plan"})
+        self.assertNotEqual(a, r)
+        a, r = self.pair({"missedAt": "2026-12-01T07:00:00+08:00"}, {"missedAt": None})
+        self.assertNotEqual(a, r)
+
+    def test_scope_is_window_snapshots_only_and_order_kept(self):
+        a = _replay_comparable({"missedReason": None, "windows": [{"id": "b"}, {"id": "a"}]})
+        self.assertIn("missedReason", a, "顶层同名键不归一")
+        self.assertEqual([w["id"] for w in a["windows"]], ["b", "a"])
+        nested = {"windows": [{"id": "w", "checklist": [{"missedAt": None}]}]}
+        self.assertEqual(_replay_comparable(nested), nested, "嵌套里的同名键不归一")
+        self.assertNotEqual(
+            _replay_comparable({"windows": [{"id": "a"}, {"id": "b"}]}),
+            _replay_comparable({"windows": [{"id": "b"}, {"id": "a"}]}),
+        )
+
+
+class AuditExpiryOnPreRemindTickCase(unittest.TestCase):
+    """提前提醒 tick 上同时发生的过期也必须留痕：回放的窗口状态要对得上账本。"""
+
+    setUp_base = AuditReplayCase.setUp
+    tearDown = AuditReplayCase.tearDown
+    cli = AuditReplayCase.cli
+    read_state = AuditReplayCase.read_state
+
+    def setUp(self):
+        self.setUp_base()
+        self.write_routine(_expiry_with_pre_remind_routine())
+
+    def write_routine(self, routine: dict) -> None:
+        (self.ws / "rules" / "routines.json").write_text(
+            json.dumps(routine, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
+    def window(self, state: dict, wid: str) -> dict:
+        return next(w for w in state["windows"] if w["id"] == wid)
+
+    def events_at(self, ts: str) -> list[tuple[str, str]]:
+        return [(e["action"], e["target"]) for e in audit.read_events() if e["ts"] == ts]
+
+    def assert_replay_matches(self, at: str) -> dict:
+        actual = self.read_state()
+        rebuilt = audit.replay_state(audit.read_events(), at=at)
+        for w in actual["windows"]:
+            got = self.window(rebuilt, w["id"])
+            self.assertEqual(got["state"], w["state"], f"{w['id']} 回放状态与账本不一致")
+        # 见 _REPLAY_DELETION_FIELDS：只放宽 missedReason / missedAt 的「缺键 ≡ null」。
+        self.assertEqual(
+            _replay_comparable(rebuilt), _replay_comparable(actual), "回放必须与真实账本逐字段相等"
+        )
+        self.assertEqual(rebuilt["rev"], actual["rev"])
+        return actual
+
+    def test_expiry_and_pre_remind_in_one_tick_are_both_audited(self):
+        self.cli("plan", now=f"{FIXED_DATE}T06:00:00+08:00")
+        rc, out, err = self.cli("due", now=f"{FIXED_DATE}T06:00:00+08:00")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.window(self.read_state(), "early")["state"], "ringing")
+
+        tick = f"{FIXED_DATE}T07:00:00+08:00"
+        rc, out, err = self.cli("due", now=tick)
+        self.assertEqual(rc, 0, err)
+        # 投递正文不变：只有 late 的提前提醒，过期的 early 不出声。
+        self.assertEqual(out.strip().splitlines(), ["晚窗 —— 07:00（提前提醒：距开始还有 30 分钟）"])
+        actual = self.assert_replay_matches(tick)
+        self.assertEqual(self.window(actual, "early")["state"], "missed")
+        self.assertEqual(self.window(actual, "early")["missedReason"], "window_expired")
+        self.assertTrue(self.window(actual, "late")["preRemindFiredAt"])
+        self.assertEqual(sorted(self.events_at(tick)), [("due-missed", "early"), ("due-pre-remind", "late")])
+        missed = next(e for e in audit.read_events() if e["action"] == "due-missed")
+        self.assertEqual(missed["old"]["window"]["state"], "ringing")
+        self.assertEqual(missed["new"]["window"]["state"], "missed")
+        self.assertEqual(missed["new"]["rev"], actual["rev"])
+
+        # 下一 tick：early 已是终态，不得再记一条 due-missed。
+        nxt = f"{FIXED_DATE}T07:05:00+08:00"
+        rc, out, err = self.cli("due", now=nxt)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.events_at(nxt), [])
+        self.assertEqual([e["action"] for e in audit.read_events()].count("due-missed"), 1)
+        self.assert_replay_matches(nxt)
+
+    def test_several_expiries_on_pre_remind_tick_each_audited(self):
+        r = _expiry_with_pre_remind_routine()
+        r["alarmWindows"].insert(
+            1,
+            {
+                "id": "mid",
+                "label": "中窗",
+                "start": "06:20",
+                "end": "06:30",
+                "intervalMin": 10,
+                "expectFires": 2,
+                "ackHints": ["中"],
+            },
+        )
+        self.write_routine(r)
+        self.cli("plan", now=f"{FIXED_DATE}T06:00:00+08:00")
+        self.cli("due", now=f"{FIXED_DATE}T06:00:00+08:00")  # early 响过；mid 一次都没响
+
+        tick = f"{FIXED_DATE}T07:00:00+08:00"
+        rc, out, err = self.cli("due", now=tick)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("提前提醒", out)
+        actual = self.assert_replay_matches(tick)
+        self.assertEqual(self.window(actual, "early")["state"], "missed")
+        self.assertEqual(self.window(actual, "mid")["state"], "missed")
+        self.assertEqual(
+            sorted(self.events_at(tick)),
+            [("due-missed", "early"), ("due-missed", "mid"), ("due-pre-remind", "late")],
+        )
+
+    def test_conflict_on_pre_remind_tick_audits_nothing_then_retry_audits_once(self):
+        self.cli("plan", now=f"{FIXED_DATE}T06:00:00+08:00")
+        self.cli("due", now=f"{FIXED_DATE}T06:00:00+08:00")
+        before = self.read_state()
+        n_events = len(audit.read_events())
+
+        tick = f"{FIXED_DATE}T07:00:00+08:00"
+        old_ws = core.WORKSPACE
+        core.set_workspace(self.ws)
+        self.addCleanup(core.set_workspace, old_ws)
+        orig = core.atomic_write
+
+        def conflicting(path, data, expected_rev=None, expected_digest=None):
+            if path == core.STATE:
+                raise core.Conflict("injected: pre-remind tick conflict")
+            return orig(path, data, expected_rev, expected_digest)
+
+        core.atomic_write = conflicting
+        try:
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = core.cmd_due(argparse.Namespace(now=tick))
+        finally:
+            core.atomic_write = orig
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.getvalue(), "", "冲突 tick 不得投递")
+        self.assertIn("写入冲突", err.getvalue())
+        self.assertEqual(self.read_state(), before, "冲突那次账本不得变化")
+        self.assertEqual(len(audit.read_events()), n_events, "没提交成功的变更不得留痕")
+
+        # 重试成功：过期与提前提醒各记一次，回放与账本一致。
+        rc, out, err = self.cli("due", now=tick)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("提前提醒", out)
+        self.assertEqual(sorted(self.events_at(tick)), [("due-missed", "early"), ("due-pre-remind", "late")])
+        actual = self.assert_replay_matches(tick)
+        self.assertEqual(self.window(actual, "early")["state"], "missed")
+
+    def test_control_expiry_without_pre_remind_is_audited(self):
+        r = _expiry_with_pre_remind_routine()
+        del r["alarmWindows"][1]["preRemind"]
+        self.write_routine(r)
+        self.cli("plan", now=f"{FIXED_DATE}T06:00:00+08:00")
+        self.cli("due", now=f"{FIXED_DATE}T06:00:00+08:00")
+        tick = f"{FIXED_DATE}T07:00:00+08:00"
+        rc, out, err = self.cli("due", now=tick)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out, "")
+        self.assertEqual(self.events_at(tick), [("due-missed", "early")])
+        actual = self.assert_replay_matches(tick)
+        self.assertEqual(self.window(actual, "early")["state"], "missed")
+
+
+def _expiry_with_ladder_routine(ladder: bool = True) -> dict:
+    """early 07:00–07:10 会过期；draft 截止 12-02 20:00，36h 阶梯点 = 12-01 08:00 → 同一 tick。"""
+    r = _base_routine()
+    draft = {
+        "id": "draft",
+        "label": "写报告",
+        "start": "20:00",
+        "end": "20:15",
+        "intervalMin": 5,
+        "expectFires": 1,
+        "ackHints": ["好了"],
+        "dueDate": "2026-12-02",
+        "validFrom": "2026-11-30",
+        "validUntil": "2026-12-02",
+    }
+    if ladder:
+        draft["ddlLadder"] = ["36h"]
+    r["alarmWindows"] = [
+        {
+            "id": "early",
+            "label": "早窗",
+            "start": "07:00",
+            "end": "07:10",
+            "intervalMin": 10,
+            "expectFires": 2,
+            "ackHints": ["早"],
+        },
+        draft,
+    ]
+    return r
+
+
+class AuditExpiryOnLadderTickCase(unittest.TestCase):
+    """截止阶梯 tick 上同时提交的过期也必须留痕（与提前提醒共用同一段留痕循环）。"""
+
+    setUp_base = AuditReplayCase.setUp
+    tearDown = AuditReplayCase.tearDown
+    cli = AuditReplayCase.cli
+    read_state = AuditReplayCase.read_state
+    write_routine = AuditExpiryOnPreRemindTickCase.write_routine
+    window = AuditExpiryOnPreRemindTickCase.window
+    events_at = AuditExpiryOnPreRemindTickCase.events_at
+    assert_replay_matches = AuditExpiryOnPreRemindTickCase.assert_replay_matches
+
+    TICK = f"{FIXED_DATE}T08:00:00+08:00"
+    LADDER_LINE = "写报告 —— 08:00（截止前 36h 提醒）"
+
+    def setUp(self):
+        self.setUp_base()
+
+    def prepare(self, ladder: bool = True) -> None:
+        self.write_routine(_expiry_with_ladder_routine(ladder))
+        rc, _, err = self.cli("plan", now=f"{FIXED_DATE}T06:00:00+08:00")
+        self.assertEqual(rc, 0, err)
+        rc, out, err = self.cli("due", now=f"{FIXED_DATE}T07:00:00+08:00")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("早窗", out)
+        self.assertEqual(self.window(self.read_state(), "early")["state"], "ringing")
+
+    def assert_tick_committed_once(self) -> dict:
+        actual = self.assert_replay_matches(self.TICK)
+        early, draft = self.window(actual, "early"), self.window(actual, "draft")
+        self.assertEqual(early["state"], "missed")
+        self.assertEqual(early["missedReason"], "window_expired")
+        self.assertIn("36h", draft["ladderFired"])
+        self.assertEqual(draft["fireCount"], 0, "非重叠阶梯不占常规槽")
+        self.assertEqual(
+            sorted(self.events_at(self.TICK)), [("due-ladder", "draft"), ("due-missed", "early")]
+        )
+        ladder = [e for e in audit.read_events() if e["action"] == "due-ladder"]
+        self.assertEqual([e["reason"] for e in ladder], ["36h"])
+        missed = [e for e in audit.read_events() if e["action"] == "due-missed"]
+        self.assertEqual(len(missed), 1)
+        self.assertEqual(missed[0]["old"]["window"]["state"], "ringing")
+        self.assertEqual(missed[0]["new"]["window"]["state"], "missed")
+        self.assertEqual(missed[0]["new"]["rev"], actual["rev"])
+        return actual
+
+    def test_expiry_and_ladder_in_one_tick_are_both_audited(self):
+        self.prepare()
+        rc, out, err = self.cli("due", now=self.TICK)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out.strip().splitlines(), [self.LADDER_LINE], "只投阶梯提醒，过期不出声")
+        self.assert_tick_committed_once()
+
+        nxt = f"{FIXED_DATE}T08:05:00+08:00"
+        rc, out, err = self.cli("due", now=nxt)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out, "", "阶梯点只响一次")
+        self.assertEqual(self.events_at(nxt), [], "下一 tick 不得重复记过期或阶梯")
+        self.assertEqual([e["action"] for e in audit.read_events()].count("due-missed"), 1)
+        self.assert_replay_matches(nxt)
+
+    def test_conflict_on_ladder_tick_audits_nothing_then_retry_audits_once(self):
+        self.prepare()
+        before = self.read_state()
+        n_events = len(audit.read_events())
+        old_ws = core.WORKSPACE
+        core.set_workspace(self.ws)
+        self.addCleanup(core.set_workspace, old_ws)
+        orig = core.atomic_write
+
+        def conflicting(path, data, expected_rev=None, expected_digest=None):
+            if path == core.STATE:
+                raise core.Conflict("injected: ladder tick conflict")
+            return orig(path, data, expected_rev, expected_digest)
+
+        core.atomic_write = conflicting
+        try:
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = core.cmd_due(argparse.Namespace(now=self.TICK))
+        finally:
+            core.atomic_write = orig
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.getvalue(), "", "冲突 tick 不得投递阶梯提醒")
+        self.assertIn("写入冲突", err.getvalue())
+        self.assertEqual(self.read_state(), before, "冲突那次账本不得变化")
+        self.assertEqual(len(audit.read_events()), n_events, "没提交成功的变更不得留痕")
+
+        rc, out, err = self.cli("due", now=self.TICK)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out.strip().splitlines(), [self.LADDER_LINE])
+        self.assert_tick_committed_once()
+
+    def test_control_expiry_without_ladder_is_audited(self):
+        self.prepare(ladder=False)
+        rc, out, err = self.cli("due", now=self.TICK)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out, "")
+        self.assertEqual(self.events_at(self.TICK), [("due-missed", "early")])
+        actual = self.assert_replay_matches(self.TICK)
+        self.assertEqual(self.window(actual, "early")["state"], "missed")
+        self.assertNotIn("ladderFired", self.window(actual, "draft"))
 
 
 if __name__ == "__main__":

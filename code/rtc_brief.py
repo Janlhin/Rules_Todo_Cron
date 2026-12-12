@@ -56,6 +56,29 @@ def preview_schedule(
     return core.schedule_snapshot(routine, kind, windows, day_iso, "")
 
 
+def month_rule_note(routine: dict[str, Any], day_iso: str) -> str | None:
+    """这一天因「每月固定日」被排除的窗口说明；没有就返回 None。
+
+    这是「今天不生成」而不是「配置有错」：查询视图要说清楚原因，
+    否则用户看到「窗口：（无）」会以为自己刚写的提醒丢了（issue #185）。
+    """
+    try:
+        d = date.fromisoformat(day_iso)
+    except ValueError:
+        return None
+    ids = [
+        str(w.get("id"))
+        for w in routine.get("alarmWindows") or []
+        if (w.get("byMonthDay") or [])
+        and not w.get("disabled")
+        and core.in_valid_range(w, day_iso)
+        and not core.month_rule_allows(w, d)
+    ]
+    if not ids:
+        return None
+    return "每月固定日不匹配（not_in_month_rule），今天不生成：" + "、".join(ids)
+
+
 def outcome_text(r: dict[str, Any]) -> str:
     """把一条执行结果说成人话。"""
     st = str(r.get("state") or "")
@@ -67,6 +90,7 @@ def outcome_text(r: dict[str, Any]) -> str:
         "cancelled": "已取消",
         "skipped": "已跳过",
         "missed": "漏响",
+        "never_fired": "未响过",
         "pending": "没响成",
         "ringing": "响过但没确认",
     }
@@ -207,6 +231,7 @@ def cmd_schedule(args: argparse.Namespace) -> int:
         return 4
     path = core.SCHEDULE_DIR / f"{args.date}.json"
     s = _read_snapshot(path) if path.exists() else None
+    routine: dict[str, Any] | None = None
     if s is not None:
         source = "快照"
     else:
@@ -214,8 +239,9 @@ def cmd_schedule(args: argparse.Namespace) -> int:
             print(f"schedule: 快照 {path.name} 损坏，改按配置推算", file=sys.stderr)
         # 没有快照：该日期还没到（或那天没跑 plan）。按配置推算。
         errs: list[str] = []
+        routine = core.load_routine()
         try:
-            s = preview_schedule(core.load_routine(), args.date, errs)
+            s = preview_schedule(routine, args.date, errs)
         except core.Validation:
             s = None
         if errs:
@@ -269,6 +295,9 @@ def cmd_schedule(args: argparse.Namespace) -> int:
             print(f"  {'—':<13} {'':<12} （计划里没有，但有结果）  → {outcome_text(results[k])}")
     else:
         print("窗口：（无）")
+        note = month_rule_note(routine, args.date) if routine is not None else None
+        if note:
+            print(f"  {note}")
     if s["rollcalls"]:
         print("播报：")
         for c in s["rollcalls"]:
@@ -848,6 +877,7 @@ _STATE_WORD = {
     "delivered": "已送达",
     "skipped": "跳过",
     "missed": "过期未确认",
+    "never_fired": "未响过",
     "cancelled": "已取消",
     "pending": "待响",
     "ringing": "正在响",
@@ -919,14 +949,18 @@ def render_brief(routine: dict[str, Any], state: dict[str, Any] | None, now: dat
 
     ringing = [w for w in windows if w.get("state") == "ringing"]
     pending = [w for w in windows if w.get("state") == "pending" and key(w) > now.isoformat()]
-    # 欠着的：过期没确认的，以及已经到点但系统还没标 missed 的。
+    # 欠着的：过期没确认的（含整窗零触发的 never_fired），以及已到点但系统还没收口的。
     unsettled = [
         w
         for w in windows
-        if w.get("state") == "missed"
+        if w.get("state") in ("missed", "never_fired")
         or (w.get("state") == "pending" and (w.get("start") or "") <= now.isoformat())
     ]
-    done = [w for w in windows if w.get("state") in ("acked", "delivered", "missed", "skipped", "cancelled")]
+    done = [
+        w
+        for w in windows
+        if w.get("state") in ("acked", "delivered", "missed", "never_fired", "skipped", "cancelled")
+    ]
 
     lines = [head, *alert]
     if ringing:
@@ -942,7 +976,12 @@ def render_brief(routine: dict[str, Any], state: dict[str, Any] | None, now: dat
     if unsettled:
         words = []
         for w in sorted(unsettled, key=key)[:3]:
-            why = "已过期" if w.get("state") == "missed" else "到点后没结"
+            if w.get("state") == "never_fired":
+                why = "整窗没响"
+            elif w.get("state") == "missed":
+                why = "已过期"
+            else:
+                why = "到点后没结"
             words.append(f"{_hhmm(w.get('start'))} {w['label']}（响 {w.get('fireCount', 0)} 次，{why}）")
         more = "" if len(unsettled) <= 3 else f"，等 {len(unsettled)} 条"
         lines.append("欠着的：" + "、".join(words) + more)
@@ -971,7 +1010,7 @@ def render_brief(routine: dict[str, Any], state: dict[str, Any] | None, now: dat
 
     fires = sum(int(w.get("fireCount") or 0) for w in windows)
     settled = sum(1 for w in windows if w.get("state") in ("acked", "delivered"))
-    missed = sum(1 for w in windows if w.get("state") == "missed")
+    missed = sum(1 for w in windows if w.get("state") in ("missed", "never_fired"))
     lines.append(f"今天的账：计划 {len(windows)} 条 · 响 {fires} 次 · 确认 {settled} 条 · 漏 {missed} 条")
     return lines
 
@@ -1066,7 +1105,9 @@ def _window_tally(state: dict[str, Any]) -> dict[str, Any]:
         st = w.get("state")
         if st in ("acked", "delivered"):
             tally["acked"].append(w)
-        elif st == "missed":
+        elif st in ("missed", "never_fired"):
+            # 零触发的 never_fired 归入「漏响」统计：对用户来说同样是「该响没响」，
+            # 但文案层会区分成「未响过」（#180）。
             tally["missed"].append(w)
         elif st != "skipped":
             tally["pending"].append(w)
@@ -1096,6 +1137,17 @@ _REASON_WORD = {"window_expired": "没确认", "late_plan": "生成得太晚", "
 def _reason_text(w: dict[str, Any]) -> str:
     reason = w.get("missedReason")
     return _REASON_WORD.get(str(reason), str(reason or "没确认"))
+
+
+def _miss_word(w: dict[str, Any]) -> str:
+    """漏响/未响过的说法：零触发说「未响过」，响过没确认才说原因。
+
+    window_expired 对两种终态都成立，只按原因翻会把「整窗没响」说成「没确认」，
+    把一个设备休眠问题报成用户的疏忽（#180）。
+    """
+    if str(w.get("state")) == "never_fired":
+        return "未响过"
+    return _reason_text(w)
 
 
 def _report_path(day: date) -> Path:
@@ -1151,7 +1203,7 @@ def _static_report(routine: dict[str, Any], state: dict[str, Any], now: datetime
     yesterday = (now.date() - timedelta(days=1)).isoformat()
     entries = [h for h in (state.get("history") or []) if str(h.get("date")) == yesterday]
     done = [h for h in entries if str(h.get("state")) in ("acked", "delivered")]
-    undone = [h for h in entries if str(h.get("state")) == "missed"]
+    undone = [h for h in entries if str(h.get("state")) in ("missed", "never_fired")]
     tasks = _tasks_today()
 
     lines = [f"📊 昨日汇报 — {yesterday}"]
@@ -1160,7 +1212,7 @@ def _static_report(routine: dict[str, Any], state: dict[str, Any], now: datetime
     lines.append("❌ 未完成：")
     lines.extend(
         _bullets(
-            [f"{h.get('label') or h.get('id') or ''}（{_reason_text(h)}）" for h in undone],
+            [f"{h.get('label') or h.get('id') or ''}（{_miss_word(h)}）" for h in undone],
             "（昨天没有漏的）",
         )
     )
@@ -1226,7 +1278,7 @@ def build_digest(
         for w in tally["pending"]:
             todo.append(f"{_hhmm(w['start'])} {w['label']} 还没到点")
         for w in tally["missed"]:
-            todo.append(f"{_hhmm(w['start'])} {w['label']} 漏了（{_reason_text(w)}）")
+            todo.append(f"{_hhmm(w['start'])} {w['label']} 漏了（{_miss_word(w)}）")
         lines.extend(_bullets(todo, "今天的窗口都处理完了"))
     else:
         lines = [f"📋 {_label_plain(hit, '📋')} — {now.date().isoformat()}"]
@@ -1235,7 +1287,7 @@ def build_digest(
         lines.append("❌ 未完成：")
         lines.extend(
             _bullets(
-                [f"{_hhmm(w['start'])} {w['label']}（{_reason_text(w)}）" for w in tally["missed"]],
+                [f"{_hhmm(w['start'])} {w['label']}（{_miss_word(w)}）" for w in tally["missed"]],
                 "（没有漏的）",
             )
         )
