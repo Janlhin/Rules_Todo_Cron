@@ -1,0 +1,100 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/rtc/jscalendar.schema.json",
+  "title": "RTC JSCalendar 事件（RFC 8984 子集）",
+  "description": "issue #182 模型层契约：JSCalendar 对象是唯一时间模型，RFC 9557 字符串只由对象单向生成，ICS 只是交换出口（见 docs/time-model.md）。本文件只描述形状与硬约束，不含业务判断。start 只接受本地时间或 UTC 形式；带偏移或 [...] 的 RFC 9557 字符串在此一律非法——那是字符串层，不是对象层。",
+  "$ref": "#/$defs/event",
+  "$defs": {
+    "event": {
+      "title": "Event",
+      "type": "object",
+      "required": ["@type", "uid", "start"],
+      "description": "RFC 8984 Event 子集。未知属性按标准原样保留（additionalProperties 放行），私有语义只走 x-rtc: 前缀。",
+      "properties": {
+        "@type": { "const": "Event", "description": "@type 分派用（RFC 8984 §4.1）。" },
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255,
+          "description": "稳定身份（RFC 8984 uid）：改期、取消、状态迁移都不换。"
+        },
+        "start": {
+          "$ref": "#/$defs/localOrUtc",
+          "description": "开始时刻。本地时间配 timeZone，UTCDateTime 以 Z 结尾；不带偏移、不带注解。"
+        },
+        "timeZone": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[A-Za-z][A-Za-z0-9_+\\-/]*$",
+          "description": "IANA 时区名（RFC 8984 timeZone）。start 为本地时间时必填；start 为 UTC 形式时可省略，若写则只能是 UTC 别名（显式声明，不接受 Asia/Shanghai 这类）。"
+        },
+        "duration": {
+          "$ref": "#/$defs/duration",
+          "description": "时长（RFC 8984 duration）。默认 PT0S：等于默认值时序列化不写回。"
+        },
+        "title": { "type": "string", "minLength": 1, "description": "标题（RFC 8984 title）。" },
+        "description": { "type": "string", "description": "正文说明（RFC 8984 description）。" },
+        "status": { "enum": ["confirmed", "cancelled", "tentative"] },
+        "privacy": { "enum": ["public", "private", "secret"] },
+        "created": { "$ref": "#/$defs/utc", "description": "创建时刻，UTCDateTime（RFC 8984 created 缺省取 updated）。" },
+        "updated": { "$ref": "#/$defs/utc", "description": "最近修订时刻，UTCDateTime。" },
+        "recurrenceRules": {
+          "type": "array",
+          "description": "重复规则（RFC 8984 recurrenceRules）。只描述规则，不预展开实例——展开属于读取方能承受时才做（见 docs/time-model.md §7）。",
+          "items": { "$ref": "#/$defs/recurrenceRule" }
+        }
+      },
+      "allOf": [
+        {
+          "description": "start 为 UTC 形式时 timeZone 可省；一旦出现必须是 UTC 别名，不允许借 UTC 写法挂非 UTC 时区。",
+          "if": {
+            "required": ["start"],
+            "properties": { "start": { "pattern": "Z$" } }
+          },
+          "then": {
+            "properties": { "timeZone": { "enum": ["Etc/UTC", "UTC", "Etc/GMT", "GMT"] } }
+          },
+          "else": { "required": ["timeZone"] }
+        }
+      ],
+      "patternProperties": {
+        "^x-rtc:[A-Za-z0-9][A-Za-z0-9_-]*$": {
+          "description": "私有扩展（RFC 8984 允许未知属性）。命名细则由 code/rtc_jscalendar.py 的 validate_event 拦截。"
+        }
+      },
+      "additionalProperties": true
+    },
+    "localOrUtc": {
+      "type": "string",
+      "description": "RFC 8984 LocalDateTime 或 UTCDateTime：YYYY-MM-DDTHH:MM:SS[.小数][Z]。禁止偏移与 [...] 注解——那是 RFC 9557 字符串的形态，塞进对象就是第二个真相源。",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z?$",
+      "not": { "pattern": "[\\[\\]()]" }
+    },
+    "utc": {
+      "type": "string",
+      "description": "RFC 8984 UTCDateTime：以 Z 结尾，不带偏移、不带注解。",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$",
+      "not": { "pattern": "[\\[\\]()]" }
+    },
+    "duration": {
+      "type": "string",
+      "description": "ISO 8601 时长（RFC 8984 duration），例 PT25M / P1D / PT1H30M；允许负值。至少要有一个数字与一个单位，不接受裸 P / PT。",
+      "pattern": "^-?P([0-9]+W|([0-9]+Y)?([0-9]+M)?([0-9]+D)?(T([0-9]+H)?([0-9]+M)?([0-9]+S)?)?)$",
+      "not": { "pattern": "(P|T)$" }
+    },
+    "recurrenceRule": {
+      "type": "object",
+      "required": ["frequency"],
+      "properties": {
+        "frequency": { "enum": ["yearly", "monthly", "weekly", "daily", "hourly", "minutely", "secondly"] },
+        "interval": { "type": "integer", "minimum": 1, "description": "间隔倍数，默认 1。" },
+        "count": { "type": "integer", "minimum": 1, "description": "总次数；与 until 二选一。" },
+        "until": { "$ref": "#/$defs/localOrUtc", "description": "截止时刻；与 count 二选一。" },
+        "byDay": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "byMonthDay": { "type": "array", "items": { "type": "integer" } },
+        "byMonth": { "type": "array", "items": { "type": "integer", "minimum": 1, "maximum": 12 } }
+      },
+      "additionalProperties": true
+    }
+  }
+}
