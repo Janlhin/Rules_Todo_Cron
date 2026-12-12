@@ -2936,6 +2936,19 @@ def cmd_ack(args: argparse.Namespace) -> int:
             return 0
 
     snooze_min = getattr(args, "snooze", None)
+    if snooze_min is None:
+        # 用户原话若含改期短语，确定性解析成同日 snooze 分钟数（不走 LLM）：
+        # 没识别出意图 → 普通 ack；识别出但跨日/无法解析 → 明确拒绝，不静默。
+        # 显式 --snooze N 始终优先，PR #114 既有行为逐字节不变。
+        # 惰性 import：tick 判定链路不得加载前端翻译层 / NLU。
+        import rtc_reschedule
+
+        reply = rtc_reschedule.parse_reply(getattr(args, "text", None), now, tz)
+        if reply.intent:
+            if reply.minutes is None:
+                print(f"ack: {reply.reason}", file=sys.stderr)
+                return 3
+            snooze_min = reply.minutes
     if snooze_min is not None and snooze_min <= 0:
         print(f"ack: --snooze 必须是正整数分钟，收到 {snooze_min}", file=sys.stderr)
         return 3
@@ -4821,7 +4834,10 @@ def main(argv: list[str] | None = None) -> int:
 
     sa = sub.add_parser("ack")
     sa.add_argument("--window")
-    sa.add_argument("--text")
+    sa.add_argument(
+        "--text",
+        help="用户原话；含「推迟半小时」等改期短语时自动识别为同日 snooze（显式 --snooze 优先）",
+    )
     sa.add_argument("--now")
     sa.add_argument("--date", help="只结束 YYYY-MM-DD 这一天的窗口（外部回调必填）")
     sa.add_argument("--source", choices=["external"], help="来源；外部平台适配器用 external")
