@@ -124,7 +124,7 @@ python code/rtc.py --workspace {{WORKSPACE_DIR}} simulate --date 2026-11-17 --js
 | 覆盖率 | `coverage.py`：语句阈值在 `pyproject.toml`，分支阈值在 `scripts/check-coverage.ps1` | 两处各一条 |
 | Lint / 格式 | `ruff` | `pyproject.toml` |
 | 类型检查 | `mypy` | `pyproject.toml` |
-| 死代码 | `vulture`（置信度 ≥ 80 才报） | `pyproject.toml` |
+| 死代码 | `vulture --min-confidence 60`（只报置信度 ≥ 60 的条目；数值越高报得越少、门禁越松） | `scripts/verify.ps1` |
 | 脚本入口 | PowerShell 7.4+（`pwsh`），禁止 `.cmd` / `.bat` | `scripts/*.ps1` |
 
 ## 目录结构
@@ -196,7 +196,7 @@ $env:PYTHON = "C:\path\to\venv\Scripts\python.exe"
 
 | 包内 | 装到工作区后 | 说明 |
 |---|---|---|
-| `rules/routines.example.md` | `rules/routines.json` | 填好占位符的时刻表，唯一「何时响」真相源 |
+| —（由 `install.py` 生成） | `rules/routines.json` | 安装器用 `DEFAULT_ROUTINE` 写出的时刻表，唯一「何时响」真相源；`rules/routines.example.md` 是填写说明书 |
 | `rules/priority-map.md` | `rules/priority-map.md` | 直接复制 |
 | `rules/auto-resolver.md` | `rules/auto-resolver.md` | 直接复制 |
 | `rules/formats.md` | `rules/formats.md` | 直接复制 |
