@@ -3030,6 +3030,11 @@ def cmd_ack(args: argparse.Namespace) -> int:
         hit["snoozeMinutes"] = int(hit.get("snoozeMinutes") or 0) + snooze_min
         hit["snoozeStep"] = snooze_min
         hit["snoozedAt"] = now.isoformat()
+        # 推迟即承诺「至少再响一次」（#174）：fireCount 保留不清零，若它已耗尽
+        # 旧预算，due 会以「已达上限」跳过新槽，窗口一路静默到 missed——那是假成功。
+        # 所以本次被接受的 snooze 把预算抬到 fireCount+1；没耗尽时不动它。
+        # 幂等的重复回调在上面已提前返回，不会借这条路径反复抬高预算。
+        hit["expectFires"] = max(int(hit.get("expectFires") or 1), int(hit.get("fireCount") or 0) + 1)
 
     if snooze_min is not None:
         # 推迟不是“确认完成”：新时刻仍要再响一次，所以回到 pending；
