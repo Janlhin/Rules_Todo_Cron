@@ -2843,6 +2843,7 @@ def _due_eval(
             pre_hit, pre_cand = w, cands[0]
             break
 
+    pre_message: list[str] | None = None
     if pre_hit is not None and pre_cand is not None:
         prior_pre = deepcopy(pre_hit)
         if pre_cand["kind"] == "pre-remind":
@@ -2866,6 +2867,10 @@ def _due_eval(
         except Conflict as e:
             print(f"due: 写入冲突（{e}），提前提醒本次静默，下一 tick 重试", file=sys.stderr)
             raise _DueConflict() from e
+        # 这次写盘已把 rev 推进一格：局部 rev 同步跟上，后面普通命中链路再写盘
+        # 才不会拿过期 rev 去撞 Conflict；本次待提交的改动也已随这次写盘落定。
+        rev += 1
+        changed = False
         _record_history(state, routine, kind=hist_kind, window=pre_hit["id"], note=pre_cand["label"], ts=now)
         # 同一 tick 里过期转 missed 的窗口已随这次写盘提交：也要留痕，否则回放会
         # 停在 ringing / pending（与下面普通链路的 PR #110 复审 P2 同一口径）。
@@ -2880,6 +2885,7 @@ def _due_eval(
                 new=_audit_state_change(state, after),
                 ts=now,
             )
+        missed_changes.clear()
         audit.record(
             audit_action,
             pre_hit["id"],
@@ -2890,17 +2896,12 @@ def _due_eval(
             reason=pre_cand["label"],
             ts=now,
         )
-        flush_alerts()
-        res = brief.sync_brief_block(routine, state, now)
-        if res.startswith(("read-failed", "write-failed")):
-            print(f"brief: AGENTS.md 同步失败（{res}）", file=sys.stderr)
         head = f"{pre_hit['label']} —— {now.strftime('%H:%M')}"
         if hist_kind == "pre-remind":
             head += f"（提前提醒：距开始还有 {_human_duration(pre_cand['mins'])}）"
         else:
             head += f"（截止前 {pre_cand['label']} 提醒）"
-        print(head)
-        return 0
+        pre_message = [head]
 
     # 2) 收集所有命中窗口（#152：同一 tick 可以多条一起发）
     # 早报兜底窗口（format=report-fallback）：当天已有「汇报送达」的回执时，
@@ -2975,6 +2976,11 @@ def _due_eval(
                 print(f"due: 写入冲突（{e}），missed 标记延后到下一 tick", file=sys.stderr)
                 raise _DueConflict() from e
         flush_alerts()
+        if pre_message is not None:
+            res = brief.sync_brief_block(routine, state, now)
+            if res.startswith(("read-failed", "write-failed")):
+                print(f"brief: AGENTS.md 同步失败（{res}）", file=sys.stderr)
+            print("\n".join(pre_message))
         return 0
 
     # 3) 所有命中窗口一起提交：一次 rev +1、一次状态写盘、每条各记一次审计
@@ -3030,11 +3036,14 @@ def _due_eval(
         print(f"brief: AGENTS.md 同步失败（{res}）", file=sys.stderr)
 
     messages = [_due_message(hit, now, routine, state) for hit in hits]
-    if len(messages) == 1:
-        print("\n".join(messages[0]))
+    blocks = ["\n".join(m) for m in messages]
+    if pre_message is not None:
+        blocks.insert(0, "\n".join(pre_message))
+    if len(blocks) == 1:
+        print(blocks[0])
     else:
         # 多条同刻命中：空行分隔，不能把两条文案粘成一行。
-        print("\n\n".join("\n".join(lines) for lines in messages))
+        print("\n\n".join(blocks))
     return 0
 
 
@@ -3101,6 +3110,13 @@ def cmd_ack(args: argparse.Namespace) -> int:
         if state.get("planDate") != args.date:
             print(
                 f"ack: 当前计划日期是 {state.get('planDate')}，不能按 {args.date} 结束窗口",
+                file=sys.stderr,
+            )
+            return 4
+        today = now.astimezone(tz).date().isoformat()
+        if args.date != today:
+            print(
+                f"ack: 配置时区今天是 {today}，不能按 {args.date} 结束窗口",
                 file=sys.stderr,
             )
             return 4
