@@ -481,8 +481,10 @@ class DeterminismCase(unittest.TestCase):
 # ----------------------------------------------------------------------------
 
 CODE_DIR = REPO / "code"
-# 允许 import rtc_nlu 的交互入口 / 事件写命令层；判定链路模块一律不准碰它。
-ALLOWED_IMPORTERS = {"rtc_once.py", "rtc_event_cmd.py"}
+# 允许 import rtc_nlu 的交互入口 / 事件写命令层 / 引用回复改期翻译层；
+# 判定链路模块一律不准碰它。rtc_core 只在 cmd_ack（用户交互）里惰性 import
+# rtc_reschedule，模块加载时不会带上 NLU，运行时隔离断言依旧成立。
+ALLOWED_IMPORTERS = {"rtc_once.py", "rtc_event_cmd.py", "rtc_reschedule.py"}
 # rtc_plan / rtc_due 是模块级即跑 main 的 cron 薄壳，运行时探针不加载它们；
 # 其依赖纪律由上方静态 AST 扫描覆盖。
 CORE_MODULES = ["rtc_core", "rtc_archive", "rtc_brief", "rtc_history", "rtc_metrics", "rtc_recovery"]

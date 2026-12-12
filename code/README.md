@@ -1,10 +1,10 @@
 # code — 确定性脚本
 
-这一层只放**不依赖模型**的代码。`rtc.py` 是入口，实现按职责分成多个模块 + 一个 Node 旁路：
+这一层只放**不依赖模型**的代码。`rtc.py` 是入口，实现按职责分成多个模块 + 一个 Node 旁路（下表只列主链路，**非穷举**；完整清单以 `code/` 目录下实际文件为准）：
 
 | 文件 | 角色 | 依赖 |
 |---|---|---|
-| `rtc.py` | 兼容入口（薄壳）：`python rtc.py …` 与 `import rtc` 都照旧 | Python 3.10+，仅标准库 |
+| `rtc.py` | 兼容入口（薄壳）：`python rtc.py …` 与 `import rtc` 都照旧 | Python 3.11+，仅标准库 |
 | `rtc_core.py` | 契约校验、锁与原子写、`plan` / `due` / `ack` / 改期类命令、CLI 与 `main()` | 仅标准库 |
 | `rtc_archive.py` | 每日多盘 zip 备份、按天 git 归档 | 仅标准库 |
 | `rtc_metrics.py` | 指标账本：建表 / 同步 / 导出 / report | 仅标准库 |
@@ -14,6 +14,7 @@
 | `rtc_calindex.py` | L2 事件 SQL 只读索引：`state/calendar-index.db`，`rebuild` 从全部 `.ics` 重建，与直扫逐条对账 | 仅标准库 |
 | `rtc_migrate.py` | 离线迁移工具：旧窗口 → 事件影子账本（P1）；`--to-ics` 迁到 `.ics` + 索引，并从 `.ics` 重建影子视图（P2，dry-run/备份/幂等/rollback） | 仅标准库 |
 | `rtc_recovery.py` | 停摆恢复：陈旧心跳 + 账本滞后双证据识别、停摆期间错过的窗口归档、恢复提示文本 | 仅标准库 |
+| `rtc_wake.py` | 重启唤醒素材生成器（issue #104）：errors.md 待复盘 + 账本对账 + 未完成汇报，只读不调模型；同一停摆幂等一次 | 仅标准库 |
 | `rtc_event_cmd.py` | L2 P5 事件级 CRUD：`create` / `edit` / `complete` / `cancel`（含当天 `--undo`）+ owner / deadline / reminderPolicy；`create --when` 接 NLU 短语（惰性 import `rtc_nlu`）；事件写命令层，不进 tick 热路径 | 仅标准库 |
 | `rtc_query.py` | L2 P6 只读查询：事件 + 旧窗口合并视图，日期/年份/区间与关键词/类型/归属筛选；`recurring` 交 `rtc_rrule` 按区间展开 occurrence 实例（带 `ocid`），`show` 按事件定义返回，`export --ics` 走 P2 序列化层；不写状态、不进 tick 热路径 | 仅标准库 |
 | `rtc_brief.py` | 行程简报（写回 `AGENTS.md`）与 `schedule` / `history` / `events` / `stats` / `status` 的展示 | 仅标准库 |
@@ -298,7 +299,7 @@ python code/tests/test_rtc.py                          # 直接跑
 python -m unittest discover -s code/tests -v           # 或用 discover
 ```
 
-零外部依赖，只用标准库。契约相关的两个用例需要 `jsonschema`，没装就自动跳过。
+零外部依赖，只用标准库。契约相关的用例（按测试模块计 3 个：`test_rtc.py`、`test_events_p1.py`、`test_migrate_ics.py`）需要 `jsonschema`，没装就自动跳过。
 
 改了 `rtc.py` 或契约之后先跑这个；**新增行为必须配一条用例**。
 
@@ -349,7 +350,7 @@ python rtc.py metrics schedule --date 2026-12-15
 
 ## 为什么不用 TypeScript 编译
 
-这份代码约 230 行，执行者是 agent 或调度器，只会「照一条命令跑」。多一个构建步骤就多一个会出错的地方。JSDoc + `@ts-check` 已经能拿到类型检查，运行时零构建。
+这份代码 278 行，执行者是 agent 或调度器，只会「照一条命令跑」。多一个构建步骤就多一个会出错的地方。JSDoc + `@ts-check` 已经能拿到类型检查，运行时零构建。
 
 将来如果它长成一个真正的 CLI（多子命令、要发布、要被别人安装），再按标准形态上 TypeScript + `tsc` → `dist/`。
 

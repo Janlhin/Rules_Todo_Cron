@@ -18,7 +18,7 @@
 /templates/SOUL.md
 /templates/HEARTBEAT.md
 /templates/tasks.md
-/rules/routines.md
+/rules/routines.json
 
 # 备份与临时
 *.bak-*

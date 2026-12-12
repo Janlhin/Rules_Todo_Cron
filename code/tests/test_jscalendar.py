@@ -340,6 +340,50 @@ class DefaultCase(unittest.TestCase):
             jsc.load_event(123)  # type: ignore[arg-type]
 
 
+class UnknownPropertyCase(unittest.TestCase):
+    """裁剪四类边界：必填保留；自有可选与 ``x-rtc:*`` 的 null 裁掉；未知/厂商属性原样保留（含 null）。"""
+
+    def test_required_null_still_rejected(self):
+        # 必填字段被置 null：行为与改动前一致——裁剪保留，校验拒绝。
+        for key in ("@type", "uid", "start"):
+            obj = _event()
+            obj[key] = None
+            with self.assertRaises(jsc.JSCalendarError):
+                jsc.validate_event(obj)
+
+    def test_owned_optional_null_dropped(self):
+        obj = _event(title=None, duration=None, description=None)
+        stripped = jsc.strip_defaults(obj)
+        self.assertNotIn("title", stripped)
+        self.assertNotIn("duration", stripped)
+        self.assertNotIn("description", stripped)
+        self.assertEqual(stripped["timeZone"], SH)
+
+    def test_extension_null_dropped(self):
+        obj = _event(**{"x-rtc:repeatGroup": None, "x-rtc:ackPolicy": "required"})
+        stripped = jsc.strip_defaults(obj)
+        self.assertNotIn("x-rtc:repeatGroup", stripped)
+        self.assertEqual(stripped["x-rtc:ackPolicy"], "required")
+
+    def test_unknown_null_property_preserved(self):
+        # 回归：未知/厂商属性的 null 不再被一刀切抹掉。
+        obj = _event(**{"example.com:flag": None, "vendor:tag": "alpha"})
+        stripped = jsc.strip_defaults(obj)
+        self.assertIn("example.com:flag", stripped)
+        self.assertIsNone(stripped["example.com:flag"])
+        self.assertEqual(stripped["vendor:tag"], "alpha")
+
+    def test_unknown_properties_round_trip_unchanged(self):
+        unknown = {"nested": None, "tags": ["alpha", None], "flag": True}
+        obj = _event(**{"example.com:meta": unknown, "example.com:flag": None})
+        again = jsc.load_event(jsc.serialize_event(obj))
+        self.assertEqual(again, obj)
+        self.assertEqual(again["example.com:meta"], unknown)
+        self.assertIsNone(again["example.com:flag"])
+        # 读 → 写 → 读 → 写：二次序列化与首次逐字符一致
+        self.assertEqual(jsc.serialize_event(again), jsc.serialize_event(obj))
+
+
 class WindowProjectionCase(unittest.TestCase):
     """从现有账本窗口字段投影，缺字段不补默认值。"""
 

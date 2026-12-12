@@ -593,6 +593,7 @@ class TestHotPathGuard(unittest.TestCase):
         "rtc_once.py",
         "rtc_brief.py",
         "rtc_report.py",
+        "rtc_wake.py",
         "rtc_recovery.py",
         "rtc_metrics.py",
         "rtc_history.py",

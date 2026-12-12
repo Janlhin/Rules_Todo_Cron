@@ -1,0 +1,12 @@
+[Unit]
+Description=RTC-kit boot wake: bootstrap ledger then emit recovery material (issue #104)
+After=network.target
+
+[Service]
+Type=oneshot
+WorkingDirectory={{WORKSPACE_DIR}}
+ExecStart=python3 {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} due --bootstrap
+ExecStart=python3 {{CODE_DIR}}/rtc_wake.py --workspace {{WORKSPACE_DIR}}
+
+[Install]
+WantedBy=multi-user.target
