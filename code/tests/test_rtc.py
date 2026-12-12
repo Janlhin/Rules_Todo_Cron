@@ -422,10 +422,12 @@ class TestMainlineRegression(RtcCase):
         self.assertEqual(out, "")
         self.assertIn("跳过", err)
 
-    def test_missed_after_window(self):
+    def test_never_fired_after_window(self):
+        """整窗一次都没响 → never_fired（不是 missed，那是「响过没确认」）。"""
         self.cli("plan", now="2026-11-10T06:00:00+08:00")
         self.cli("due", now="2026-11-10T09:00:00+08:00")
-        self.assertEqual(self.window("wake")["state"], "missed")
+        self.assertEqual(self.window("wake")["state"], "never_fired")
+        self.assertEqual(self.window("wake")["missedReason"], "window_expired")
 
     def test_rollover_archives_history(self):
         self.cli("plan", now="2026-11-10T06:00:00+08:00")
@@ -1776,7 +1778,7 @@ class TestSevenOpsSameDay(RtcCase):
         # 自检已随 #78 移到 due：这里要的是 due 的那条「整段没响」告警
         rc, out, _ = self.cli("due", now="2026-11-14T08:00:00+08:00")
         self.assertNotIn("cancel-me", out, "取消 ≠ 漏响，不该触发「整段没响」告警")
-        self.assertIn("travel", out, "确实整段没响过的窗口仍要报出来——否则真漏了就没人知道")
+        self.assertIn("旅游", out, "确实整段没响过的窗口仍要报出来——否则真漏了就没人知道")
 
 
 class TestExecutionArchive(RtcCase):
@@ -1861,7 +1863,7 @@ class TestExecutionArchive(RtcCase):
         self.assertEqual(res["postponed"]["missedReason"], "postponed")
         self.assertEqual(res["cancelled"]["state"], "cancelled")
         self.assertEqual(res["cancelled"]["missedReason"], "cancelled")
-        self.assertEqual(res["unfinished"]["state"], "missed")
+        self.assertEqual(res["unfinished"]["state"], "never_fired")
         self.assertEqual(res["unfinished"]["missedReason"], "window_expired")
         self.assertEqual(res["ok"]["state"], "delivered")
         self.assertEqual(res["ok"]["fires"], 1)
@@ -1893,7 +1895,7 @@ class TestExecutionArchive(RtcCase):
         rc, out, _ = self.cli("schedule", "2026-11-13")
         self.assertEqual(rc, 0)
         self.assertIn("已取消", out)
-        self.assertIn("漏响", out)
+        self.assertIn("未响过", out)
         self.assertIn("推迟到别处", out, "被推迟走的窗口也要出现在结果里")
 
     def test_history_for_day_without_results(self):
@@ -3019,15 +3021,15 @@ class TestAckGrace(RtcCase):
         ]
         self.write_routine(r)
 
-    def test_ack_missed_same_day_auto_pick(self):
+    def test_ack_never_fired_same_day_auto_pick(self):
         # 1) 生成当天计划
         self.cli("plan", now="2026-11-10T06:00:00+08:00")
-        # 2) 窗口过期 -> due 把它标为 missed
+        # 2) 窗口整段没响 -> due 把它标为 never_fired（零触发终态）
         self.cli("due", now="2026-11-10T12:30:00+08:00")
-        self.assertEqual(self.window("noon")["state"], "missed")
-        # 3) 晚于宽限(12:40)但同日内，省略 --window 自动挑到它
+        self.assertEqual(self.window("noon")["state"], "never_fired")
+        # 3) 晚于宽限(12:40)但同日内，省略 --window 自动挑到它（补确认仍要能做）
         rc, _, _ = self.cli("ack", "--text", "好了", now="2026-11-10T13:00:00+08:00")
-        self.assertEqual(rc, 0, "当天 missed 窗口应在宽限外仍可被 ack")
+        self.assertEqual(rc, 0, "当天未响过的窗口应在宽限外仍可被 ack")
         self.assertEqual(self.window("noon")["state"], "acked")
 
     def test_ack_missed_prev_day_rejected(self):
@@ -3046,7 +3048,7 @@ class TestAckGrace(RtcCase):
         self.assertEqual(self.window("noon")["state"], "acked")
 
     def test_ack_prefers_active_over_missed(self):
-        # 当天更早的窗口已 missed，但 later 正在响；回复应绑到正在响的
+        # 当天更早的窗口已零触发（never_fired），但 later 正在响；回复应绑到正在响的
         r = base_routine()
         r["alarmWindows"] = [
             {
@@ -3070,16 +3072,16 @@ class TestAckGrace(RtcCase):
         ]
         self.write_routine(r)
         self.cli("plan", now="2026-11-10T06:00:00+08:00")
-        # early 过期 -> missed；later 当前在响
+        # early 过期 -> never_fired；later 当前在响
         self.cli("due", now="2026-11-10T08:30:00+08:00")
         self.cli("due", now="2026-11-10T18:05:00+08:00")
-        self.assertEqual(self.window("early")["state"], "missed")
+        self.assertEqual(self.window("early")["state"], "never_fired")
         self.assertEqual(self.window("later")["state"], "ringing")
-        # 省略 --window，应优先确认正在响的 later，而非更早的 missed early
+        # 省略 --window，应优先确认正在响的 later，而非更早的 never_fired early
         rc, _, _ = self.cli("ack", "--text", "好了", now="2026-11-10T18:06:00+08:00")
         self.assertEqual(rc, 0)
         self.assertEqual(self.window("later")["state"], "acked")
-        self.assertEqual(self.window("early")["state"], "missed", "更早的 missed 不应被误绑")
+        self.assertEqual(self.window("early")["state"], "never_fired", "更早的零触发窗口不应被误绑")
 
 
 class TestStateCorruption(RtcCase):
@@ -4141,7 +4143,8 @@ class TestDigestWindow(RtcCase):
         self.assertIn("今日闹钟：5 个窗口，响 4 次，确认 3 / 漏 1 / 未到 1", out)
         self.assertIn("📅 明日预告：", out)
         self.assertIn("12:00 午间提醒", out)  # 漏的那条要出现在「未完成」
-        self.assertIn("（没确认）", out, "内部原因码要翻成人话，别把 window_expired 丢给用户")
+        self.assertIn("（未响过）", out, "零触发要说不响过，别把 window_expired 丢给用户")
+        self.assertNotIn("window_expired", out, "内部原因码不该出现在给人看的文案里")
 
     def test_label_with_its_own_icon_is_not_doubled(self):
         r = self.digest_routine()

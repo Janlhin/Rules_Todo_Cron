@@ -278,7 +278,7 @@ class AuditReplayCase(unittest.TestCase):
         self.assertEqual(win["state"], "pending")
         self.assertEqual(win["fireCount"], 0)
 
-    def test_due_missed_writes_audit_record(self):
+    def test_due_expiry_writes_audit_record(self):
         short = _base_routine()
         short["alarmWindows"][0]["end"] = "07:05"
         short["alarmWindows"][0]["expectFires"] = 2
@@ -286,7 +286,7 @@ class AuditReplayCase(unittest.TestCase):
             json.dumps(short, ensure_ascii=False, indent=2), encoding="utf-8"
         )
         self.cli("plan", now=f"{FIXED_DATE}T06:00:00+08:00")
-        # 窗口 07:00–07:05，07:10 才跑 due → 过期未确认，应标 missed 并留痕。
+        # 窗口 07:00–07:05，07:10 才跑 due → 整窗零触发，应标 never_fired 并留痕。
         rc, out, err = self.cli("due", now=f"{FIXED_DATE}T07:10:00+08:00")
         self.assertEqual(rc, 0, err)
         events = audit.read_events()
@@ -295,7 +295,8 @@ class AuditReplayCase(unittest.TestCase):
         self.assertEqual(missed[0]["target"], "wake")
         self.assertEqual(missed[0]["actor"], "program")
         self.assertEqual(missed[0]["old"]["window"]["state"], "pending")
-        self.assertEqual(missed[0]["new"]["window"]["state"], "missed")
+        self.assertEqual(missed[0]["new"]["window"]["state"], "never_fired")
+        self.assertEqual(missed[0]["new"]["window"]["missedReason"], "window_expired")
 
     def test_mixed_expire_and_fire_records_both_and_replays(self):
         """同一 tick 里一个窗口过期、另一个开火：两条留痕都要有，回放要逐字段一致。"""

@@ -773,11 +773,15 @@ def self_check(
     now: datetime,
     first_run: bool = False,
     heartbeat: tuple[datetime | None, datetime | None] | None = None,
+    *,
+    skip_zero_fire: bool = False,
 ) -> list[str]:
     """只报告「任务在跑但可能没送达」的信号，正常时不输出任何东西。
 
     `heartbeat` 用于在 due 内部调用时传入「本次刷新之前」的心跳——否则
     due 刚写下的 attemptAt 会让「从没成功判定」这条检查永远看不到问题。
+    `skip_zero_fire` 只用于预排账本激活轮：那一轮不对外投递，也不该夹带
+    昨天的零触发告知，但心跳/自检告警仍要照常检查。
     """
     probs: list[str] = []
     if heartbeat is None:
@@ -815,11 +819,23 @@ def self_check(
                 )
 
     yesterday = (now.date() - timedelta(days=1)).isoformat()
-    for h in state.get("history", []):
-        if h.get("date") != yesterday:
-            continue
-        if h.get("state") == "missed" and int(h.get("fires", 0)) == 0:
-            probs.append(f"⚠️ 昨天「{h.get('id')}」一次都没响过，当时调度器可能没在跑")
+    # 整窗一次都没响（零触发）是一个独立的终态（#180）：它说明那段时间设备多半在
+    # 休眠，不是「响了没人理」。用户的动作完全不同——前者只需知道一声、不影响今天，
+    # 后者才需要补确认。所以这里只告知一句，不和 missed（响过没确认）混为一谈。
+    zero_fire: list[str] = []
+    if not skip_zero_fire:
+        for h in state.get("history", []):
+            if h.get("date") != yesterday:
+                continue
+            st = str(h.get("state") or "")
+            fires = int(h.get("fires", 0) or 0)
+            # 旧账本没有 never_fired：那时零触发被记成 missed + fires==0，按同义兼容。
+            if st == "never_fired" or (st == "missed" and fires == 0):
+                zero_fire.append(str(h.get("label") or h.get("id") or "?"))
+    if zero_fire:
+        shown = "」「".join(zero_fire[:3])
+        more = "" if len(zero_fire) <= 3 else f"，等 {len(zero_fire)} 个"
+        probs.append(f"⚠️ 昨天「{shown}」那段时间没有响过（可能设备休眠），已记录，不影响今天{more}")
     return probs
 
 
@@ -864,7 +880,7 @@ def emit_alert_once(key: str, line: str, now: datetime) -> bool:
 # ---------------------------------------------------------------- 意图旁路（#83）
 
 # 账本终态：落到这些状态的窗口不会再响，对应意图视为已落地。
-INTENT_FINAL_STATES = frozenset({"acked", "delivered", "cancelled", "missed", "skipped"})
+INTENT_FINAL_STATES = frozenset({"acked", "delivered", "cancelled", "missed", "never_fired", "skipped"})
 
 # 意图种类：``cancel`` = 用户要求取消；``ack`` = 用户回复「知道了」要求确认完成。
 INTENT_KINDS = ("cancel", "ack")
@@ -1448,7 +1464,7 @@ def expected_today_ids(
         return None
 
 
-TERMINAL = {"acked", "missed", "skipped", "cancelled", "delivered"}
+TERMINAL = {"acked", "missed", "never_fired", "skipped", "cancelled", "delivered"}
 
 
 def _item_id(label: str, explicit: str | None = None) -> str:
@@ -1617,7 +1633,8 @@ def rollover(old: dict[str, Any] | None, today_iso: str) -> list[dict[str, Any]]
         state = w.get("state")
         reason = w.get("missedReason")
         if state in {"pending", "ringing"}:
-            state = "missed"
+            # 整窗一次都没响 → never_fired（#180）；响过但没确认才是 missed。
+            state = "never_fired" if int(w.get("fireCount", 0) or 0) == 0 else "missed"
             reason = reason or "day_rollover"
         hist.append(
             {
@@ -1628,7 +1645,9 @@ def rollover(old: dict[str, Any] | None, today_iso: str) -> list[dict[str, Any]]
                 "state": state,
                 "fires": w.get("fireCount", 0),
                 "ackedAt": w.get("ackedAt"),
-                "missedReason": reason if state in {"missed", "skipped", "cancelled"} else None,
+                "missedReason": reason
+                if state in {"missed", "never_fired", "skipped", "cancelled"}
+                else None,
             }
         )
     # 同 date+id 去重，后写覆盖先写
@@ -2471,7 +2490,12 @@ def cmd_due(args: argparse.Namespace) -> int:
         # 同一问题每天只投一次，不刷屏。
         state = load_state()
         if state is not None:
-            for line in self_check(state, now, heartbeat=(hb_before, hb_attempt_before)):
+            for line in self_check(
+                state,
+                now,
+                heartbeat=(hb_before, hb_attempt_before),
+                skip_zero_fire=getattr(args, "_promoted_now", False),
+            ):
                 emit_alert_once("self:" + line, line, now)
         touch_heartbeat(now, ok=True)  # lastOkAt：判定完整走完（含静默）
     return rc
@@ -2583,6 +2607,10 @@ def _due_eval(
             promoted = False
         if promoted:
             state = load_state()
+            # 激活轮只负责把预排账本转正，不是「次日首次对外输出」：这一轮不投递
+            # 当天窗口，也不该顺手把昨天的零触发告知塞进来（#180 回归）。
+            # 标记只活在本次 args 上，下一次 due 会重新判定。
+            vars(args)["_promoted_now"] = True
     if not state or state.get("planDate") != today:
         try:
             rc = cmd_plan(argparse.Namespace(now=now.isoformat(), force=False))
@@ -2665,7 +2693,12 @@ def _due_eval(
                     w["state"] = "skipped"
                     w["missedReason"] = "covered_by_receipt"
             else:
-                w["state"] = "missed"
+                # 零触发不走 missed：整窗一次都没响说明那段时间设备可能休眠，
+                # 与「响了没人确认」是两件事，记成 never_fired 单独收口（#180）。
+                if int(w.get("fireCount", 0) or 0) == 0:
+                    w["state"] = "never_fired"
+                else:
+                    w["state"] = "missed"
                 w["missedAt"] = now.isoformat()
                 w["missedReason"] = "window_expired"
             missed_changes.append((w["id"], prior))
@@ -2806,7 +2839,7 @@ def _due_eval(
                         new=_audit_state_change(state, after),
                         ts=now,
                     )
-                print("due: 已把过期窗口标为 missed", file=sys.stderr)
+                print("due: 已把过期窗口标记为 missed / never_fired", file=sys.stderr)
             except Conflict as e:
                 # 契约（issue #4 §11）：due 冲突保持静默，诊断走 stderr，
                 # 下一次 due 重试即可。攒着的告警也不投递——没写成的事不提。
@@ -2984,7 +3017,7 @@ def cmd_ack(args: argparse.Namespace) -> int:
                 continue
         else:
             same_day = state.get("planDate") == now.date().isoformat()
-            if not (start <= now <= grace_end or (w["state"] == "missed" and same_day)):
+            if not (start <= now <= grace_end or (w["state"] in {"missed", "never_fired"} and same_day)):
                 continue
         if w["state"] in {"acked", "delivered"}:
             # snooze 重复回调：已收口的目标窗口仍要能被幂等命中，不二次平移
@@ -3005,7 +3038,7 @@ def cmd_ack(args: argparse.Namespace) -> int:
         print(f"ack: {hit['id']} 已生效，未重复平移", file=sys.stderr)
         return 0
 
-    if hit["state"] not in {"pending", "ringing", "missed"}:
+    if hit["state"] not in {"pending", "ringing", "missed", "never_fired"}:
         print(f"ack: {hit['id']} 当前状态 {hit['state']}，不改写", file=sys.stderr)
         return 4
 
