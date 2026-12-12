@@ -130,7 +130,7 @@ try {
     $ws = Join-Path $tmp 'ws'
 
     $steps = @(
-        @{ name = 'install'; cmd = { & $py (Join-Path $root 'install.py') --workspace $ws --harness-scripts-dir (Join-Path $tmp 'scripts') --harness-skills-dir (Join-Path $tmp 'skills') --yes } }
+        @{ name = 'install'; cmd = { & $py (Join-Path $root 'install.py') --workspace $ws --harness-scripts-dir (Join-Path $tmp 'scripts') --harness-skills-dir (Join-Path $tmp 'skills') --timezone Asia/Shanghai --yes } }
         @{ name = 'isolate-backup'; cmd = {
                 # install 会按真实固定盘生成 targets；文档冒烟必须清空，绝不能碰宿主机 D:/E:。
                 $cfg = Join-Path $ws 'rules\backup.json'

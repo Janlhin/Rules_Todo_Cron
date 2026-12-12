@@ -658,6 +658,13 @@ def parse_calendar(text: str) -> dict[str, Any]:
         raise IcsError("VEVENT 未闭合：日历流在 END:VEVENT 之前结束，拒绝按空日历处理")
     if in_cal:
         raise IcsError("VCALENDAR 未闭合：日历流在 END:VCALENDAR 之前结束")
+    methods = {str(value).strip().upper() for value in headers.get("METHOD", [])}
+    if methods - {"PUBLISH"}:
+        found = ", ".join(sorted(methods - {"PUBLISH"}))
+        raise IcsError(
+            f"日历 METHOD={found} 不受支持：RTC 只接受 PUBLISH（RFC 5546 安全子集）；"
+            "REQUEST / REPLY / COUNTER / CANCEL 需要多方调度状态机，不能当普通事件读入"
+        )
     return {"headers": headers, "events": events}
 
 

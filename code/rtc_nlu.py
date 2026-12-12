@@ -88,7 +88,11 @@ _DAY_OFFSET_WORDS: list[tuple[str, int]] = [
     ("今日", 0),
 ]
 
-_DURATION_RE = re.compile(r"(?P<half>一个半|半)小时|(?P<hours>\d+)\s*小时|(?P<mins>\d+)\s*分钟")
+_DURATION_RE = re.compile(
+    r"(?P<half>一个半|半)小时"
+    r"|(?P<hours>\d+|[一两二三四五六七八九十]+)\s*小时"
+    r"|(?P<mins>\d+|[一两二三四五六七八九十]+)\s*分钟"
+)
 _DAY_DURATION_RE = re.compile(r"(?P<days>\d+)\s*天(?:后|以后)?")
 _DAY_OFFSET_RE = re.compile("|".join(re.escape(w) for w, _ in _DAY_OFFSET_WORDS))
 _WEEKDAY_RE = re.compile(r"(?P<prefix>下|本|这)?周(?P<wd>[一二三四五六日天])")
@@ -223,9 +227,9 @@ def _match_duration_minutes(text: str) -> int | None:
     if m.group("half") == "半":
         return 30
     if m.group("hours") is not None:
-        return int(m.group("hours")) * 60
+        return _cn_to_int(m.group("hours")) * 60
     if m.group("mins") is not None:
-        return int(m.group("mins"))
+        return _cn_to_int(m.group("mins"))
     return None
 
 

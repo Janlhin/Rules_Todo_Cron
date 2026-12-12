@@ -118,13 +118,13 @@ python code/rtc.py --workspace {{WORKSPACE_DIR}} simulate --date 2026-11-17 --js
 
 | 项 | 值 | 登记位置 |
 |---|---|---|
-| 语言 | Python 3.11 / 3.13（CI 双版本） | `.python-version`、`.github/workflows/tests.yml` |
+| 语言 | Python 3.11 / 3.13（CI 双版本） | `.python-version`（3.11）、`.github/workflows/tests.yml`（3.11 / 3.13 矩阵） |
 | 包管理 | pip + `pyproject.toml`（无 lockfile，CI 固定版本区间） | `pyproject.toml` |
 | 测试框架 | `unittest`（标准库） | `code/tests/` |
 | 覆盖率 | `coverage.py`：语句阈值在 `pyproject.toml`，分支阈值在 `scripts/check-coverage.ps1` | 两处各一条 |
 | Lint / 格式 | `ruff` | `pyproject.toml` |
 | 类型检查 | `mypy` | `pyproject.toml` |
-| 死代码 | `vulture`（置信度 ≥ 80 才报） | `pyproject.toml` |
+| 死代码 | `vulture --min-confidence 60`（只报置信度 ≥ 60 的条目；数值越高报得越少、门禁越松） | `scripts/verify.ps1` |
 | 脚本入口 | PowerShell 7.4+（`pwsh`），禁止 `.cmd` / `.bat` | `scripts/*.ps1` |
 
 ## 目录结构
@@ -181,7 +181,7 @@ $env:PYTHON = "C:\path\to\venv\Scripts\python.exe"
 | `AGENTS.md` | AI 协作约束（只放入口、禁止清单与链接） |
 | `DECISIONS.md` | 决策日志（含被否决方案与理由） |
 | `TASKS.md` | 任务队列与待裁决台账 |
-| `MANIFEST.md` | 第三方来源登记（URL / 版本 / 许可结论） |
+| `MANIFEST.md` | 第三方来源登记（名称 / 来源 / 版本 / SHA256 / 用途 / 许可结论） |
 | `LICENSE` | AGPL-3.0（仅适用于本仓库原创内容） |
 | `docs/architecture.md` | 分层架构、职责边界、为什么这样切、演进路径 |
 | `docs/behavior-contract.md` | 业务契约：plan → due → ack → rollover 的状态转换、输出/退出码、冲突与空日 |
@@ -196,17 +196,20 @@ $env:PYTHON = "C:\path\to\venv\Scripts\python.exe"
 
 | 包内 | 装到工作区后 | 说明 |
 |---|---|---|
-| `rules/routines.example.md` | `rules/routines.md` | 填好占位符的时刻表，唯一「何时响」真相源 |
+| —（由 `install.py` 生成） | `rules/routines.json` | 安装器用 `DEFAULT_ROUTINE` 写出的时刻表，唯一「何时响」真相源；`rules/routines.example.md` 是填写说明书 |
 | `rules/priority-map.md` | `rules/priority-map.md` | 直接复制 |
 | `rules/auto-resolver.md` | `rules/auto-resolver.md` | 直接复制 |
 | `rules/formats.md` | `rules/formats.md` | 直接复制 |
 | `templates/AGENTS.example.md` | `AGENTS.md` | 追加或替换入口文件 |
 | `templates/USER.example.md` | `USER.md` | 填自己的信息 |
 | `templates/TOOLS.example.md` | `TOOLS.md` | 填本机事实 |
+| `templates/SOUL.example.md` | `SOUL.md` | 管家的定位与说话方式（宿主支持人格文件时放置） |
+| `templates/HEARTBEAT.example.md` | `HEARTBEAT.md` | 心跳通道的说明位，正文故意留空 |
 | `templates/tasks.example.md` | `tasks.md` | 之后由你增删任务 |
 | `contract/examples/alarms.example.json` | `{{STATE_DIR}}/alarms.json` | 运行时状态，不入库 |
 | — | `{{STATE_DIR}}/audit.jsonl` | 只追加审计流（事件溯源），运行时生成，不入库；追溯/回放用，不是真相源 |
 | `contract/examples/tasks.example.json` | 可选 | 逻辑结构的机器可读示例 |
+| `contract/examples/routines.example.json` | 可选 | 时刻表结构的机器可读示例，与契约 schema 对齐；部署读的是 `rules/routines.json` |
 | `code/rtc.py` | `{{CODE_DIR}}/rtc.py` | 提醒主链路：plan / due / ack / status / metrics / backup |
 | `code/metrics.mjs` | `{{CODE_DIR}}/metrics.mjs` | 统计旁路，可选 |
 | `skills/*/SKILL.md` | `skills/<name>/SKILL.md` | 由运行时加载 |
@@ -222,7 +225,6 @@ $env:PYTHON = "C:\path\to\venv\Scripts\python.exe"
 - 覆盖率阈值已按实测基线收紧到语句 80% / 分支 70%（2026-11-20 实测 82% / 76%），但局部仍有空洞（`rtc_plan.py` 0%、`rtc_once.py` 62%），见 `TASKS.md` T-003。
 - `mypy` 已全量收紧到 `--strict`（`[tool.mypy]` 顶层开关，2026-11-21），`code/` 与 `install.py` 零错误。
 - 执行历史在 `state/history.db`（`windows` / `daily` / `checklist` / `events` 四表，唯一真相源）；`state/schedule/*.json` 是它的人读副本，删掉整个目录历史照样查得到。查询用 `rtc.py history` / `history --range` / `events` / `stats`；L2 行程本合并视图用 `rtc.py list --date|--year|--from/--to`（`--q` / `--kind` / `--owner`）、`show <uid|旧id>`，`.ics` 导出用 `rtc.py export --ics <目录或文件>`（复用 P2 序列化层）。
-- 执行历史在 `state/history.db`（`windows` / `daily` / `checklist` / `events` 四表，唯一真相源）；`state/schedule/*.json` 是它的人读副本，删掉整个目录历史照样查得到。查询用 `rtc.py history` / `history --range` / `events` / `stats`。
 - 变更审计在 `state/audit.jsonl`：只追加、不可变的事件流，记录谁在哪个子命令把哪个窗口从旧值改成新值；用于事后追溯与按时点回放重建，账本仍以 `alarms.json` / `routines.json` 为准。轮转 / 压缩策略暂未做。
 - 每日档案 `state/schedule/*.json` 永久保留；`rtc-plan` 每天把当前档案提交进本地私有 Git 仓库（根目录 live tree，commit 只记真实变化），完整 zip 默认每 7 天打一份冷备到**其他本地盘**的 `RTC-Backup`（目标盘和间隔由 `rules/backup.json` 指定）。恢复办法见 `docs/troubleshooting.md` §7 / §8。
 - 上游 `snarktank/clawchief` 没有附带许可证；本仓库不分发其任何原文，详见 `docs/attribution.md`。

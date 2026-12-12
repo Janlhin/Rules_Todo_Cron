@@ -30,7 +30,7 @@ commit。
 ```json
 {
   "targets": ["D:\\RTC-Backup"],
-  "keep": 30,
+  "keep": 14,
   "git": {
     "dir": "D:\\RTC-Backup\\Hermes_RTC_Backup",
     "remotes": ["origin", "huggingface"],
