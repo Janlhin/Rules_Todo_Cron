@@ -168,6 +168,63 @@ def now_for(routine: dict[str, Any]) -> datetime:
     return datetime.now(resolve_tz(routine))
 
 
+def _fallback_routine() -> dict[str, Any]:
+    """时刻表缺失/损坏时的最小作息——时间不该依赖业务文件在不在。
+
+    与 plan / due 用的内置底稿同源：时区取 ``DEFAULT_TZ_NAME`` + ``DEFAULT_OFFSET``，
+    日期类型按周一至周五工作日。放在核里而不是展示层，是为了让 `rtc now` 与
+    `status --context` 在同一故障下拿到**同一份**兜底作息。
+    """
+    return {
+        "timezone": DEFAULT_TZ_NAME,
+        "tzOffset": DEFAULT_OFFSET,
+        "dateTypes": {
+            "workday": [1, 2, 3, 4, 5],
+            "weekend": [0, 6],
+            "holidayOverrides": [],
+        },
+        "alarmWindows": [],
+    }
+
+
+def effective_now(now_override: str | None = None) -> tuple[dict[str, Any], tzinfo, datetime, list[str]]:
+    """全系统唯一的取时核：读作息、降级、解析时区、取「现在」。
+
+    ``rtc now`` 与 ``status --context``（以及将来任何要回答「现在几点」的入口）
+    都只经这里拿时刻与时区，降级逻辑只有这一份：作息缺失/损坏时按内置默认作息
+    回答并返回一条告警，同一故障输入下两个入口必然得到同一个时刻与同一套时区
+    文案（标注本身走 ``zone_badge``）。
+
+    返回 ``(routine, tz, now, warnings)``——都是**实际算这个时刻用的那一份**。
+
+    调用方后续算 plan_kind / 时区文案必须用返回的 routine 与 tz，不能自己再读
+    一遍、再 resolve 一次：重复解析不仅可能给出不同结果，还会把「IANA 名加载
+    不了」的 NOTICE 记两遍。
+
+    非法 ``now_override`` 照常抛 ``Validation``（命令层翻成退出码 3），
+    **绝不**悄悄降级成本机时钟：那会让「时间错了」变成无声事故。
+    """
+    warnings: list[str] = []
+    try:
+        routine = load_routine(read_only=True)
+    except Validation as e:
+        routine = _fallback_routine()
+        warnings.append(
+            f"作息读不出来（{e}），按默认 {DEFAULT_TZ_NAME}（UTC{DEFAULT_OFFSET}）回答；时刻与时区不受影响"
+        )
+    tz = resolve_tz(routine)
+    now = parse_iso(now_override, tz) if now_override is not None else datetime.now(tz)
+    return routine, tz, now, warnings
+
+
+def ledger_unavailable_warning(exc: Exception) -> str:
+    """账本损坏时两个时间入口共用的告警文案（#178）。
+
+    文件必须原样保留；告警只说「计划状态不可用」，不把时间回答也一起否掉。
+    """
+    return f"账本读不出来（{exc}），计划状态不可用；文件已原样保留"
+
+
 def zone_label(routine: dict[str, Any]) -> str:
     """写进状态/快照的时区标识：优先 IANA 名，旧配置退回偏移字符串。"""
     return str(routine.get("timezone") or routine.get("tzOffset") or DEFAULT_TZ_NAME)
@@ -196,6 +253,19 @@ def zone_badge(routine: dict[str, Any], at: datetime) -> str:
     if str(routine.get("timezoneSource") or "") == "manual":
         return base + "（手动设定）"
     return base
+
+
+_ZONE_KIND_HOW = {"iana": "IANA，夏令时自动跟随", "fixed_offset": "固定偏移（没有 IANA 名）"}
+
+
+def zone_kind(tz: tzinfo) -> str:
+    """时区是 IANA 名还是固定偏移——JSON 字段与人读文案共用这一个判定。"""
+    return "iana" if getattr(tz, "key", None) else "fixed_offset"
+
+
+def zone_how(tz: tzinfo) -> str:
+    """给人读的时区来源说明；与 ``zone_kind`` 同一个判定，不各写一套。"""
+    return _ZONE_KIND_HOW[zone_kind(tz)]
 
 
 def tzdata_version() -> str | None:

@@ -580,24 +580,21 @@ def now_context(args: argparse.Namespace) -> int:
     宿主约定：**每一轮** user 消息之前，把本函数的 stdout 作为 system 消息插在
     历史之后、最后一条 user 之前（issue #143）。放在会话开头注一次不算数——
     重启后历史里的旧日期会盖过它，模型就把昨天当今天。
+
+    这里**只排版**：时刻、时区、降级告警全部来自 ``core.effective_now``——与
+    ``rtc now`` 同一个核（issue #178）。本函数不自己取时钟、不自己兜时区，
+    否则同一故障下两个入口会各说各话。
     """
-    warnings: list[str] = []
-    try:
-        routine: dict[str, Any] = core.load_routine(read_only=True)
-    except core.Validation as e:
-        routine = {}
-        warnings.append(f"作息读不出来（{e}），时区按默认 {core.DEFAULT_OFFSET}")
-    tz = core.resolve_tz(routine)
-    now = core.parse_iso(args.now, tz) if args.now else datetime.now(tz)
+    routine, _tz, now, warnings = core.effective_now(args.now)
     try:
         state = core.load_state()
     except core.Validation as e:
         state = None
-        warnings.append(f"提醒账本读不出来（{e}）：时间照答，计划部分不可用")
+        warnings.append(core.ledger_unavailable_warning(e))
     plan_date = str((state or {}).get("planDate") or "")
     today = now.date().isoformat()
     stale = bool(plan_date) and plan_date != today
-    kind = core.plan_kind(now.date(), routine) if routine else "unknown"
+    kind = core.plan_kind(now.date(), routine)
     head = " · ".join(
         [
             f"[RTC 时间] {now.isoformat()} 周{_WEEKDAY_CN[now.weekday()]}",
@@ -752,25 +749,6 @@ def cmd_status(args: argparse.Namespace) -> int:
 _KIND_CN = {"workday": "工作日", "weekend": "周末", "holiday": "节假日 / 调休"}
 
 
-def _fallback_routine() -> dict[str, Any]:
-    """时刻表缺失时也要能回答「现在几点」——时间不该依赖业务文件在不在。"""
-    return {
-        "timezone": core.DEFAULT_TZ_NAME,
-        "tzOffset": core.DEFAULT_OFFSET,
-        "dateTypes": {
-            "workday": [1, 2, 3, 4, 5],
-            "weekend": [0, 6],
-            "holidayOverrides": [],
-        },
-        "alarmWindows": [],
-    }
-
-
-def _utc_offset(dt: datetime) -> str:
-    raw = dt.strftime("%z")
-    return f"{raw[:3]}:{raw[3:]}" if len(raw) == 5 else raw
-
-
 def _next_pending(state: dict[str, Any] | None, now: datetime, tz: Any) -> dict[str, Any] | None:
     """账本里最近一个还没到点、也没被取消/暂停的窗口。"""
     if not state:
@@ -808,15 +786,11 @@ def cmd_now(args: argparse.Namespace) -> int:
     2026-11-29 的实机事故里，它翻到历史归档目录，把 8 天前（11-21）的快照
     当成今天汇报，还念出了那天的旧作息和旧清单。日期这件事不能靠推理，
     只能靠一条零解析成本的命令——所以有了它。
+
+    取时与时区降级只在 ``core.effective_now`` 一处实现（issue #178）：
+    本函数只负责读数之后的判断与排版，``status --context`` 用的是同一个核。
     """
-    warnings: list[str] = []
-    try:
-        routine = core.load_routine(read_only=True)
-    except core.Validation as e:
-        routine = _fallback_routine()
-        warnings.append(f"时刻表读不出来（{e}），按默认 {core.DEFAULT_TZ_NAME} 回答")
-    tz = core.resolve_tz(routine)
-    now = core.parse_iso(args.now, tz) if args.now else core.now_for(routine)
+    routine, tz, now, warnings = core.effective_now(args.now)
     day = now.date()
     kind = core.plan_kind(day, routine)
     # 账本坏掉也要能回答「现在几点」：时间不依赖业务文件可用性。
@@ -827,16 +801,15 @@ def cmd_now(args: argparse.Namespace) -> int:
     except core.Validation as e:
         state = None
         plan_available = False
-        warnings.append(f"账本读不出来（{e}），计划状态不可用；文件已原样保留")
+        warnings.append(core.ledger_unavailable_warning(e))
     plan_date = state.get("planDate") if state else None
     stale = bool(plan_date) and plan_date != day.isoformat()
     nxt = None if stale or not plan_available else _next_pending(state, now, tz)
-    tz_key = getattr(tz, "key", None)
     badge = core.zone_badge(routine, now)
     tz_info = {
         "name": core.zone_label(routine),
-        "kind": "iana" if tz_key else "fixed_offset",
-        "utcOffset": _utc_offset(now),
+        "kind": core.zone_kind(tz),
+        "utcOffset": core.utc_offset_text(now),
         "badge": badge,
     }
     payload = {
@@ -861,8 +834,7 @@ def cmd_now(args: argparse.Namespace) -> int:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
     print(f"{day.isoformat()} {payload['time']} {tz_info['utcOffset']}  {payload['weekday']}")
-    tz_how = "IANA，夏令时自动跟随" if tz_key else "固定偏移（没有 IANA 名）"
-    print(f"时区  {badge} · {tz_how}")
+    print(f"时区  {badge} · {core.zone_how(tz)}")
     print(f"tzdata  {core.tzdata_label()}")
     print(f"工作区  {core.WORKSPACE}")
     kind_cn = _KIND_CN.get(kind, kind)
