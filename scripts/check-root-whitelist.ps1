@@ -18,7 +18,7 @@ $allowedFiles = @(
 )
 $allowedDirs = @(
     '.github', '.husky', 'code', 'contract', 'docs', 'platform',
-    'rules', 'scripts', 'skills', 'templates', 'tools'
+    'rules', 'scripts', 'skills', 'templates', 'tools', 'types'
 )
 
 $root = Split-Path -Parent $PSScriptRoot
