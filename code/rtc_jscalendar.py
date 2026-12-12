@@ -82,6 +82,9 @@ _OWNED_OPTIONAL: frozenset[str] = frozenset(
         "created",
         "updated",
         "recurrenceRules",
+        "alerts",
+        "alertOverrides",
+        "recurrenceOverrides",
     }
 )
 
