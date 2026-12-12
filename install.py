@@ -19,6 +19,7 @@
                    [--harness-scripts-dir DIR] [--harness-skills-dir DIR]
                    [--code-src DIR] [--tz-offset "+08:00"]
                    [--dry-run] [--force] [--setup-cron] [--no-ics] [--no-git]
+                   [--with-evening-report] [--with-followup]
 
 说明：
   - 本脚本只用标准库，跨平台。
@@ -28,7 +29,9 @@
   - --no-ics / --no-git 可显式关掉对应默认层。
   - --dry-run 只打印将要做什么，不写任何文件。
   - --setup-cron 会尝试调用 "hermes cron create"；需要网关在跑且已配对渠道，
-    默认不执行（只打印命令供手动运行）。
+    默认不执行（只打印命令供手动运行）。它只执行基础三条，可选汇报 job 永远只打印。
+  - --with-evening-report / --with-followup 只让本脚本额外打印可选汇报 job 的
+    模板命令，默认关闭、不擅自建 cron；早晚回执 / 兜底各一套，判定链路始终零模型。
   - --smoke 需要宿主的定时器在跑（Hermes 即网关 + 两条 cron）。超时不等于装坏，
     只是"提醒响了没"这件事无法在本次安装里被证实。
 """
@@ -563,6 +566,61 @@ def register_host_project(workspace: Path, dry_run: bool, name: str = "rtc") -> 
     return 0
 
 
+def optional_cron_templates(args: argparse.Namespace) -> list[str]:
+    """可选汇报 job 的打印模板（只返回文本，永远不执行）。
+
+    默认两条都关闭：不显式加开关就只返回一条提示，不动现有三条 cron。
+    早晚各用一套回执 / 兜底窗口，互不覆盖；互斥规则按份各自二选一，但
+    `plan` 当前是全局校验，所以早晚必须统一模式（推荐都用 report-fallback）。
+    """
+    evening = bool(getattr(args, "with_evening_report", False))
+    followup = bool(getattr(args, "with_followup", False))
+    tz = getattr(args, "tz_offset", DEFAULT_OFFSET)
+
+    if not evening and not followup:
+        return ["  默认两条都关闭：加 --with-evening-report / --with-followup 才打印模板。"]
+
+    lines: list[str] = []
+    if evening:
+        cmd_evening = (
+            f'hermes cron create "0 21 * * *" --name rtc-report-evening '
+            f"--script rtc_report.py --skill alarm-clock "
+            f"--deliver <target> --failure-deliver <target> "
+            f"--catch-up off --timezone {tz}"
+        )
+        lines.extend(
+            [
+                "  —— 晚报（可选，21:00 agent cron + 21:10 兜底）——",
+                f"  {cmd_evening}",
+                "  兜底窗口：时刻表配 21:10 的 `brief-evening-fallback`（format: report-fallback）；"
+                "与早报 09:10 的 `brief-morning-fallback` 是两套独立窗口 / 回执，互不覆盖。",
+                "  晚报投完记 `delivery-record --window report-evening --result ok`；"
+                "没回执 21:10 用静态汇报补发。",
+                "  互斥（早晚各自一套）：每份汇报只能在 report（due 直接出稿）与 "
+                "report-fallback（模型写 + 回执兜底）里二选一；"
+                "plan 当前做全局校验，早晚必须统一选同一种（推荐都用 report-fallback），否则拒绝。",
+            ]
+        )
+    if followup:
+        cmd_followup = (
+            f'hermes cron create "0 17 * * 5" --name rtc-followup '
+            f"--script rtc_report.py --skill alarm-clock "
+            f"--deliver <target> --failure-deliver <target> "
+            f"--catch-up off --timezone {tz}"
+        )
+        lines.extend(
+            [
+                "  —— 跟进催办（可选，每周五 17:00；也可复用周一 rtc-plan 的周报，不加 cron）——",
+                f"  {cmd_followup}",
+                "  素材：tasks.md 的 Today 未完成 + 账本 missed / 未确认；"
+                "投完记 `delivery-record --window followup --result ok`。",
+                "  复用方案：什么都不加——周一 06:00 的 rtc-plan 已带 📊 上周（…）周报。",
+            ]
+        )
+    lines.append("  这些命令只打印、不执行：和上面三条一样由你手动在网关里跑；判定链路始终零模型。")
+    return lines
+
+
 def run(args: argparse.Namespace) -> int:
     repo = Path(__file__).resolve().parent
     code_src = Path(args.code_src) if args.code_src else (repo / "code")
@@ -742,6 +800,9 @@ def run(args: argparse.Namespace) -> int:
         "09:00 模型写完并投递后记一条 `delivery-record --window report --result ok`；"
         "有回执兜底静默，没回执就补发（有文件发文件正文，没文件发静态汇报）。"
     )
+    print("\n[install] 可选汇报 job（默认关闭；只打印模板，不擅自建 cron）：")
+    for line in optional_cron_templates(args):
+        print(line)
 
     if getattr(args, "setup_cron", False) and not dry_run:
         for cmd in (cmd_plan, cmd_due, cmd_report):
@@ -793,6 +854,16 @@ def main() -> int:
         help=f"自检最多等多少秒（默认 {SMOKE_DEFAULT_WAIT}）",
     )
     ap.add_argument("--setup-cron", action="store_true", help="尝试执行 hermes cron create（需网关在跑）")
+    ap.add_argument(
+        "--with-evening-report",
+        action="store_true",
+        help="额外打印 21:00 晚报 job 模板（默认关闭，只打印不建 cron）",
+    )
+    ap.add_argument(
+        "--with-followup",
+        action="store_true",
+        help="额外打印周五 17:00 跟进催办 job 模板（默认关闭，只打印不建 cron）",
+    )
     return run(ap.parse_args())
 
 

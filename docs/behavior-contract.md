@@ -498,6 +498,44 @@ P3 下半段把影子事件账本里 `kind=recurring` 的事件实例化进当�
 - **单一输出所有者**：`format: report`（due 直接出稿）与 `format: report-fallback`（模型先写 + 回执兜底）只能二选一，`plan` 同时看到两者直接拒绝——否则同一份汇报会在 09:00 与 09:10 各发一遍
 - 因此「cron 恒定两条」的旧约束在此处放宽为三条，且仅此一处
 
+## 8a. 多 job 主动汇报口径（早 / 晚 / 周 / 跟进）
+
+§8 的「唯一例外」扩展为四个汇报出口，但**判定链路仍然零模型**：`plan` / `due`
+永远是纯代码（火点、状态、投递都不经过模型）；模型只在 agent cron 叫醒它时
+「判该写哪份 + 取素材 + 成文 + 留回执」，不碰账本、不改时刻表、不决定是否响。
+
+| 汇报 | 触发点 | 模型产物 | 素材来源 | 回执窗口 | 兜底窗口 |
+|---|---|---|---|---|---|
+| 早报 | 09:00 agent cron `rtc-report` | `state/reports/<今天>.md`（昨日汇报） | `rtc_report.py` 注入的昨日 history + 今日待办 + `state/notes/<昨天>.md` | `report` | 09:10 `brief-morning-fallback`（`format: report-fallback`） |
+| 晚报 | 21:00 agent cron `rtc-report-evening`（**可选**，默认不开） | `state/reports/<今天>-evening.md`（今日小结） | 同一批账本 + `state/notes/<今天>.md` + 简报块「今天已过」 | `report-evening` | 21:10 `brief-evening-fallback`（`format: report-fallback`） |
+| 周报 | 周一 06:00 `rtc-plan`（已有，**非**模型任务） | 无文件，`plan` stdout 直接出 `📊 上周（…）` | `state/metrics.db` 的 `daily` 表 | 无（纯代码，退出即投递） | 无（`plan` 没跑就没有，靠 §5b 停摆恢复诊断） |
+| 跟进催办 | 周五 17:00 agent cron `rtc-followup`（**可选**，也可复用周报不加 cron） | `state/reports/<今天>-followup.md`（未完成项催办） | `tasks.md` 的 Today 未完成 + 账本 `missed` / 未确认 | `followup` | 周五窗口兜底；复用周报时按周报口径（无回执 / 兜底） |
+
+口径要点：
+
+- **代码取素材，模型只成文。** 素材包由代码确定性产出（早报见 `rtc_report.py`）；
+  素材为空或读不到时模型**什么都别写**，让对应兜底窗口发静态版，不许编内容凑数。
+- **回执与兜底按份各一套。** `--window report` / `report-evening` / `followup` 各自
+  只压住自己那份的兜底窗口；早报回执不得压住晚报兜底，反之亦然。判定口径沿用 §8：
+  回执 `result=ok` 是「用户真的收到」的唯一证据，文件存在不算；「至少一次」优于
+  「至多一次」，迟到回执宁可多投一条。
+- **模型不在线不能导致不响。** 每份模型汇报都配自己的兜底窗口，用同一批账本数据
+  发静态汇报（有文件发文件正文，没文件发静态版）。周报不走模型，天然无此问题。
+- **互斥规则早晚各自一套。** 每份汇报只能在 `format: report`（`due` 直接出稿）与
+  `format: report-fallback`（模型写 + 回执兜底）里二选一；同一份同时配两者 `plan`
+  直接拒绝。当前代码（`rtc_core.cmd_plan`）把这条校验做在**全局**窗口集合上，
+  因此早晚若都启用必须统一选同一种模式（推荐都用 `report-fallback`），否则 `plan`
+  会拒绝当天全部窗口——这是要拆成「按汇报各自一套」时的代码改造点，本批只落口径与模板。
+- **安装器只打印、不擅自建 cron。** `install.py --with-evening-report` /
+  `--with-followup` 把两条可选模板打出来供用户手动执行，默认关闭；`--setup-cron`
+  只执行基础三条，不碰可选 job。现有三条 cron 一字未动。
+
+> 已知缺口：`rtc_brief.report_delivered(day)` 目前只认早报的回执窗口
+> （`report` / `rtc-report` / `brief-morning`）且按天全局判断；晚报 / 跟进的
+> `report-evening` / `followup` 回执是本文约定的**合同口径**，代码侧的按份兜底抑制
+> 尚未接线（需改判定链路，超出本批边界）。因此启用晚报时，早报回执仍可能把
+> 晚报兜底一起压住——这是已知风险，不是已实现能力。
+
 ## 8b. NLU 前端解析（L0/L1，`rtc_nlu`）
 
 - 中文时间短语解析是**交互前端翻译层**：挂在 `rtc_once.py` 入口与事件写命令层

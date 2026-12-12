@@ -451,5 +451,117 @@ class TestSmokeTimetableGate(unittest.TestCase):
         self.assertIn("找不到", install.smoke_blocked_reason(ws) or "")
 
 
+class TestOptionalReportCron(unittest.TestCase):
+    """可选汇报 job：默认关闭、只打印不执行、早晚回执 / 兜底各一套。"""
+
+    def _args(self, **overrides):
+        base = Path(tempfile.mkdtemp(prefix="rtc-opt-"))
+        args = Namespace(
+            workspace=str(base / "ws"),
+            harness_scripts_dir=str(base / "scripts"),
+            harness_skills_dir=str(base / "skills"),
+            code_src=None,
+            tz_offset="+08:00",
+            dry_run=False,
+            setup_cron=False,
+        )
+        for k, v in overrides.items():
+            setattr(args, k, v)
+        return args
+
+    def _run(self, args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = install.run(args)
+        self.assertEqual(rc, 0)
+        return out.getvalue()
+
+    def test_optional_jobs_off_by_default(self):
+        out = self._run(self._args())
+        self.assertIn("默认两条都关闭", out)
+        for marker in (
+            "rtc-report-evening",
+            "rtc-followup",
+            "0 21 * * *",
+            "0 17 * * 5",
+            "report-evening",
+            "brief-evening-fallback",
+        ):
+            self.assertNotIn(marker, out, f"默认不该出现 {marker}")
+
+    def test_evening_report_template_when_enabled(self):
+        out = self._run(self._args(with_evening_report=True))
+        self.assertIn('"0 21 * * *"', out)
+        self.assertIn("rtc-report-evening", out)
+        self.assertIn("report-evening", out)
+        self.assertIn("brief-evening-fallback", out)
+        self.assertIn("21:10", out)
+        self.assertIn("互斥（早晚各自一套）", out)
+        self.assertNotIn("rtc-followup", out, "只开晚报开关时不该打印跟进模板")
+
+    def test_followup_template_when_enabled(self):
+        out = self._run(self._args(with_followup=True))
+        self.assertIn('"0 17 * * 5"', out)
+        self.assertIn("rtc-followup", out)
+        self.assertIn("--window followup", out)
+        self.assertIn("复用方案", out)
+        self.assertNotIn("rtc-report-evening", out)
+
+    def test_both_templates_share_no_receipt_window(self):
+        out = self._run(self._args(with_evening_report=True, with_followup=True))
+        self.assertIn("--window report-evening", out)
+        self.assertIn("--window followup", out)
+        self.assertIn("互不覆盖", out)
+
+    def test_setup_cron_never_executes_optional_jobs(self):
+        """可选 job 只打印：即使 --setup-cron + 两个开关，也不会执行可选那两条。
+
+        main 自 9200867 起「跳过含 `<target>` 占位的命令」，所以基础三条是否真的执行
+        取决于占位符；本用例只断言**可选 job 绝不进入执行清单**，与占位行为解耦。
+        """
+        args = self._args(setup_cron=True, with_evening_report=True, with_followup=True)
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append(cmd)
+            return mock.Mock(returncode=0)
+
+        with mock.patch.object(install.subprocess, "run", side_effect=fake_run):
+            out = self._run(args)
+        joined = " ".join(str(c) for c in calls)
+        self.assertNotIn("rtc-report-evening", joined, "晚报 job 必须只打印、不执行")
+        self.assertNotIn("rtc-followup", joined, "跟进 job 必须只打印、不执行")
+        # 模板仍然打印出来了，供用户手动执行
+        self.assertIn("rtc-report-evening", out)
+        self.assertIn("rtc-followup", out)
+
+
+class TestReportJobDocs(unittest.TestCase):
+    """契约与技能的口径必须落到文本里，否则模型醒来无从判断该写哪份。"""
+
+    def test_behavior_contract_covers_multi_job(self):
+        text = (REPO / "docs" / "behavior-contract.md").read_text(encoding="utf-8")
+        self.assertIn("多 job 主动汇报口径", text)
+        self.assertIn("判定链路仍然零模型", text)
+        for marker in (
+            "rtc-report-evening",
+            "rtc-followup",
+            "report-evening",
+            "brief-evening-fallback",
+            "各一套",
+            "周报",
+        ):
+            self.assertIn(marker, text, f"契约缺少 {marker}")
+
+    def test_skill_teaches_which_report_to_write(self):
+        text = (REPO / "skills" / "alarm-clock" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("先判该写哪一份", text)
+        self.assertIn("rtc-report-evening", text)
+        self.assertIn("report-evening", text)
+        self.assertIn("留回执", text)
+        self.assertIn("--window followup", text)
+        self.assertIn("不覆盖别的", text)
+
+
 if __name__ == "__main__":
     unittest.main()
