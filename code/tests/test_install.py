@@ -381,8 +381,8 @@ class TestSmoke(unittest.TestCase):
         self.assertEqual(install.smoke_target(datetime(2026, 11, 16, 9, 3)), "09:05")
 
     def test_window_is_wide_enough_for_a_tick(self):
-        # 每 5 分钟一跳，窗口只要 >= 4 分钟就必然盖住至少一跳
-        self.assertGreaterEqual(install.SMOKE_WINDOW_MIN, 4)
+        # 每 5 分钟一跳：窗口必须至少跨过一个 tick（rtc_once 的 --window-min 下限，issue #173）
+        self.assertGreaterEqual(install.SMOKE_WINDOW_MIN, 5)
 
     def test_smoke_without_scripts_fails_loudly(self):
         base = Path(tempfile.mkdtemp(prefix="rtc-smoke-"))

@@ -66,6 +66,12 @@ SCHEDULE_DIR = WORKSPACE / "state" / "schedule"
 
 GRACE_MIN = 15
 
+# 一次性窗口结束点的宽限（秒），只对 `oneOff` 生效（issue #173）。
+# 宿主 tick 落在 :00.5 这种偏移上时，`now <= end` 的精确比较必然失败，
+# 4~5 分钟的窄窗口就永远投不出去。90 秒覆盖 tick 抖动与进程启动开销，
+# 又远小于一个 tick（5 分钟），陈旧窗口不会被追补响。
+ONCE_GRACE_SEC = 90
+
 
 class Conflict(Exception):
     """rev 不一致，放弃写入。"""
@@ -1204,6 +1210,21 @@ def _window_bounds(w: dict[str, Any]) -> tuple[time, time]:
         raise Validation(f"start/end 格式不对（{e}）") from e
 
 
+def one_off_effective_end(w: dict[str, Any], end: datetime) -> datetime:
+    """一次性窗口的**生效**结束点 = `end + ONCE_GRACE_SEC`；其它窗口原样返回 `end`。
+
+    三处判定必须共用这一份口径（issue #173）：`build_windows` 的过期判定、
+    `due` 的「过期转 missed」、`due` 的命中收集。任何一处漏用都会让窄窗口
+    「先被判 missed / skipped，再也没机会命中」，或不宽限的窗口被这条宽限
+    顺手救回。
+
+    宽限只加在结束点、不加在起点：一次性提醒的起点之前不该提前响。
+    """
+    if not w.get("oneOff"):
+        return end
+    return end + timedelta(seconds=ONCE_GRACE_SEC)
+
+
 def _checklist_repeats(w: dict[str, Any]) -> bool:
     """清单窗口是否按窗口节奏重复响（#147）。
 
@@ -1344,7 +1365,7 @@ def build_windows(
             exp = expect_fires(t_start, t_end, interval)
             if w.get("expectFires") and int(w["expectFires"]) != exp:
                 raise Validation(f"窗口 {w['id']} 的 expectFires={w['expectFires']} 与算术值 {exp} 不符")
-        expired = now > end
+        expired = now > one_off_effective_end(w, end)
         entry: dict[str, Any] = {
             "id": w["id"],
             "ocid": occurrence_id(w, day_iso),
@@ -2632,7 +2653,7 @@ def _due_eval(
     # 只认回执，不认文件存在——文件只能证明模型写了，不能证明用户收到了。
     for w in state["windows"]:
         end = datetime.fromisoformat(w["end"])
-        if now > end and w["state"] in {"pending", "ringing"}:
+        if now > one_off_effective_end(w, end) and w["state"] in {"pending", "ringing"}:
             prior = deepcopy(w)
             if w.get("format") == "report-fallback" and brief.report_delivered(now.date()):
                 # 没响过才叫 skipped；已经响过（fireCount>0）的兜底不能因为
@@ -2727,7 +2748,7 @@ def _due_eval(
     hits: list[dict[str, Any]] = []
     for w in state["windows"]:
         start, end = datetime.fromisoformat(w["start"]), datetime.fromisoformat(w["end"])
-        if not (start <= now <= end and w["state"] in {"pending", "ringing"}):
+        if not (start <= now <= one_off_effective_end(w, end) and w["state"] in {"pending", "ringing"}):
             continue
         if w.get("format") == "report-fallback" and brief.report_delivered(now.date()):
             # 没响过才叫 skipped；已经响过（fireCount>0）的兜底不能因为

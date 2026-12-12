@@ -301,3 +301,12 @@
 - **被否决**：① P6 自己写一份 RRULE occurrence 展开——引擎归 P3，重复实现会在合流时打架；② P6 自写 `.ics` 序列化——复用 P2 模块，避免两套序列化口径；③ 合并两条来源时按别名去重——影子账本与执行历史是两个视角，并列展示更不容易让用户误以为旧窗口被事件取代；④ 把 `--q` 分词或接 LLM 兜底——L2 保持确定性，不支持的表达明确无命中。
 - **影响**：`code/rtc_query.py`、`code/rtc_core.py`（新子命令接线）、`code/rtc_history.py`（SELECT 补 `type`）、`code/tests/test_query_p6.py`、`docs/behavior-contract.md` §5d、`code/README.md`、`TASKS.md` T-021。
 - **复审条件**：#112 收敛后合并事件侧与旧命令侧的 `--q` / `--kind` 匹配函数；事件 `title` / 标签字段由 P5 写入侧落地后扩 `--q` 检索池；occurrence 级取消 / 改期（单条实例推迟、取消）留待后续阶段。
+## D-023 一次性窗口最小 5 分钟（= 一个 tick），结束点加 90 秒宽限且只对 `oneOff` 生效
+
+- **日期**：2026-12-08
+- **决策**：`rtc_once.py` 的 `--window-min` 默认值与下限都提到 **5 分钟**（显式小于 5 直接拒绝，退出 `2`）；一次性窗口的**结束点**统一加 **90 秒宽限**，命中判定、`due` 的过期转 `missed`、`plan` 的过期判定三处共用 `one_off_effective_end` 一份口径；周期 / 倒计时窗口的判定逐字不变。
+- **背景**：issue #173。宿主的 `due` tick 落在整分之后（如 `11:35:00.5`），默认 4 分钟的 `11:31–11:35` 窗口在 `now <= end` 精确比较下必然失败：窗口永不投递，以 `missed` / `fireCount=0` 收场。修复前必须先把「支持的延迟策略 / 一次性最小宽度」定死，否则改一个数字只是换个地方踩同一个坑。
+- **被采纳**：① 最小宽度 = 一个 tick，规律抽象成「窗口至少要跨过一个 tick」，不再留「比 tick 窄但仍能命中」的假希望；② 宽限只加在结束点、只给 `oneOff`——起点前不该提前响，周期窗口的 `expectFires` 算术不能被宽限悄悄改掉；③ 90 秒 < 一个 tick，所以 `11:40:00.5` 这类下一 tick 的判定仍是 `missed`，宽限不变成「任意陈旧都补响」；④ 三处判定抽成单一 helper，避免「修了命中、漏了 missed」的半修状态。
+- **被否决**：① 把 `due` 改成「窗口 `end` 之后一个 tick 内都算命中」——等于给所有窗口加宽限，周期窗口的响铃次数跟着变，破坏 `expectFires` 契约；② 只在 `rtc_once.py` 里把默认值调成 5、不动 `due`——`11:30–11:35` 这种恰好卡在 tick 上的窗口仍然会漏，只是概率变小；③ 宽限放到 5 分钟（一个 tick）——会把「上一 tick 就该 missed」的窗口追补响一次，用户的「错过了」语义被糊掉；④ 在 `rtc_once.py` 里自建重试队列——违背「不建进程内 Scheduler」的既有决定。
+- **影响**：`code/rtc_core.py`（`ONCE_GRACE_SEC` + `one_off_effective_end` + 三处判定）、`code/rtc_once.py`（默认值 / 下限）、`install.py`（自检窗口宽度随下限提到 5）、`skills/alarm-clock/SKILL.md`、`docs/behavior-contract.md` §2.2、`code/tests/test_once_entry.py`。
+- **复审条件**：若宿主 tick 周期改成非 5 分钟，最小宽度与宽限要按新周期重算并同步 `ONCE_MIN_WINDOW_MIN`；NLU 事件路径的 `_NLU_WINDOW_MINUTES`（仍在 `rtc_event_cmd.py`，属事件 lane）是否跟随本口径，待事件写路径接线后统一。

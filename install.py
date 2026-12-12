@@ -56,7 +56,7 @@ DEFAULT_TZ = "Asia/Shanghai"
 DEFAULT_OFFSET = "+08:00"
 SMOKE_LABEL = "【安装自检】链路测试"
 SMOKE_LEAD_MIN = 2  # 自检提醒定在「现在 + 2 分钟」
-SMOKE_WINDOW_MIN = 4  # 窗口宽 4 分钟：无论当前是第几分钟，都必然覆盖到一个 5 分钟刻度
+SMOKE_WINDOW_MIN = 5  # 窗口宽 5 分钟（= 一个 tick，rtc_once 的最小宽度）：必然覆盖到一个 5 分钟刻度
 SMOKE_DEFAULT_WAIT = 330
 
 DEFAULT_ROUTINE = {
