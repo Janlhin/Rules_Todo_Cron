@@ -2,6 +2,32 @@
 
 RTC 的行程按**目的地时区**排；时间模型存 IANA 时区名，旧配置的固定偏移继续可读。
 
+## 0. 初始化：探测是建议，确认是权力
+
+时区是**初始化的一次性事实**，不该每条记录各自猜。`install.py` 首次安装时：
+
+1. 探测本机时区：`TZ` 环境变量 → `/etc/localtime` → `/etc/timezone` → Windows 注册表（微软时区名经静态映射）；
+2. 在真人终端里打印探测值，请用户确认一次；回车采用探测值，直接输入 IANA 名则用户选择优先；
+3. `--yes` / `--non-interactive` 直接采用探测值、绝不提问，供 CI / 宿主调用；`--dry-run` 也从不提问；
+4. 探测不到 IANA 名时**不静默套 +08:00**：打印当前固定偏移与默认建议，让用户知道自己在用什么；
+5. 落盘前校验 `ZoneInfo(name)` 可加载，并校验 `ZoneInfo("Asia/Shanghai")` 可用；缺 tzdata 直接拒绝安装，提示 `pip install tzdata` 后重跑。
+
+`rules/routines.json` 落盘 `timezone`（IANA 名）与兼容旧读的 `tzOffset`，并记 `timezoneSource`：
+
+| `timezoneSource` | 含义 | 输出 |
+|---|---|---|
+| `detected` | 采用本机探测值 | 正常时区标注 |
+| `manual` | 用户手动选的，且与探测不同 | 标注后追加「手动设定」 |
+| `default` | 探测失败，用了默认建议 | 正常标注，安装时已显式提示 |
+
+**探测失败不阻断已装好的工作区**：运行期仍按 `timezone` → `tzOffset` → 默认回退链工作，但 `install` 不会带病安装。
+
+### 移动端口径（本轮只写规则，不实现）
+
+- 系统时区 API（如 `Intl.DateTimeFormat().resolvedOptions().timeZone`）可作默认值；
+- IP 地理定位受 VPN / 代理 / 运营商出口影响，只能作初值提示，**不可作权威**；
+- 最终以用户确认为准；探测与用户选择冲突时一律以用户为准，并标注「手动设定」。
+
 ## 1. 配置里的两个字段
 
 | 字段 | 含义 | 优先级 |
@@ -20,8 +46,9 @@ RTC 的行程按**目的地时区**排；时间模型存 IANA 时区名，旧配
 ## 2. 依赖边界
 
 - 运行时只用 Python 标准库 `zoneinfo`，**不引入任何第三方时区库**。
-- `tzdata`（IANA 数据库打包）只出现在 **dev/test 依赖与 CI 测试层**，不进运行时依赖。
-- Linux / macOS 一般自带系统时区库；Windows 上 Python 不带 tzdata，靠测试层安装 `tzdata` 补。
+- `tzdata` 是 IANA 时区数据库的 Python 打包，不是第三方时区算法库；Linux / macOS 一般自带系统库，Windows 上 Python 不带，需要 `pip install tzdata`。
+- **安装器会校验时区库**：`ZoneInfo("Asia/Shanghai")` 加载失败时拒绝继续，并提示可执行命令；不再只记一条 NOTICE 后带病运行。
+- `status` 输出 `tzdata` 版本，便于排查历史换算偏差；缺 tzdata 时显示「用系统时区库」或「未安装」。
 
 ### Windows 缺 tzdata 时的回退（明确限制，不偷偷吞掉）
 

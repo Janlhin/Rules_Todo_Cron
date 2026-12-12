@@ -22,7 +22,7 @@
   python rtc.py --workspace <dir> add-window --id ID --label TXT
       --start HH:MM --end HH:MM [--interval N] [--repeat N] [--ack TXT ...] [--format T]
       [--expect-fires N] [--valid-from YYYY-MM-DD] [--valid-until YYYY-MM-DD]
-      [--oneoff [--date YYYY-MM-DD]] [--update] [--dry-run]
+      [--by-month-day N ...] [--oneoff [--date YYYY-MM-DD]] [--update] [--dry-run]
       （「明天 9 点提醒我寄东西」= --oneoff --date 2026-11-20，日期绝不写进 --start）
   python rtc.py --workspace <dir> metrics sync|report|schedule [--date YYYY-MM-DD]
 

@@ -18,6 +18,12 @@
     周期 / 集合类表达明确拒绝，不偷偷降级。
 
 不会跑 due（跑一次就会把响铃消耗掉）；到点由 cron 的 rtc-due 投递。
+
+延迟策略（issue #173；口径见 ``docs/behavior-contract.md`` §2.2）:
+  - 窗口宽度最小 5 分钟（= 一个 due tick），比它窄的窗口会在 tick 抖动时整条错过；
+  - 结束点另有 90 秒宽限（``rtc_core.ONCE_GRACE_SEC``），只对 ``oneOff`` 生效；
+  - 已知限制：23:5x 的终点被钳到 23:59（窗口不跨午夜），钳短后不足一个 tick 的窗口
+    只靠日内最后一个 tick 的宽限命中，跨午夜不补响。
 """
 
 import argparse
@@ -44,6 +50,12 @@ if hasattr(sys.stdout, "reconfigure"):
 HERE = Path(__file__).resolve().parent
 RT = HERE / "rtc.py"
 DEFAULT_WS = Path(os.environ.get("RTC_WORKSPACE") or (Path.home() / "RTC"))
+
+# 一次性窗口的最小宽度（分钟）= 一个调度 tick（issue #173）。
+# 宿主每 5 分钟才跑一次 due，窄于一个 tick 的窗口整条都可能落在两个 tick 之间：
+# 例如 11:31–11:35 的 4 分钟窗口，tick 若从 11:35:00.5 起步，`now <= end` 必然失败，
+# 窗口永不投递、以 missed / fireCount=0 收场。结束点另有 ONCE_GRACE_SEC 宽限兜底。
+ONCE_MIN_WINDOW_MIN = 5
 
 
 def seal_routine(ws: Path, routines: Path) -> None:
@@ -99,7 +111,12 @@ def main() -> int:
     ap.add_argument("at", help="触发时刻 HH:MM，24 小时制")
     ap.add_argument("label", nargs="?", default="提醒", help="提醒文案")
     ap.add_argument("--date", default=None, help="生效日期 YYYY-MM-DD，默认今天")
-    ap.add_argument("--window-min", type=int, default=4, help="触发窗口宽度（分钟），默认 4")
+    ap.add_argument(
+        "--window-min",
+        type=int,
+        default=ONCE_MIN_WINDOW_MIN,
+        help=f"触发窗口宽度（分钟），默认 {ONCE_MIN_WINDOW_MIN}，不能小于它",
+    )
     ap.add_argument("--workspace", default=str(DEFAULT_WS), help="RTC 工作区（测试时可指向副本）")
     ap.add_argument("--ack", default="知道了", help="确认词，默认「知道了」")
     args = ap.parse_args()
@@ -110,8 +127,12 @@ def main() -> int:
         return fail(f"找不到时刻表 {routines}")
     if not RT.is_file():
         return fail(f"找不到 rtc.py {RT}")
-    if not 1 <= args.window_min <= 30:
-        return fail("--window-min 必须在 1..30 之间")
+    if not ONCE_MIN_WINDOW_MIN <= args.window_min <= 30:
+        return fail(
+            f"--window-min 必须在 {ONCE_MIN_WINDOW_MIN}..30 之间：宿主每 5 分钟才检查一次，"
+            f"窗口窄于 {ONCE_MIN_WINDOW_MIN} 分钟会在 tick 抖动时整条错过"
+            f"（例如 {args.label} 到点那一分钟刚好落在两个 tick 之间）"
+        )
 
     try:
         routine_data = json.loads(routines.read_bytes().decode("utf-8"))

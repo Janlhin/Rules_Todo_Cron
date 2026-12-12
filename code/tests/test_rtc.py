@@ -422,10 +422,12 @@ class TestMainlineRegression(RtcCase):
         self.assertEqual(out, "")
         self.assertIn("跳过", err)
 
-    def test_missed_after_window(self):
+    def test_never_fired_after_window(self):
+        """整窗一次都没响 → never_fired（不是 missed，那是「响过没确认」）。"""
         self.cli("plan", now="2026-11-10T06:00:00+08:00")
         self.cli("due", now="2026-11-10T09:00:00+08:00")
-        self.assertEqual(self.window("wake")["state"], "missed")
+        self.assertEqual(self.window("wake")["state"], "never_fired")
+        self.assertEqual(self.window("wake")["missedReason"], "window_expired")
 
     def test_rollover_archives_history(self):
         self.cli("plan", now="2026-11-10T06:00:00+08:00")
@@ -1776,7 +1778,7 @@ class TestSevenOpsSameDay(RtcCase):
         # 自检已随 #78 移到 due：这里要的是 due 的那条「整段没响」告警
         rc, out, _ = self.cli("due", now="2026-11-14T08:00:00+08:00")
         self.assertNotIn("cancel-me", out, "取消 ≠ 漏响，不该触发「整段没响」告警")
-        self.assertIn("travel", out, "确实整段没响过的窗口仍要报出来——否则真漏了就没人知道")
+        self.assertIn("旅游", out, "确实整段没响过的窗口仍要报出来——否则真漏了就没人知道")
 
 
 class TestExecutionArchive(RtcCase):
@@ -1861,7 +1863,7 @@ class TestExecutionArchive(RtcCase):
         self.assertEqual(res["postponed"]["missedReason"], "postponed")
         self.assertEqual(res["cancelled"]["state"], "cancelled")
         self.assertEqual(res["cancelled"]["missedReason"], "cancelled")
-        self.assertEqual(res["unfinished"]["state"], "missed")
+        self.assertEqual(res["unfinished"]["state"], "never_fired")
         self.assertEqual(res["unfinished"]["missedReason"], "window_expired")
         self.assertEqual(res["ok"]["state"], "delivered")
         self.assertEqual(res["ok"]["fires"], 1)
@@ -1893,7 +1895,7 @@ class TestExecutionArchive(RtcCase):
         rc, out, _ = self.cli("schedule", "2026-11-13")
         self.assertEqual(rc, 0)
         self.assertIn("已取消", out)
-        self.assertIn("漏响", out)
+        self.assertIn("未响过", out)
         self.assertIn("推迟到别处", out, "被推迟走的窗口也要出现在结果里")
 
     def test_history_for_day_without_results(self):
@@ -3019,15 +3021,15 @@ class TestAckGrace(RtcCase):
         ]
         self.write_routine(r)
 
-    def test_ack_missed_same_day_auto_pick(self):
+    def test_ack_never_fired_same_day_auto_pick(self):
         # 1) 生成当天计划
         self.cli("plan", now="2026-11-10T06:00:00+08:00")
-        # 2) 窗口过期 -> due 把它标为 missed
+        # 2) 窗口整段没响 -> due 把它标为 never_fired（零触发终态）
         self.cli("due", now="2026-11-10T12:30:00+08:00")
-        self.assertEqual(self.window("noon")["state"], "missed")
-        # 3) 晚于宽限(12:40)但同日内，省略 --window 自动挑到它
+        self.assertEqual(self.window("noon")["state"], "never_fired")
+        # 3) 晚于宽限(12:40)但同日内，省略 --window 自动挑到它（补确认仍要能做）
         rc, _, _ = self.cli("ack", "--text", "好了", now="2026-11-10T13:00:00+08:00")
-        self.assertEqual(rc, 0, "当天 missed 窗口应在宽限外仍可被 ack")
+        self.assertEqual(rc, 0, "当天未响过的窗口应在宽限外仍可被 ack")
         self.assertEqual(self.window("noon")["state"], "acked")
 
     def test_ack_missed_prev_day_rejected(self):
@@ -3046,7 +3048,7 @@ class TestAckGrace(RtcCase):
         self.assertEqual(self.window("noon")["state"], "acked")
 
     def test_ack_prefers_active_over_missed(self):
-        # 当天更早的窗口已 missed，但 later 正在响；回复应绑到正在响的
+        # 当天更早的窗口已零触发（never_fired），但 later 正在响；回复应绑到正在响的
         r = base_routine()
         r["alarmWindows"] = [
             {
@@ -3070,16 +3072,16 @@ class TestAckGrace(RtcCase):
         ]
         self.write_routine(r)
         self.cli("plan", now="2026-11-10T06:00:00+08:00")
-        # early 过期 -> missed；later 当前在响
+        # early 过期 -> never_fired；later 当前在响
         self.cli("due", now="2026-11-10T08:30:00+08:00")
         self.cli("due", now="2026-11-10T18:05:00+08:00")
-        self.assertEqual(self.window("early")["state"], "missed")
+        self.assertEqual(self.window("early")["state"], "never_fired")
         self.assertEqual(self.window("later")["state"], "ringing")
-        # 省略 --window，应优先确认正在响的 later，而非更早的 missed early
+        # 省略 --window，应优先确认正在响的 later，而非更早的 never_fired early
         rc, _, _ = self.cli("ack", "--text", "好了", now="2026-11-10T18:06:00+08:00")
         self.assertEqual(rc, 0)
         self.assertEqual(self.window("later")["state"], "acked")
-        self.assertEqual(self.window("early")["state"], "missed", "更早的 missed 不应被误绑")
+        self.assertEqual(self.window("early")["state"], "never_fired", "更早的零触发窗口不应被误绑")
 
 
 class TestStateCorruption(RtcCase):
@@ -4141,7 +4143,8 @@ class TestDigestWindow(RtcCase):
         self.assertIn("今日闹钟：5 个窗口，响 4 次，确认 3 / 漏 1 / 未到 1", out)
         self.assertIn("📅 明日预告：", out)
         self.assertIn("12:00 午间提醒", out)  # 漏的那条要出现在「未完成」
-        self.assertIn("（没确认）", out, "内部原因码要翻成人话，别把 window_expired 丢给用户")
+        self.assertIn("（未响过）", out, "零触发要说不响过，别把 window_expired 丢给用户")
+        self.assertNotIn("window_expired", out, "内部原因码不该出现在给人看的文案里")
 
     def test_label_with_its_own_icon_is_not_doubled(self):
         r = self.digest_routine()
@@ -5648,6 +5651,36 @@ class TestReportMaterial(RtcCase):
             errors="replace",
         )
         return p.returncode, p.stdout, p.stderr
+
+    def test_material_workspace_precedes_date_lookup(self):
+        """显式工作区优先于 cwd / RTC_WORKSPACE；不带 --date 也必须成功。"""
+        self.write_routine(base_routine(timezone=None, tzOffset="+00:00"))
+        (self.ws / "tasks.md").write_text("## Today\n\n- [ ] workspace-marker\n", encoding="utf-8")
+        before = {p.relative_to(self.ws): p.read_bytes() for p in self.ws.rglob("*") if p.is_file()}
+        script = REPO / "code" / "rtc_report.py"
+        with tempfile.TemporaryDirectory(prefix="rtc-report-cwd-") as other:
+            for inherited in (None, other):
+                with self.subTest(inherited_workspace=inherited):
+                    env = dict(os.environ, PYTHONIOENCODING="utf-8")
+                    # 保留覆盖率汇总路径；子进程换 cwd 后不能把探针文件写进待检目录。
+                    if "COVERAGE_PROCESS_START" in env:
+                        env["COVERAGE_FILE"] = str(Path(env.get("COVERAGE_FILE", ".coverage")).resolve())
+                    env.pop("RTC_WORKSPACE", None)
+                    if inherited is not None:
+                        env["RTC_WORKSPACE"] = inherited
+                    result = subprocess.run(
+                        [sys.executable, str(script), "--workspace", os.path.relpath(self.ws, other)],
+                        cwd=other,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("workspace-marker", result.stdout)
+                    self.assertEqual(list(Path(other).iterdir()), [])
+        after = {p.relative_to(self.ws): p.read_bytes() for p in self.ws.rglob("*") if p.is_file()}
+        self.assertEqual(after, before, "素材生成不得修改任何工作区文件")
 
     def test_material_contains_three_sources(self):
         self.write_routine(base_routine())
@@ -7190,6 +7223,78 @@ class TestNowContext(RtcCase):
         self.assertEqual(rc, 2, "两种输出格式同时给必须由 argparse 拒绝，不能按参数出现顺序静默取其一")
         self.assertIn("not allowed with", err)
         self.assertNotIn("[RTC 时间]", out, "拒绝时不该已经打印了注入块")
+
+
+class TestRtcNowWarning(RtcCase):
+    """RTC_NOW 是本地回放的调试开关，生产开着会让整条链路停在某一天且不报错。
+
+    所以 `status` 必须喊出来（issue #183 ④），但**不许改判定、不许改退出码**。
+    """
+
+    TEST_NOW = "2026-11-10T06:00:00+08:00"
+
+    def _cli_env(self, *args, **extra_env):
+        env = dict(ENV)
+        env.pop("RTC_NOW", None)  # 宿主环境里若残留，本用例自己控制
+        env.update(extra_env)
+        cmd = [sys.executable, str(RTC), "--workspace", str(self.ws)] + list(args)
+        p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", env=env)
+        return p.returncode, p.stdout, p.stderr
+
+    def test_no_warning_without_rtc_now(self):
+        self.write_routine(base_routine())
+        self._cli_env("plan", "--now", self.TEST_NOW)
+        rc, out, err = self._cli_env("status", "--json")
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("rtc_now_warning", json.loads(out), "正常运行时 JSON 不多字段（保持逐字节兼容）")
+        rc, out, err = self._cli_env("status")
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("RTC_NOW", out)
+
+    def test_json_reports_warning_and_keeps_output(self):
+        self.write_routine(base_routine())
+        self._cli_env("plan", "--now", self.TEST_NOW)
+        rc, out, err = self._cli_env("status", "--json", RTC_NOW=self.TEST_NOW)
+        self.assertEqual(rc, 0, "告警不影响退出码")
+        data = json.loads(out)
+        self.assertIn("调试开关", data["rtc_now_warning"])
+        self.assertIn("生产不得开启", data["rtc_now_warning"])
+        self.assertEqual(data["planDate"], "2026-11-10", "告警不该污染正常输出")
+        self.assertTrue(data["windows"], "窗口列表照常输出")
+
+    def test_text_status_warns_one_line(self):
+        self.write_routine(base_routine())
+        self._cli_env("plan", "--now", self.TEST_NOW)
+        rc, out, err = self._cli_env("status", RTC_NOW="2026-11-10T07:00:00+08:00")
+        self.assertEqual(rc, 0, err)
+        warnings = [ln for ln in out.splitlines() if "RTC_NOW" in ln]
+        self.assertEqual(len(warnings), 1, f"告警应只占一行：{warnings}")
+        self.assertIn("生产不得开启", warnings[0])
+
+    def test_status_without_ledger_still_warns(self):
+        self.write_routine(base_routine())
+        rc, out, err = self._cli_env("status", RTC_NOW=self.TEST_NOW)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("尚无计划", out)
+        self.assertIn("生产不得开启", out)
+
+    def test_context_appends_warning_after_time_block(self):
+        """注入块的第一行必须是时间，告警只能追加在最后，不能挤掉权威时间。"""
+        self.write_routine(base_routine())
+        rc, out, err = self._cli_env("status", "--context", RTC_NOW=self.TEST_NOW)
+        self.assertEqual(rc, 0, err)
+        lines = [ln for ln in out.strip().splitlines() if ln]
+        self.assertTrue(lines[0].startswith("[RTC 时间]"), lines[0])
+        self.assertIn("[RTC 规则]", out)
+        self.assertTrue(lines[-1].startswith("[RTC 告警]"), lines[-1])
+        self.assertIn("生产不得开启", lines[-1])
+
+    def test_context_unchanged_without_rtc_now(self):
+        self.write_routine(base_routine())
+        rc, out, err = self._cli_env("status", "--context", "--now", self.TEST_NOW)
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("RTC_NOW", out)
+        self.assertTrue(out.strip().splitlines()[-1].startswith("[RTC 规则]"))
 
 
 if __name__ == "__main__":

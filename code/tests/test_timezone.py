@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -14,12 +16,15 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from argparse import Namespace
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
+from unittest import mock
 from zoneinfo import ZoneInfo
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "code"))
+import rtc_brief as brief  # noqa: E402
 import rtc_core as core  # noqa: E402
 
 RTC = REPO / "code" / "rtc.py"
@@ -305,6 +310,134 @@ class DstTransitionPlanDueCase(unittest.TestCase):
             hit_now="2026-11-01T05:30:00+00:00",
             silent_now="2026-11-01T06:30:00+00:00",
         )
+
+
+class ZoneBadgeCase(unittest.TestCase):
+    """#177：时区标注在四处人类可读输出里必须一致，并带上 tzdata 版本。
+
+    四处 = ``status`` / ``now`` / ``status --context`` / 导出提示。各自拼字符串
+    迟早各说各话，所以都走 ``core.zone_badge``；这条用例就是那把尺子。
+    """
+
+    AT = "2026-12-07T18:26:00+08:00"
+
+    def setUp(self):
+        self.ws = Path(tempfile.mkdtemp(prefix="rtc-badge-"))
+        (self.ws / "rules").mkdir()
+        (self.ws / "state").mkdir()
+        self.routine = _routine(timezone="Asia/Shanghai")
+        (self.ws / "rules" / "routines.json").write_text(
+            json.dumps(self.routine, ensure_ascii=False), encoding="utf-8"
+        )
+        rc, out, err = self._cli("plan", "--now", "2026-12-07T06:00:00+08:00")
+        self.assertEqual(rc, 0, err)
+
+    def tearDown(self):
+        shutil.rmtree(self.ws, ignore_errors=True)
+
+    def _cli(self, *args: str) -> tuple[int, str, str]:
+        p = subprocess.run(
+            [sys.executable, str(RTC), "--workspace", str(self.ws), *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=ENV,
+        )
+        return p.returncode, p.stdout, p.stderr
+
+    def _badge(self) -> str:
+        return core.zone_badge(self.routine, datetime.fromisoformat(self.AT))
+
+    def test_status_now_context_share_one_badge(self):
+        badge = self._badge()
+        self.assertIn("UTC+08:00", badge)
+        cases = {
+            "now": ("now", "--now", self.AT),
+            "status": ("status",),
+            "status --context": ("status", "--context", "--now", self.AT),
+        }
+        for name, argv in cases.items():
+            with self.subTest(surface=name):
+                rc, out, err = self._cli(*argv)
+                self.assertEqual(rc, 0, err)
+                self.assertIn(badge, out, f"{name} 的时区标注与其余三处不一致")
+
+    def test_export_hint_carries_the_same_badge(self):
+        rc, out, err = self._cli(
+            "create", "--title", "体检", "--start", self.AT, "--end", "2026-12-07T19:00:00+08:00"
+        )
+        self.assertEqual(rc, 0, err or out)
+        target = self.ws / "out.ics"
+        rc, _, err = self._cli("export", "--ics", str(target))
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(target.is_file())
+        self.assertIn(self._badge(), err, "导出提示也要带时区标注")
+
+    def test_status_reports_tzdata_version(self):
+        rc, out, err = self._cli("status")
+        self.assertEqual(rc, 0, err)
+        version = core.tzdata_version()
+        if version:
+            self.assertIn(f"tzdata {version}", out, "status 要能看出装的是哪一版 tzdb")
+        else:
+            self.assertIn("tzdata 未安装", out, "系统时区库也要说明，不能留白")
+
+    def test_manual_timezone_is_labelled(self):
+        manual = _routine(timezone="Asia/Shanghai", timezoneSource="manual")
+        (self.ws / "rules" / "routines.json").write_text(
+            json.dumps(manual, ensure_ascii=False), encoding="utf-8"
+        )
+        self.assertIn("手动设定", core.zone_badge(manual, datetime.fromisoformat(self.AT)))
+        rc, out, err = self._cli("now", "--now", self.AT)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("手动设定", out, "用户手选的时区要能一眼看出来")
+
+
+class UnloadableZoneCase(unittest.TestCase):
+    """缺 tzdata 时 status 必须当场说「加载不了」，不能只留一条 NOTICE 就算完。"""
+
+    def setUp(self):
+        self.ws = Path(tempfile.mkdtemp(prefix="rtc-notz-"))
+        (self.ws / "rules").mkdir()
+        (self.ws / "rules" / "routines.json").write_text(
+            json.dumps(_routine(timezone="Asia/Shanghai")), encoding="utf-8"
+        )
+        core.set_workspace(self.ws)
+
+    def tearDown(self):
+        core.NOTICES.clear()
+        shutil.rmtree(self.ws, ignore_errors=True)
+
+    def test_status_flags_unloadable_zone(self):
+        out = io.StringIO()
+        args = Namespace(context=False, json=False, now="2026-12-07T09:00:00+08:00")
+        with (
+            mock.patch.object(core, "_load_zoneinfo", return_value=None),
+            contextlib.redirect_stdout(out),
+        ):
+            rc = brief.cmd_status(args)
+        self.assertEqual(rc, 0)
+        self.assertIn("加载不了", out.getvalue())
+        self.assertIn("tzdata", out.getvalue())
+
+
+class RouteSchemaCase(unittest.TestCase):
+    """安装器新写的 ``timezoneSource`` 不能把时刻表读崩（运行时只认 _ROUTINE_KEYS）。"""
+
+    def setUp(self):
+        self.ws = Path(tempfile.mkdtemp(prefix="rtc-src-"))
+        (self.ws / "rules").mkdir()
+        core.set_workspace(self.ws)
+
+    def tearDown(self):
+        shutil.rmtree(self.ws, ignore_errors=True)
+
+    def test_timezone_source_field_is_accepted(self):
+        routine = _routine(timezone="Asia/Shanghai", timezoneSource="manual")
+        (self.ws / "rules" / "routines.json").write_text(json.dumps(routine), encoding="utf-8")
+        loaded = core._validate_routine()
+        self.assertEqual(loaded["timezoneSource"], "manual")
+        self.assertEqual(core.zone_label(loaded), "Asia/Shanghai")
 
 
 if __name__ == "__main__":
