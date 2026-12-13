@@ -61,6 +61,22 @@ class NowConsistencyCase(RtcCase):
         (self.ws / "rules" / "routines.json").write_text("{ broken", encoding="utf-8")
         self._compare_entries()
 
+    def test_fallback_warning_does_not_claim_zone_unaffected(self):
+        """P1: a New York routine that cannot be read is answered in the default zone, and the
+        warning must say so instead of claiming the time and zone are unaffected."""
+        routine = base_routine(timezone="America/New_York")
+        self.write_routine(routine)
+        (self.ws / "rules" / "routines.json").write_text("{ broken", encoding="utf-8")
+        # Naive --now takes the zone the core resolved; an aware one would keep its own offset.
+        rc, out, err = self._cli("now", "--json", now="2026-12-08T11:30:00")
+        self.assertEqual(rc, 0, err)
+        data = json.loads(out)
+        self.assertEqual(data["timezone"]["utcOffset"], "+08:00", "fallback answers in the default zone")
+        (warning,) = data["warnings"]
+        self.assertIn("Asia/Shanghai", warning)
+        self.assertNotIn("不受影响", warning, "the zone did change, so it must not be called unaffected")
+        self.assertIn("如果作息设置了其他时区，此处的日期和时间可能与之不同", warning)
+
     def test_missing_ledger_consistent(self):
         self.write_routine(base_routine())
         self._compare_entries()
