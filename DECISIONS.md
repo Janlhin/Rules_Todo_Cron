@@ -327,3 +327,13 @@
 - **被否决**：① 把 `due` 改成「窗口 `end` 之后一个 tick 内都算命中」——等于给所有窗口加宽限，周期窗口的响铃次数跟着变，破坏 `expectFires` 契约；② 只在 `rtc_once.py` 里把默认值调成 5、不动 `due`——`11:30–11:35` 这种恰好卡在 tick 上的窗口仍然会漏，只是概率变小；③ 宽限放到 5 分钟（一个 tick）——会把「上一 tick 就该 missed」的窗口追补响一次，用户的「错过了」语义被糊掉；④ 在 `rtc_once.py` 里自建重试队列——违背「不建进程内 Scheduler」的既有决定。
 - **影响**：`code/rtc_core.py`（`ONCE_GRACE_SEC` + `one_off_effective_end` + 三处判定）、`code/rtc_once.py`（默认值 / 下限）、`install.py`（自检窗口宽度随下限提到 5）、`skills/alarm-clock/SKILL.md`、`docs/behavior-contract.md` §2.2、`code/tests/test_once_entry.py`。
 - **复审条件**：若宿主 tick 周期改成非 5 分钟，最小宽度与宽限要按新周期重算并同步 `ONCE_MIN_WINDOW_MIN`；NLU 事件路径的 `_NLU_WINDOW_MINUTES`（仍在 `rtc_event_cmd.py`，属事件 lane）是否跟随本口径，待事件写路径接线后统一。
+
+## D-025 `--now` 只用于只读与预演，写命令默认拒绝
+
+- **日期**：2026-12-15
+- **决策**：`--now` 在只读查询（`now` / `status` / `schedule` / `history` / `stats` / `events` / `list` / `show` / `export` / `delivery` / `simulate` / `brief` 无 `--sync`）与 `due --dry-run` 预演下放行；其余写命令带 `--now` 一律退出 `3`，stderr 说明原因，不改账本 / 备份 / Git。隔离测试环境用 `RTC_TEST=1` 显式放行写路径的确定性测试。不留 `--allow-fake-time` 之类的用户可传口令。
+- **背景**：issue #170 的事故——代理用 `--now` 验证提醒，把假时刻写进真实账本，`ack --text` 把测试文本落进 `ackText`，用户当天真实完成时间再也写不回去。owner 2026-12-07 定「`--now` 一律只读」，但 #176 分支实现为「默认拒绝、`RTC_TEST=1` 或 `--allow-fake-time` 放行」，两套口径并存。2026-12-15 owner 裁决：真本子永远锁死，只在隔离测试环境放行。
+- **被采纳**：① 只读白名单按命令面判定，新增只读命令需显式加入；② `brief --sync` 会写 `AGENTS.md`，带 `--now` 同样拒绝；③ `due --dry-run` 已在影子副本运行、不写真账本，放行；④ `RTC_TEST=1` 是测试专用环境变量，不是用户口令——正常运行时不会设置。
+- **被否决**：① `--allow-fake-time` 显式放行——用户一旦传口令就能把假时刻写真账本，等于没锁；② 让测试改用真实时间或全部改 dry-run——675 处写命令用例依赖注入时刻，重写代价大且丢掉写路径的可复现验证；③ 只改文档不动代码——事故仍可复现。
+- **影响**：`code/rtc_core.py`（`_NOW_READ_ONLY_CMDS` + `_now_allowed` + `main` 入口门禁）、`code/rtc.py`（用法头）、`code/tests/` 各文件的测试环境标记 `RTC_TEST=1`（`dict(ENV)` 自动继承；进程内调 `rtc.main` 的两个 postpone 测试类用 `patch.dict`）。
+- **复审条件**：新增带 `--now` 的写命令时确认它默认被拒；新增只读命令若需 `--now` 回溯，加入白名单并补用例；宿主若提供隔离沙箱，再评估是否放宽 `RTC_TEST=1` 以外的放行条件。

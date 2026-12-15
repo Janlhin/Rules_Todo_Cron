@@ -30,7 +30,7 @@ sys.path.insert(0, str(REPO / "code"))
 
 RTC = REPO / "code" / "rtc.py"
 REPORT = REPO / "code" / "rtc_report.py"
-ENV = dict(os.environ, PYTHONIOENCODING="utf-8")
+ENV = dict(os.environ, PYTHONIOENCODING="utf-8", RTC_TEST="1")
 
 U1 = "b0c1d2e3-1111-4222-8333-444455556666@rtc-kit"
 U2 = "c1d2e3f4-2222-4333-9444-555566667777@rtc-kit"

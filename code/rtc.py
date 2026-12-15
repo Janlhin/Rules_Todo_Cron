@@ -26,6 +26,9 @@
       （「明天 9 点提醒我寄东西」= --oneoff --date 2026-11-20，日期绝不写进 --start）
   python rtc.py --workspace <dir> metrics sync|report|schedule [--date YYYY-MM-DD]
 
+`--now` 只用于只读查询与 `due --dry-run` 预演：写命令（plan / due / ack / postpone 等）
+带 `--now` 会退出 3，不会把伪造时刻写进账本。隔离测试环境设 `RTC_TEST=1` 才放行写路径。
+
 `import rtc` 拿到的是 rtc_core 这个模块对象——`rtc_due.py` / `rtc_plan.py` 调 `rtc.main()`
 以及测试里对 `rtc.atomic_write` / `rtc.file_digest` 的替换因此继续有效。
 """

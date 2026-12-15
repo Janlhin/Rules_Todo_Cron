@@ -31,7 +31,7 @@ import rtc  # noqa: E402  (单元级断言直接用 rtc_core 的函数)
 
 RTC = REPO / "code" / "rtc.py"
 SCHEMA = REPO / "contract" / "routine.schema.json"
-ENV = dict(os.environ, PYTHONIOENCODING="utf-8")
+ENV = dict(os.environ, PYTHONIOENCODING="utf-8", RTC_TEST="1")
 
 try:
     import jsonschema
