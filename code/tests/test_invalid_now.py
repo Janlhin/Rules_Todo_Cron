@@ -114,9 +114,19 @@ class TestInvalidNow(RtcCase):
         ]
         for cmd in write_commands:
             with self.subTest(cmd=cmd[0]):
-                before = {str(p.relative_to(self.ws)): p.read_bytes() for p in self.ws.rglob("*") if p.is_file()}
+                before = {
+                    str(p.relative_to(self.ws)): p.read_bytes() for p in self.ws.rglob("*") if p.is_file()
+                }
                 result = subprocess.run(
-                    [sys.executable, str(repo / "code" / "rtc.py"), "--workspace", str(self.ws), *cmd, "--now", now],
+                    [
+                        sys.executable,
+                        str(repo / "code" / "rtc.py"),
+                        "--workspace",
+                        str(self.ws),
+                        *cmd,
+                        "--now",
+                        now,
+                    ],
                     env=env,
                     capture_output=True,
                     text=True,
@@ -125,7 +135,9 @@ class TestInvalidNow(RtcCase):
                 self.assertEqual(result.returncode, 3, result.stderr)
                 self.assertEqual(result.stdout, "")
                 self.assertIn("拒绝使用伪造时间", result.stderr)
-                after = {str(p.relative_to(self.ws)): p.read_bytes() for p in self.ws.rglob("*") if p.is_file()}
+                after = {
+                    str(p.relative_to(self.ws)): p.read_bytes() for p in self.ws.rglob("*") if p.is_file()
+                }
                 self.assertEqual(before, after)
 
     def test_read_commands_allow_fake_time_without_test_env(self):
@@ -137,7 +149,15 @@ class TestInvalidNow(RtcCase):
         for cmd in (["now"], ["status"], ["simulate"]):
             with self.subTest(cmd=cmd[0]):
                 result = subprocess.run(
-                    [sys.executable, str(repo / "code" / "rtc.py"), "--workspace", str(self.ws), *cmd, "--now", now],
+                    [
+                        sys.executable,
+                        str(repo / "code" / "rtc.py"),
+                        "--workspace",
+                        str(self.ws),
+                        *cmd,
+                        "--now",
+                        now,
+                    ],
                     env=env,
                     capture_output=True,
                     text=True,
@@ -154,7 +174,16 @@ class TestInvalidNow(RtcCase):
         now = "2026-12-05T06:00:00+08:00"
         before = {str(p.relative_to(self.ws)): p.read_bytes() for p in self.ws.rglob("*") if p.is_file()}
         result = subprocess.run(
-            [sys.executable, str(repo / "code" / "rtc.py"), "--workspace", str(self.ws), "due", "--dry-run", "--now", now],
+            [
+                sys.executable,
+                str(repo / "code" / "rtc.py"),
+                "--workspace",
+                str(self.ws),
+                "due",
+                "--dry-run",
+                "--now",
+                now,
+            ],
             env=env,
             capture_output=True,
             text=True,
