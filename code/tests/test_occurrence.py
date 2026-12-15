@@ -259,11 +259,20 @@ class TestFiltersAndDegradation(OccurrenceCase):
         self.plan("2026-11-30T06:00:00+08:00")
         self.assertEqual(self.windows(), [])
 
-    def test_once_event_not_projected(self):
+    def test_once_event_projected_on_its_day(self):
         self.write_routine(base_routine())
         self.write_events([event(U1, None, "2026-11-30T09:00:00+08:00", kind="once")])
         self.plan("2026-11-30T06:00:00+08:00")
-        self.assertEqual(self.windows(), [])
+        ws = self.event_windows()
+        self.assertEqual(len(ws), 1, "一次性事件在当天必须投影，否则 create 后永远不响")
+        self.assertEqual(ws[0]["start"], "2026-11-30T09:00:00+08:00")
+        self.assertEqual(ws[0]["state"], "pending")
+
+    def test_once_event_outside_its_day_not_projected(self):
+        self.write_routine(base_routine())
+        self.write_events([event(U1, None, "2026-11-30T09:00:00+08:00", kind="once")])
+        self.plan("2026-12-01T06:00:00+08:00")
+        self.assertEqual(self.event_windows(), [])
 
     def test_bad_rrule_skipped_without_crash(self):
         self.write_routine(base_routine())

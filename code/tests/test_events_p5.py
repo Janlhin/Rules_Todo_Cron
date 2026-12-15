@@ -36,6 +36,7 @@ import rtc_core as core  # noqa: E402
 import rtc_event_cmd as event_cmd  # noqa: E402
 import rtc_events as events  # noqa: E402
 import rtc_history as hist  # noqa: E402
+import rtc_ics as ics  # noqa: E402
 
 RTC = REPO / "code" / "rtc.py"
 REPORT = REPO / "code" / "rtc_report.py"
@@ -348,6 +349,27 @@ class TestEventCreateFromPhrase(_WorkspaceCase):
                 rc, _, err = self.cli("create", "--title", "x", "--when", phrase, "--now", CREATE_NOW)
                 self.assertEqual(rc, 2, err)
                 self.assertEqual(self.load()["events"], [])
+
+    def test_create_writes_source_calendar_and_plan_sees_once_event(self):
+        self.write_routine()
+        rc, _, err = self.cli(
+            "create",
+            "--title",
+            "交材料",
+            "--start",
+            "2026-11-30T09:00:00+08:00",
+            "--end",
+            "2026-11-30T09:04:00+08:00",
+            "--now",
+            FIXTURE_NOW,
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(ics.load_all_events(self.ws)), 1, "create 必须并入 .ics 源真相")
+        rc, _, err = self.cli("plan", "--now", FIXTURE_NOW)
+        self.assertEqual(rc, 0, err)
+        state = json.loads((self.ws / "state" / "alarms.json").read_text(encoding="utf-8"))
+        labels = [w["label"] for w in state["windows"]]
+        self.assertIn("交材料", labels, "新建的一次性事件必须被 plan 调度")
 
 
 class TestEventEditCompleteCancel(_WorkspaceCase):

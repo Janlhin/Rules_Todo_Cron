@@ -8,11 +8,12 @@
 
 边界（P5，不越界到其它 phase）：
 
-- 不写 ``.ics``（P2 接管真相源）；不做 occurrence 展开（P3）；不做 year/range
-  查询与导出（P6）。NLU 短语经 ``--when`` 交 ``rtc_nlu`` 确定性解析（零模型、
-  零第三方），解析器模块按函数内惰性 import 加载，不进 tick 链路依赖图。
+- 写 ``state/events.json`` 影子账本，同时把新建事件并入 ``calendar/<YYYY>.ics``
+  源真相并刷新索引；occurrence 展开仍归 P3。NLU 短语经 ``--when`` 交
+  ``rtc_nlu`` 确定性解析（零模型、零第三方），解析器模块按函数内惰性 import
+  加载，不进 tick 链路依赖图。
 - 旧 ``rules/routines.json`` / ``state/alarms.json`` 全程只读；事件命令只碰
-  ``state/events.json`` 影子账本。
+  ``state/events.json`` 影子账本与 ``calendar/`` 源真相。
 - 并发：读账本时记内容摘要，写盘前在排他锁内复核摘要，被别人改过就抛
   ``Conflict``（退出 2），绝不静默覆盖。
 - 审计 / history 失败不阻断主流程，沿用 #110 口径：只打 stderr 一行。
@@ -166,6 +167,24 @@ def _save_envelope(ws: Path, envelope: dict[str, Any], digest: str | None) -> No
         events.save_events(ws, envelope)
 
 
+def _write_source_event(ws: Path, event: dict[str, Any]) -> None:
+    """把事件并入 ``calendar/<YYYY>.ics`` 源真相并刷新索引。
+
+    先读全量源文件再按 uid 替换 / 追加；写盘由 ``rtc_ics.write_events`` 走临时
+    文件 + ``os.replace``。索引是派生缓存，重建失败不回滚源真相。
+    """
+    import rtc_calindex as calindex
+    import rtc_ics as ics
+
+    merged = [ev for ev in ics.load_all_events(ws) if str(ev.get("uid")) != str(event["uid"])]
+    merged.append(event)
+    ics.write_events(ws, merged)
+    try:
+        calindex.rebuild(ws)
+    except (OSError, sqlite3.Error) as exc:  # 索引失败不影响源真相已落盘
+        print(f"create: calendar-index 重建失败：{exc}", file=sys.stderr)
+
+
 def _audit_record(
     action: str, target: str, old: Any, new: Any, now: datetime, reason: str | None = None
 ) -> None:
@@ -265,6 +284,7 @@ def cmd_event_create(args: argparse.Namespace) -> int:
     event: dict[str, Any] = {
         "uid": uid,
         "title": title,
+        "summary": title,
         "kind": kind,
         "start": start.isoformat(),
         "end": end.isoformat(),
@@ -284,6 +304,7 @@ def cmd_event_create(args: argparse.Namespace) -> int:
 
     events.upsert_event(envelope, event)
     _save_envelope(ws, envelope, digest)
+    _write_source_event(ws, event)
 
     _history(ACTION_CREATE, uid, now, note=title)
     _audit_record(ACTION_CREATE, uid, None, {"event": event}, now, reason=title)

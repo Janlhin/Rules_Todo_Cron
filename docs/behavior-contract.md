@@ -348,9 +348,9 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 
 ### 5d.5 边界与缺口
 
-- 本阶段不写 `.ics`；`events.json` 仍是影子账本，`create` 落库时标注「待 P2 接管」。
-- 不做 occurrence 展开；`recurring` 事件的 `complete` / `cancel` 只改事件级状态，后续 occurrence 不受影响（P3 接线后再分粒度）。
-- NLU 短语经 `create --when` 接入（P4）；事件命令层不做 occurrence 展开，`recurring` 事件的 plan/due 联动待 P3 接线。
+- `create` 会把新事件并入 `calendar/<YYYY>.ics` 源真相并刷新索引；`edit` / `complete` / `cancel` 目前仍只改影子账本，写侧同步边界待后续收敛。
+- `once` 与 `recurring` 事件均由 occurrence 适配层投影进当天 plan；`complete` / `cancel` 仍是事件级状态，后续 occurrence 分粒度待接线。
+- NLU 短语经 `create --when` 接入（P4）；事件命令层不做 occurrence 展开，`recurring` 事件的 plan/due 联动由 P3 适配层负责。
 - 不做 year / range 查询与 `.ics` 导出（P6）。
 
 ## 5d. L2 P6 查询契约（`list` / `show` / `export`）
