@@ -14,6 +14,9 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 
+# 本脚本的链路冒烟在临时工作区跑，属隔离测试环境：允许写命令带 --now 注入时刻。
+$env:RTC_TEST = '1'
+
 $root = Split-Path -Parent $PSScriptRoot
 $venvWin = Join-Path $root '.venv' | Join-Path -ChildPath 'Scripts\python.exe'
 $venvPosix = Join-Path $root '.venv' | Join-Path -ChildPath 'bin/python'
