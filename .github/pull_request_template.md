@@ -1,3 +1,9 @@
+## 关联 Issue
+
+- Fixes #N
+
+<!-- 必填：一行 `Fixes #N`，合并后自动关闭对应 Issue；确无对应 Issue 时写明原因。 -->
+
 ## 变更摘要
 
 <!-- 本次改了什么：规则 / 脚本 / 文档，属于哪一层（contract / rules / skills / code / platform）。 -->
