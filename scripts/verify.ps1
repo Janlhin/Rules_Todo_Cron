@@ -98,6 +98,8 @@ try {
 
     if (-not $Fast) {
         Step '测试 + 覆盖率' {
+            # 测试模式：放开 --now 注入；子进程裸继承环境也能拿到。
+            $env:RTC_TEST = '1'
             $env:COVERAGE_PROCESS_START = Join-Path $PSScriptRoot 'coverage.rc'
             $env:PYTHONPATH = $PSScriptRoot
             & $py -m coverage erase

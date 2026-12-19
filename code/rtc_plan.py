@@ -15,7 +15,8 @@ import rtc  # noqa: E402
 
 WS = os.environ.get("RTC_WORKSPACE") or str(Path.home() / "RTC")
 argv = ["--workspace", WS, "plan"]
-if os.environ.get("RTC_NOW"):
+# RTC_NOW 只在测试模式下透传成 --now；生产 cron 不允许伪造时间。
+if os.environ.get("RTC_TEST") == "1" and os.environ.get("RTC_NOW"):
     argv += ["--now", os.environ["RTC_NOW"]]
 
 raise SystemExit(rtc.main(argv))

@@ -125,7 +125,20 @@ class Lab:
         return self.run([sys.executable, str(self.rtc), "--workspace", str(self.ws)] + list(args), timeout)
 
     def rt_now(self, sub: str, when: str, *args, timeout=60):
-        return self.rt(sub, *args, "--now", when, timeout=timeout)
+        os.environ["RTC_TEST"] = "1"
+        return self.run(
+            [
+                sys.executable,
+                str(self.rtc),
+                "--workspace",
+                str(self.ws),
+                sub,
+                *args,
+                "--now",
+                when,
+            ],
+            timeout,
+        )
 
     def status(self) -> dict:
         p = self.rt("status", "--json")
@@ -543,6 +556,7 @@ def suite(lab: Lab) -> None:
     def t_concurrent():
         _lock_window("concur", "2026-12-02")
         rev0 = lab.status()["rev"]
+        os.environ["RTC_TEST"] = "1"
         procs = [
             subprocess.Popen(
                 [

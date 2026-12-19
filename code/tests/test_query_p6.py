@@ -591,6 +591,7 @@ def _status_compat(out: str) -> str:
     data.pop("timezone", None)
     data.pop("timezone_badge", None)
     data.pop("tzdata", None)
+    data.pop("clock", None)
     return json.dumps(data, ensure_ascii=False, sort_keys=True, indent=2)
 
 

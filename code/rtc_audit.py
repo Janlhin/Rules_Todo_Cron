@@ -32,6 +32,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import rtc_clock
 import rtc_core as core
 
 __all__ = [
@@ -116,7 +117,7 @@ def record(
     ``reason``：可空备注（如撤销打勾、冲突回滚），不写投递正文与个人信息。
     """
     try:
-        stamp = (ts or datetime.now().astimezone()).isoformat()
+        stamp = (ts or rtc_clock.now().astimezone()).isoformat()
         payload: dict[str, Any] = {
             "ts": stamp,
             "action": action,

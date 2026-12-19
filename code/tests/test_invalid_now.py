@@ -64,7 +64,13 @@ class TestInvalidNow(RtcCase):
             with self.subTest(script=name):
                 result = subprocess.run(
                     [sys.executable, str(repo / "code" / name)],
-                    env=dict(os.environ, RTC_WORKSPACE=str(self.ws), RTC_NOW="abc", PYTHONIOENCODING="utf-8"),
+                    env=dict(
+                        os.environ,
+                        RTC_TEST="1",
+                        RTC_WORKSPACE=str(self.ws),
+                        RTC_NOW="abc",
+                        PYTHONIOENCODING="utf-8",
+                    ),
                     capture_output=True,
                     text=True,
                     encoding="utf-8",

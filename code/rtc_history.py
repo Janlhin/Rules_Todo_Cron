@@ -17,10 +17,11 @@ enable —— 它们各自在自己成功之后调 `sync_state()` 与 `log_event
 from __future__ import annotations
 
 import sqlite3
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import rtc_clock
 import rtc_core as core
 
 # 窗口类型集合，与 contract/alarm-state.schema.json 的 window.type enum 一一对应；
@@ -214,7 +215,7 @@ def log_event(
     actor: 谁做的——user / model / external / system（默认 system，兼容老调用）
     source: 从哪来——cli / wechat / mcp / cron（默认 cli）
     """
-    stamp = (ts or datetime.now(UTC)).isoformat()
+    stamp = (ts or rtc_clock.utcnow()).isoformat()
     con = _connect()
     try:
         cols_sql = "ts, date, window_id, item_id, kind, from_date, to_date, note, actor, source"

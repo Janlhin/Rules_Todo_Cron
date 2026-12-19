@@ -33,6 +33,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+import rtc_clock
 import rtc_core as core
 import rtc_events as events
 import rtc_history as history
@@ -425,12 +426,18 @@ def _event_year(event: dict[str, Any]) -> int:
 
 
 def _export_zone_hint() -> str:
-    """导出提示里的时区标注；时刻表读不出来也不能让导出失败（只读命令）。"""
+    """导出提示里的时区标注；时刻表/时钟不可用时降级并标注未校准（只读命令）。"""
     try:
         routine = core.load_routine(read_only=True)
     except core.Validation:
         routine = {}
-    return core.zone_badge(routine, core.now_for(routine))
+    try:
+        now = core.now_for(routine)
+        suffix = ""
+    except rtc_clock.ClockUnavailable:
+        now = rtc_clock.local_now(core.resolve_tz(routine) if routine else None)
+        suffix = "（未校准：外部 NTP 不可用）"
+    return core.zone_badge(routine, now) + suffix
 
 
 def cmd_export(args: argparse.Namespace) -> int:
