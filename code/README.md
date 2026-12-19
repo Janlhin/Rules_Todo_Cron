@@ -1,6 +1,8 @@
 # code — 确定性脚本
 
-这一层只放**不依赖模型**的代码。`rtc.py` 是入口，实现按职责分成多个模块 + 一个 Node 旁路（下表只列主链路，**非穷举**；完整清单以 `code/` 目录下实际文件为准）：
+这一层只放**不依赖模型**的代码。`rtc.py` 是入口，实现按职责分成多个模块 + 一个 Node 旁路（下表只列主链路，**非穷举**；完整清单以 `code/` 目录下实际文件为准）。
+
+> 状态口径：下列 L2 模块（events / ics / calindex / migrate / event_cmd / query / occurrence / rrule / nlu 周期分支）属 #116 旧 `.ics` 设计层，已随 #117–#124 落 main。#182 已改方向：JSCalendar（RFC 8984）对象为模型真相，ICS（RFC 5545）仅作导出/交换出口；#182 P3（JSCalendar↔ICS 转换）、P4（账本全量替换）尚未合入、未接线，`rtc_jscalendar.py` 目前只被测试引用。
 
 | 文件 | 角色 | 依赖 |
 |---|---|---|
@@ -9,10 +11,10 @@
 | `rtc_archive.py` | 每日多盘 zip 备份、按天 git 归档 | 仅标准库 |
 | `rtc_metrics.py` | 指标账本：建表 / 同步 / 导出 / report | 仅标准库 |
 | `rtc_history.py` | 执行历史的唯一真相源：`state/history.db` 四表（windows / daily / checklist / events）、同步、事件、回填 | 仅标准库 |
-| `rtc_events.py` | L2 事件模型：旧窗口投影成一等公民 Event、双向别名表（P1 影子账本，P2 起 `.ics` 为准后转为只读缓存视图） | 仅标准库 |
+| `rtc_events.py` | L2 事件模型：旧窗口投影成一等公民 Event、双向别名表（影子账本；#116 旧 `.ics` 设计层，#182 P3/P4 未落地） | 仅标准库 |
 | `rtc_ics.py` | RFC 5545 iCalendar：旧当天状态只读导出；P2 双向层——`calendar/<YYYY>.ics` 序列化/解析、一年一文件、跨年交叉段；`load_all_events_with_snapshot` / `write_events(expected_snapshot=...)` 提供整年覆盖写的 CAS 保护（#125） | 仅标准库 |
 | `rtc_calindex.py` | L2 事件 SQL 只读索引：`state/calendar-index.db`，`rebuild` 从全部 `.ics` 重建，与直扫逐条对账 | 仅标准库 |
-| `rtc_migrate.py` | 离线迁移工具：旧窗口 → 事件影子账本（P1）；`--to-ics` 迁到 `.ics` + 索引，并从 `.ics` 重建影子视图（P2，dry-run/备份/幂等/rollback） | 仅标准库 |
+| `rtc_migrate.py` | 离线迁移工具：旧窗口 → 事件影子账本；`--to-ics` 迁到旧层 `.ics` + 索引，并从 `.ics` 重建影子视图（dry-run/备份/幂等/rollback）。属 #116 旧设计层，#182 P4 全量替换未落地 | 仅标准库 |
 | `rtc_recovery.py` | 停摆恢复：陈旧心跳 + 账本滞后双证据识别、停摆期间错过的窗口归档、恢复提示文本 | 仅标准库 |
 | `rtc_wake.py` | 重启唤醒素材生成器（issue #104）：errors.md 待复盘 + 账本对账 + 未完成汇报，只读不调模型；同一停摆幂等一次 | 仅标准库 |
 | `rtc_event_cmd.py` | L2 P5 事件级 CRUD：`create` / `edit` / `complete` / `cancel`（含当天 `--undo`）+ owner / deadline / reminderPolicy；`create --when` 接 NLU 短语（惰性 import `rtc_nlu`）；事件写命令层，不进 tick 热路径 | 仅标准库 |
