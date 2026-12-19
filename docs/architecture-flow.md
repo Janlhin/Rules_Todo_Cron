@@ -173,7 +173,7 @@ sequenceDiagram
 | 一次性提醒 | `rtc_once.py` | 只响一次、送达即完成 | 模型 |
 | 行程简报 | `rtc_brief.py` | 刷新 `AGENTS.md` 的 `RTC:BRIEF` 区块 | `plan` / `due` / `ack` |
 | 历史与统计 | `rtc_history.py`、`rtc_metrics.py`、`rtc_audit.py` | `history.db`、`metrics.db`、只追加审计流 | 代码 |
-| L2 日历 | `rtc_ics.py`、`rtc_event_cmd.py`、`rtc_calindex.py`、`rtc_occurrence.py`、`rtc_rrule.py` | 事件 CRUD、重复规则、事件窗口；ICS 为导出层（#182 旧设计，P3/P4 未落地） | 模型命令 / `plan` |
+| L2 日历 | `rtc_jscalendar_store.py`、`rtc_jscalendar_migrate.py`、`rtc_ics.py`、`rtc_event_cmd.py`、`rtc_calindex.py`、`rtc_occurrence.py`、`rtc_rrule.py` | 事件 CRUD、重复规则、事件窗口；JSCalendar 对象是事件定义真相，ICS 仅导出出口（#182 P3/P4 已落地） | 模型命令 / `plan` |
 | 备份 | `rtc_archive.py`、`rtc_remote_sync.py` | Git 主账本、周度 zip、远端同步 | 代码 |
 | 健康检查 | `rtc_recovery.py` | 心跳、自检、异常告警 | `due` |
 | 自然语言前端 | `rtc_nlu.py` | 解析“明天下午三点”这类短语 | `rtc_once` / 事件写命令 |
@@ -183,7 +183,7 @@ sequenceDiagram
 
 - `rules/routines.json`：人写的时刻表，模型只能通过命令改。
 - `state/alarms.json`：当天账本，只有代码能写。
-- `calendar/*.ics`：旧层 ICS 导出/交换格式，不是内部真相（#182：JSCalendar 对象为模型真相，ICS 仅出口；P3 转换、P4 全量替换未落地）；`state/calendar-index.db` 只是可重建索引。
+- `calendar/*.ics`：ICS 导出/交换格式，不是内部真相（#182：`state/jscalendar.json` 的 JSCalendar 对象为事件定义真相，ICS 仅出口；P3 转换、P4 账本替换已落地）；`state/calendar-index.db` 只是可重建索引。
 - `state/history.db`：历史唯一真相；`metrics.db` 是可删可重建的统计旁路，`audit.jsonl` 是只追加审计流。
 
 ---
