@@ -28,7 +28,7 @@ import rtc_brief as brief  # noqa: E402
 import rtc_core as core  # noqa: E402
 
 RTC = REPO / "code" / "rtc.py"
-ENV = dict(os.environ, PYTHONIOENCODING="utf-8")
+ENV = dict(os.environ, PYTHONIOENCODING="utf-8", RTC_TEST="1")
 UTC = UTC
 
 

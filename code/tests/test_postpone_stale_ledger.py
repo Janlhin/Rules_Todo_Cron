@@ -11,6 +11,7 @@ planDate / 非法 planDate / 未来 planDate 在时刻表写入前拒绝。
 import contextlib
 import io
 import json
+import os
 from unittest.mock import patch
 
 from test_rtc import RtcCase, base_routine, rtc
@@ -41,6 +42,7 @@ def _two_window_routine() -> dict:
     return r
 
 
+@patch.dict(os.environ, {"RTC_TEST": "1"})
 class TestStaleLedgerUntouched(RtcCase):
     """账本还是昨天的旧账时，推迟只能改时刻表，不能回头改昨天。"""
 

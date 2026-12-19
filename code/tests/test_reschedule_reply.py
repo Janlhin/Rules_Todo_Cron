@@ -29,7 +29,7 @@ import rtc_reschedule  # noqa: E402
 
 RTC = CODE / "rtc.py"
 SH = ZoneInfo("Asia/Shanghai")
-ENV = dict(os.environ, PYTHONIOENCODING="utf-8")
+ENV = dict(os.environ, PYTHONIOENCODING="utf-8", RTC_TEST="1")
 NOW = datetime(2026, 11, 10, 7, 6, tzinfo=SH)
 ACK_NOW = "2026-11-10T07:06:00+08:00"
 

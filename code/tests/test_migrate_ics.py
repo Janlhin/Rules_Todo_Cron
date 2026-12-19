@@ -32,7 +32,7 @@ import rtc_migrate as migrate  # noqa: E402
 
 RTC = REPO / "code" / "rtc.py"
 REPORT = REPO / "code" / "rtc_report.py"
-ENV = dict(os.environ, PYTHONIOENCODING="utf-8")
+ENV = dict(os.environ, PYTHONIOENCODING="utf-8", RTC_TEST="1")
 
 FIXTURE_DAY = "2026-11-30"
 FIXTURE_NOW = f"{FIXTURE_DAY}T06:00:00+08:00"

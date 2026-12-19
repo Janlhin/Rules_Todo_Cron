@@ -1,12 +1,14 @@
 import contextlib
 import io
 import json
+import os
 import shlex
 from unittest.mock import patch
 
 from test_rtc import RtcCase, base_routine, rtc
 
 
+@patch.dict(os.environ, {"RTC_TEST": "1"})
 class TestPostponeStorageErrors(RtcCase):
     def setUp(self):
         super().setUp()

@@ -31,7 +31,7 @@ import rtc  # noqa: E402  (回滚竞态测试直接调 cmd_postpone)
 
 RTC = REPO / "code" / "rtc.py"
 SCHEMA = REPO / "contract" / "routine.schema.json"
-ENV = dict(os.environ, PYTHONIOENCODING="utf-8")
+ENV = dict(os.environ, PYTHONIOENCODING="utf-8", RTC_TEST="1")
 
 try:
     import jsonschema  # noqa: F401
@@ -5764,7 +5764,7 @@ class TestReportMaterial(RtcCase):
         with tempfile.TemporaryDirectory(prefix="rtc-report-cwd-") as other:
             for inherited in (None, other):
                 with self.subTest(inherited_workspace=inherited):
-                    env = dict(os.environ, PYTHONIOENCODING="utf-8")
+                    env = dict(os.environ, PYTHONIOENCODING="utf-8", RTC_TEST="1")
                     # 保留覆盖率汇总路径；子进程换 cwd 后不能把探针文件写进待检目录。
                     if "COVERAGE_PROCESS_START" in env:
                         env["COVERAGE_FILE"] = str(Path(env.get("COVERAGE_FILE", ".coverage")).resolve())
