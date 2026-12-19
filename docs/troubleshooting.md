@@ -312,9 +312,9 @@ D:\RTC-Backup\Hermes_RTC_Backup\     # Git 主账本（根目录每天 commit）
 **里面装了什么**：`rules/routines.json`、`state/alarms.json`、`state/routine-seal.json`、
 全部 `state/schedule/*.json`、`state/backups/` 下程序自己写的三类 routines 底稿与
 `tasks.*.md` 底稿、**`state/metrics.db` 与它的文本导出 `state/metrics.sql`**、`AGENTS.md`、`tasks.md`，
-以及 L2 的真相与追溯数据：
+以及 L2 的事件与追溯数据：
 
-- `calendar/<YYYY>.ics`：事件台账真相（有 `.ics` 才收）。
+- `calendar/<YYYY>.ics`：事件台账的 ICS 导出（旧层；#182 下 ICS 仅作出口，不是内部真相，有 `.ics` 才收）。
 - `state/history.db`：执行历史的 SQLite **一致性快照**；WAL 里已提交但还没 checkpoint 的
   事务也会被收进去，恢复时不需要再带 `-wal` / `-shm`。
 - `state/audit.jsonl`：只追加的审计流。

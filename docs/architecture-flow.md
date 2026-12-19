@@ -173,7 +173,7 @@ sequenceDiagram
 | 一次性提醒 | `rtc_once.py` | 只响一次、送达即完成 | 模型 |
 | 行程简报 | `rtc_brief.py` | 刷新 `AGENTS.md` 的 `RTC:BRIEF` 区块 | `plan` / `due` / `ack` |
 | 历史与统计 | `rtc_history.py`、`rtc_metrics.py`、`rtc_audit.py` | `history.db`、`metrics.db`、只追加审计流 | 代码 |
-| L2 日历 | `rtc_ics.py`、`rtc_event_cmd.py`、`rtc_calindex.py`、`rtc_occurrence.py`、`rtc_rrule.py` | `.ics` 真相、事件 CRUD、重复规则、事件窗口 | 模型命令 / `plan` |
+| L2 日历 | `rtc_ics.py`、`rtc_event_cmd.py`、`rtc_calindex.py`、`rtc_occurrence.py`、`rtc_rrule.py` | 事件 CRUD、重复规则、事件窗口；ICS 为导出层（#182 旧设计，P3/P4 未落地） | 模型命令 / `plan` |
 | 备份 | `rtc_archive.py`、`rtc_remote_sync.py` | Git 主账本、周度 zip、远端同步 | 代码 |
 | 健康检查 | `rtc_recovery.py` | 心跳、自检、异常告警 | `due` |
 | 自然语言前端 | `rtc_nlu.py` | 解析“明天下午三点”这类短语 | `rtc_once` / 事件写命令 |
@@ -183,7 +183,7 @@ sequenceDiagram
 
 - `rules/routines.json`：人写的时刻表，模型只能通过命令改。
 - `state/alarms.json`：当天账本，只有代码能写。
-- `calendar/*.ics`：事件台账唯一真相；`state/calendar-index.db` 只是可重建索引。
+- `calendar/*.ics`：旧层 ICS 导出/交换格式，不是内部真相（#182：JSCalendar 对象为模型真相，ICS 仅出口；P3 转换、P4 全量替换未落地）；`state/calendar-index.db` 只是可重建索引。
 - `state/history.db`：历史唯一真相；`metrics.db` 是可删可重建的统计旁路，`audit.jsonl` 是只追加审计流。
 
 ---
@@ -197,7 +197,7 @@ sequenceDiagram
 | 一次性提醒可能静默丢失 | `due` 先把状态写成 `delivered`，再打印文案；进程在写盘后、打印前挂掉，或宿主发送失败，账本说“已送达”，用户却没收到 | 原子写、`rev` 锁 | 最该补 |
 | `rtc_once` 每次加提醒都全量重排 | 加一条一次性提醒会跑 `plan --force` 重建当天账本，再合并旧状态；并发 `ack` 时合并冲突只打印警告，命令仍返回 0 | 回滚 `routines.json`、`rev` 锁 | 高风险写路径 |
 | 06:00 `plan` 撞上 `ack` / `due` | `plan` 冲突不重试，直接退出 0；`due` 可以兜底再调 `plan`，但首条提醒可能晚 | 乐观锁、carry-forward、`due` 兜底 | 中风险 |
-| 当天事件不自动进账本 | `event create` 只写 `calendar/*.ics`，不会自动重排当天 `alarms.json`；06:00 后新增“今天 15:00 的事件”，当天可能不响 | 次日 `plan` 会带上；可手动 `plan --force` | 产品口径要明确 |
+| 当天事件不自动进账本 | `event create` 只写 `state/events.json` 影子账本，不会自动重排当天 `alarms.json`；06:00 后新增“今天 15:00 的事件”，当天可能不响 | 次日 `plan` 会带上；可手动 `plan --force` | 产品口径要明确 |
 | 简报和索引是缓存 | `AGENTS.md` 的 `RTC:BRIEF`、`metrics.db`、`calendar-index.db` 都是派生视图；刷新失败只写 `stderr`，模型可能照着旧简报说话 | 可重建、`status` 可兜底 | 低到中 |
 | 备份不是全局事务 | zip 和 Git 可能截在不同 `rev`；恢复时可能把不同时刻的文件拼在一起。`history.db` 有 SQLite 一致性快照，但整个工作区不是 | 原子写、快照、CRC | 低到中 |
 

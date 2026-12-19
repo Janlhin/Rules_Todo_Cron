@@ -89,7 +89,7 @@
 │   state/audit.jsonl     只追加审计流（事件溯源，不可变）  │
 │   state/schedule/*.json 每日快照（代码写，人读的派生副本）│
 │   state/metrics.db      统计索引（旁路，可缺失）          │
-│   state/events.json     L2 事件影子账本（P1 派生；P2 起 .ics 为准）│
+│   state/events.json     L2 事件影子账本（派生视图；#182 P3/P4 未落地）│
 │   state/intents.json    意图旁路（取消/确认 vs 账本核对）│
 │   tasks.md / errors.md  人的东西                          │
 └─────────────────────────────────────────────────────────┘
@@ -173,12 +173,12 @@ cron（no-agent）
 | 次日预排账本    | `state/alarms.next.json`         | `plan` 06:00 写，跨日 `due` 激活 | 临时槽位，激活后删除      |
 | 某天到底怎么排的  | `state/schedule/YYYY-MM-DD.json` | `plan` 写一次，永久               | 权威存档（不可再算出来）   |
 | 统计查询      | `state/metrics.db`               | `metrics sync`              | **派生索引，可删可重建** |
-| L2 事件影子账本 | `state/events.json`              | `rtc_migrate.py`（离线投影 / P2 迁移后从 `.ics` 重建）、`rtc_event_cmd.py`（事件级 CRUD，P5） | **派生影子副本**；P1 旧 JSON 仍是真相，P2 起 `.ics` 为准、本文件转缓存视图 |
+| L2 事件影子账本 | `state/events.json`              | `rtc_migrate.py`（离线投影）、`rtc_event_cmd.py`（事件级 CRUD） | **派生影子副本**；属 #116 旧 `.ics` 设计层，#182 P3/P4 未落地，运行时真相仍是旧账本 |
 | 未落地的意图（cancel / ack） | `state/intents.json`             | `cancel` / `ack` 登记 / `due` 核对 / 落地后清理 | **旁路对账记录，可缺失重建** |
 | 变更追溯/回放   | `state/audit.jsonl`              | 各写操作成功后追加一条          | **只追加事件流，不是真相源** |
 | 给模型看的今日行程 | `AGENTS.md` 的受控区块                | `plan` / `due` / `ack` 自动刷新 | **派生视图，可随时删**  |
-| L2 事件台账    | `calendar/<YYYY>.ics`            | 迁移工具 / 后续事件写路径       | **唯一真相（RFC 5545，跨代可读）** |
-| 事件 SQL 索引  | `state/calendar-index.db`         | `rtc_calindex.rebuild` 从 `.ics` 灌入 | **派生索引，可删可重建** |
+| ICS 导出（旧层） | `calendar/<YYYY>.ics`            | 迁移工具 / 旧事件写路径         | **导出/交换格式（RFC 5545）**，不是内部真相；#182 P3 的 JSCalendar↔ICS 转换尚未合入 |
+| 事件 SQL 索引（旧层） | `state/calendar-index.db`      | `rtc_calindex.rebuild` 从 `.ics` 灌入 | **派生索引，可删可重建**；归属同上，待 #182 P3/P4 落地后复核 |
 
 > 上表是**数据层设计**。安装器默认会把三层都打开：本地多盘 zip 冷备（默认每 7 天一份）、
 > 本地 Git 主账本（有第二块盘时，根目录每天 commit 真实变化）、`calendar/*.ics` 迁移；
@@ -202,13 +202,13 @@ cron（no-agent）
 
 **坏文件怎么处理（v2 补充）**：`alarms.json` / `routines.json` 损坏时，代码给一行可读诊断（退出码 `3`、点名文件与行列号），**绝不覆盖原文**，也绝不抛栈退 `1`—— 因为 `rtc-due` 每 5 分钟跑一次，抛栈等于每 5 分钟给宿主留一条看不懂的失败。
 
-**L2 事件台账的真相口径（P2 / D-020）**：
+**时间模型与真相口径（#182）**：
 
-- `calendar/<YYYY>.ics`（RFC 5545 纯文本）是事件台账的**唯一真相**，按 `DTSTART` 年份一年一文件；跨年事件（12/31 起、次日结束）在相邻年份文件各留一段交叉引用。选 `.ics` 而不是 SQLite / 私有 JSON 作真相，是 NFR-2.5 跨代可读（30–40 年）的硬约束：纯文本任何日历软件都能打开，不被 schema 演进绑架。
-- `state/calendar-index.db` 只是查询用的**派生只读索引**：整个删掉，`rtc_calindex.rebuild()` 能从零扫描全部 `.ics` 重建；索引查询结果必须与「直接扫 `.ics`」逐条一致（有测试对账）。
-- **冲突以 `.ics` 为准**：索引里有、`.ics` 里没有的记录判为陈旧，读取时剔除并往 stderr 留一行可读告警；**不**反向改写 `.ics`（沿用规则 1 与规则 3）。索引损坏只需 rebuild，不触发任何真相修复。
-- 迁移期旧 `rules/routines.json` / `state/alarms.json` 留在原地作只读历史，迁移工具不删不改；回滚按备份 manifest 恢复 `.ics` 与索引。
-- 影子视图 `state/events.json` 在 `--to-ics --apply` 写完 `.ics`、重建索引后，**由 `.ics` 逐条重建**（写路径动作，不是读取时静默修复），让 P3 适配器读到的核心字段与真相一致；重建幂等、只背契约字段，`.ics` 扩展字段不进派生视图；回滚时影子产物一并按 manifest 恢复或删除。
+- 三层分工（规范见 [time-model.md](time-model.md)）：数据模型层用 **JSCalendar（RFC 8984）对象**；日志 / CLI / 报错只出 **RFC 9557 字符串**，且只能由对象单向生成、禁止反向解析回对象；**ICS（RFC 5545）是与手机 / 第三方日历交换的导出格式**，不是内部真相源。
+- **已合入（#182 P1/P2，PR #193 及后续 #200/#201/#202/#214/#216/#217）**：对象契约与 schema 校验、默认值不写回、读→写→读幂等、9557 单向渲染、偏移与时区名冲突显式报错、DST 空档/重复拒绝。运行时尚未切到 JSCalendar 账本（见下）。
+- **未合入 / 未接线（#182 P3、P4）**：P3 的 `to_ics` / `from_ics` JSCalendar↔ICS 双向转换没有合入，`rtc_jscalendar.py` 不暴露 ICS 转换入口；P4 的账本全量替换（`routines.json` / `events.json` / `alarms.json` 迁为 JSCalendar、旧文件归档 `state/legacy/`、运行时停止双写）没有落地，`rtc_jscalendar` 目前只被测试引用，不进 CLI / 账本读写路径。
+- 现存的 `calendar/<YYYY>.ics`、`state/calendar-index.db`、`state/events.json` 与 `rtc_ics` / `rtc_calindex` / `rtc_events` / `rtc_query` / `rtc_occurrence` / `rtc_rrule` / `rtc_nlu` 周期分支，属 #116 旧 `.ics` 设计层（PR #117–#124 已落 main）；在 #182 P3/P4 落地前，运行时真相仍是旧 `rules/routines.json` / `state/alarms.json`，这些模块的真相假设以 #182 后续分期为准。
+- 旧迁移工具（`rtc_migrate.py --to-ics`）按备份 manifest 可回滚；迁移期旧 `routines.json` / `alarms.json` 只读，不删不改。
 
 
 
@@ -346,7 +346,7 @@ intents.json          未落地 cancel/ack 意图（当天有效，可删可重�
 阶段 1  规则 + 技能 + 一个运行时            ✅ 已完成（v1）
 阶段 2  due 判断下沉为代码，cron 零模型调用  ✅ 已完成（rtc.py + 两条 cron）
 阶段 3  每日快照 + 统计旁路 + 行程简报        ✅ 已完成（schedule/、metrics.db、brief）
-阶段 4  状态迁入 SQLite，四操作由代码提供     ⏳ 部分（metrics.db 只是旁路索引）
+阶段 4  时间模型迁到 JSCalendar 对象（#182 P1/P2 已合；P3 ICS 转换、P4 全量替换未落地） ⏳ 部分
 阶段 5  独立软件：直接消费 contract/ 下的 schema（规则原样复用）
 ```
 

@@ -35,7 +35,7 @@ zip 里是这些文件（缺哪个说明那天那个文件还不存在，不是�
 | `state/routine-seal.json` | 时刻表印章（防手改） |
 | `state/metrics.sql` / `state/metrics.db` | 执行流水 |
 | `state/schedule/YYYY-MM-DD.json` | 每日永久快照（一天一个） |
-| `calendar/YYYY.ics` | L2 事件台账真相（有 `.ics` 才收） |
+| `calendar/YYYY.ics` | L2 事件台账的 ICS 导出（旧层；#182 下 ICS 仅出口，非内部真相，有 `.ics` 才收） |
 | `state/history.db` | 执行历史 SQLite 一致性快照（含 WAL 里已提交的事务） |
 | `state/audit.jsonl` | 只追加的审计流 |
 | `state/events.json` | P1/P2 事件影子账本（存在才收） |

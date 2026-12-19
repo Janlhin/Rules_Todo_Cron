@@ -138,6 +138,8 @@ tick 之间，`now <= end` 精确比较**必然**失败，窗口永不投递并�
 - 不带任何过滤参数时，文本与 `--json` 输出与改前逐字节一致；带过滤时 `--json` 顶层键与条目形状不变，只是条目变少。
 ### 3.3 L2 事件台账存储口径（P2 / D-020）
 
+> 状态说明：本节描述 #116 旧 `.ics` 设计层（已随 #117–#124 落 main）。#182 已改口径：JSCalendar（RFC 8984）对象为模型真相，ICS（RFC 5545）仅作导出/交换出口；P3 的 JSCalendar↔ICS 转换、P4 的账本全量替换尚未合入。下列 `.ics` 真相表述属旧层历史契约，待 #182 P3/P4 落地后复核。
+
 - **源真相**：`calendar/<YYYY>.ics`（RFC 5545，UTF-8 无 BOM、CRLF、75 octet 折行）。按事件 `DTSTART` 年份归文件；跨年事件在结束年份文件留一段 `X-RTC-CROSS-YEAR` 交叉引用，合并查询按 `UID` 去重，主记录取开始年份那份。
 - **只读索引**：`state/calendar-index.db` 是派生缓存，不是真相；删除整个库后 `rebuild` 可从全部 `.ics` 零成本重建。索引查询与直扫 `.ics` 逐条对账，字段不一致即以 `.ics` 为准。
 - **冲突口径**：索引与 `.ics` 不一致时**以 `.ics` 为准**；陈旧记录只剔除并往 stderr 留一行可读告警，索引不反向改写 `.ics`，读取路径不做静默重建。
@@ -300,7 +302,7 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 
 ## 5g. L2 事件模型契约（P1 影子账本）
 
-> 状态：P1 落地离线投影；**P2 起 `.ics` 为源真相**，`state/events.json` 转为只读缓存视图。本章节字段口径在 P2 不推翻。
+> 状态：P1 离线投影已落地。注意：本节旧口径「P2 起 `.ics` 为源真相」已被 #182 取代——模型真相是 JSCalendar 对象，ICS 只是出口；#182 P3/P4 未落地前，`state/events.json` 仍是影子视图，运行时真相为旧 `routines.json` / `alarms.json`。字段口径在 #182 后续分期不轻易推翻。
 
 - 事件一等公民字段：`uid`（RFC 5545 §3.8.4.7 风格，UUIDv4 + `@rtc-kit` 后缀；改期、取消、状态迁移都不换）、`kind`（`once` / `recurring`）、`start` / `end`（带偏移 ISO 8601）、`rrule`（RFC 5545 标准字符串，一次性为 `null`，不另造自研 DSL）、`owner`（默认 `self`；替别人记 `other:<name>`，事件级字段）、`deadline`（可空日期）、`status`（`scheduled` / `ringing` / `done` / `cancelled` / `missed`）、`reminderPolicy`（`preRemind` / `ddlLadder` / `snooze` 预留为 `null`，P5 接入）、`aliases`（旧 id / ocid 列表）。`.ics` 往返字段：`summary`（标题）、`categories`（分类）、`tzid`（事件级 IANA 时区名）、`dtstamp`（修订时间戳）、`unknown`（不认识属性的开放兜底对象）、`rev`（修订号）、`crossYear`（跨年标记）；P1 投影除 `summary` / `dtstamp` / `rev=0` 外均为 `null`，形状以 `contract/event.schema.json` 为准。
 - 投影口径：旧 `oneOff` → `once`；周期窗口 → `recurring`，RRULE 由 `dateTypes` 生成（workday → `FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR`，weekend → `SA,SU`，两者皆无 → `FREQ=DAILY`，`validUntil` → `UNTIL`）；`dueDate` → `deadline`。`UNTIL` 按事件时区产出 **date-time**（当日 `23:59:59` + 偏移），不用 date-only——否则展开器兜成当天 `00:00:00`，截止日当天晚间实例会被误判过期。旧账本 state 映射：`pending→scheduled`、`ringing→ringing`、`acked/delivered→done`、`cancelled→cancelled`、`missed→missed`、`skipped→scheduled`。

@@ -9,7 +9,7 @@
 | `routine.schema.json` | 时刻表：日期类型、提醒窗口、例行播报时点、相位 |
 | `alarm-state.schema.json` | 运行状态账本：窗口状态机、ack、missed、跨日归档 |
 | `task.schema.json` | 任务：ID、状态、截止日、分区 |
-| `event.schema.json` | L2 事件一等公民：title、稳定 uid、kind、起止、RRULE、owner、deadline、status、reminderPolicy（preRemind / ddlLadder / snooze）、旧 id 别名（P1 影子账本；P5 落事件级 CRUD；P2 起 `.ics` 为准） |
+| `event.schema.json` | L2 事件一等公民：title、稳定 uid、kind、起止、RRULE、owner、deadline、status、reminderPolicy（preRemind / ddlLadder / snooze）、旧 id 别名（影子账本；#116 旧 `.ics` 设计层，#182 P3/P4 未落地） |
 | `jscalendar.schema.json` | JSCalendar（RFC 8984）Event 子集：`start` 只收本地时间或 UTC 形式、`timeZone` 必填（UTC 可省但要显式）、允许 `x-rtc:*` 与未知属性（#182 模型层，见 `../docs/time-model.md`） |
 | `examples/*.json` | 可直接校验的示例实例 |
 | `../types/jscalendar.ts` | 由 `jscalendar.schema.json` 生成的 TypeScript 类型镜像（#197） |
