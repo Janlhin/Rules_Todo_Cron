@@ -5304,8 +5304,16 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--for-date", help="只预排指定日期（只能是明天）")
     sp.set_defaults(func=cmd_plan)
 
-    sd = sub.add_parser("due")
-    sd.add_argument("--now")
+    sd = sub.add_parser(
+        "due",
+        description="判定本次 tick 该不该响。注意：不带 --dry-run 时会真实写入账本"
+        "（alarms.json / history.db / 审计 jsonl / 心跳 / 简报块）；"
+        "要验证判定结果请加 --dry-run，它只在临时副本上推演、不落盘。",
+    )
+    sd.add_argument(
+        "--now",
+        help="覆盖当前时刻（ISO 8601）；传入后本命令仍会真实写账本，验证请用 --dry-run",
+    )
     sd.add_argument(
         "--dry-run",
         action="store_true",
