@@ -30,7 +30,7 @@ import os
 import re
 import sys
 import tempfile
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, cast
 from zoneinfo import ZoneInfo
@@ -473,8 +473,27 @@ def _parse_dt(value: str, params: dict[str, str]) -> datetime:
     return dt.replace(tzinfo=UTC)
 
 
-def _format_dt(dt: datetime, tzid: str | None) -> tuple[str, str | None]:
-    """渲染 DTSTART/DTEND。返回 (属性值串, 用到的 TZID；Z 形式为 None)。绝不浮动时间。"""
+def _fixed_offset_tz(offset: str | None) -> timezone | None:
+    """把 ``+HH:MM`` / ``-HH:MM`` 解析成固定偏移时区；非法或缺省返回 None。"""
+    if not offset:
+        return None
+    try:
+        sign = 1 if offset[0] == "+" else -1
+        hh, mm = int(offset[1:3]), int(offset[4:6])
+        return timezone(sign * timedelta(hours=hh, minutes=mm))
+    except (ValueError, IndexError):
+        return None
+
+
+def _format_dt(dt: datetime, tzid: str | None, offset: str | None = None) -> tuple[str, str | None]:
+    """渲染 DTSTART/DTEND。返回 (属性值串, 用到的 TZID；Z 形式为 None)。绝不浮动时间。
+
+    - 瞬时 UTC → ``Z`` 后缀；
+    - IANA 时区本机可加载 → ``TZID=<名>`` + 本地墙钟；
+    - 其余先按事件自带的固定偏移（``offset``，``+HH:MM``）把裸墙钟钉住，再换算成
+      UTC ``Z``。不能直接把墙钟当 UTC 写出去——旧版「墙钟 + Z」导入手机日历会整体
+      偏 8 小时（#160）。
+    """
     if dt.utcoffset() == timedelta(0):
         return dt.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ"), None
     if tzid:
@@ -482,11 +501,17 @@ def _format_dt(dt: datetime, tzid: str | None) -> tuple[str, str | None]:
         if zi is not None:
             local = dt.astimezone(zi)
             return local.strftime("%Y%m%dT%H%M%S"), tzid
+    if dt.tzinfo is None:
+        fixed = _fixed_offset_tz(offset)
+        if fixed is not None:
+            dt = dt.replace(tzinfo=fixed)
     return dt.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ"), None
 
 
-def _dt_prop(prefix: str, dt: datetime, tzid: str | None) -> tuple[str, str | None]:
-    val, used = _format_dt(dt, tzid)
+def _dt_prop(
+    prefix: str, dt: datetime, tzid: str | None, offset: str | None = None
+) -> tuple[str, str | None]:
+    val, used = _format_dt(dt, tzid, offset)
     if used:
         return f"{prefix};TZID={used}:{val}", used
     return f"{prefix}:{val}", None
@@ -526,19 +551,23 @@ def event_to_vevent(event: dict[str, Any]) -> list[str]:
     start = datetime.fromisoformat(str(event["start"]))
     end = datetime.fromisoformat(str(event["end"]))
     tzid = str(event.get("tzid") or "").strip() or None
+    offset = str(event.get("tzOffset") or "").strip() or None
 
     lines = ["BEGIN:VEVENT"]
     lines.append(_prop("UID", str(event["uid"])))
     dtstamp = _normalize_dtstamp(event.get("dtstamp"))
     lines.append(_prop("DTSTAMP", dtstamp))
 
-    start_line, used_tz = _dt_prop("DTSTART", start, tzid)
+    start_line, used_tz = _dt_prop("DTSTART", start, tzid, offset)
     lines.append(start_line)
-    end_line, end_tz = _dt_prop("DTEND", end, tzid)
+    end_line, end_tz = _dt_prop("DTEND", end, tzid, offset)
     lines.append(end_line)
     used_tz = used_tz or end_tz
 
-    summary = str(event.get("summary") or event.get("uid"))
+    # 标题取值顺序：CLI 落账的 ``title`` → 真相层扩展字段 ``summary`` → 最后才退 uid。
+    # 旧投影窗口只带 ``summary``，CLI 新事件只带 ``title``；直接退 uid 会把 SUMMARY
+    # 写成一串 UUID（issue #160 之一）。
+    summary = str(event.get("title") or event.get("summary") or event.get("uid"))
     lines.append(_prop("SUMMARY", escape_text(summary)))
 
     rrule = event.get("rrule")
@@ -546,8 +575,13 @@ def event_to_vevent(event: dict[str, Any]) -> list[str]:
         lines.append(_prop("RRULE", str(rrule)))
 
     status = str(event.get("status") or "scheduled")
-    lines.append(_prop("STATUS", _STATUS_TO_ICS.get(status, "CONFIRMED")))
-    lines.append(_prop("X-RTC-STATUS", escape_text(status)))
+    kind = str(event.get("kind") or "once")
+    # 语义分离（#160 第 3 条）：周期事件的 VEVENT 只表达「定义」，当天做没做完是
+    # 执行状态，留在 alarms.json / history，不写进日程定义；一次性事件的
+    # done / cancelled 仍允许表达。
+    if kind != "recurring":
+        lines.append(_prop("STATUS", _STATUS_TO_ICS.get(status, "CONFIRMED")))
+        lines.append(_prop("X-RTC-STATUS", escape_text(status)))
 
     categories = event.get("categories") or []
     if categories:
