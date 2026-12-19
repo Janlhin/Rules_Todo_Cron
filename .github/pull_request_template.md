@@ -1,3 +1,10 @@
+## 关联 Issue
+
+- Fixes #N <!-- 完全解决该 Issue：合并后自动关闭 -->
+- Refs #N <!-- 部分进展：仅引用，不关闭 -->
+
+<!-- 必填：至少一行。Fixes 只用于已完全解决对应 Issue 的 PR；部分完成写 Refs；确无对应 Issue 时写明原因。 -->
+
 ## 变更摘要
 
 <!-- 本次改了什么：规则 / 脚本 / 文档，属于哪一层（contract / rules / skills / code / platform）。 -->
