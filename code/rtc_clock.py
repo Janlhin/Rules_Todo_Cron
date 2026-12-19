@@ -8,6 +8,7 @@
 
 - ``ClockUnavailable``：拿不到可信时间时抛出的异常。
 - ``set_workspace(path)``：缓存跟着工作区走，落在 ``<workspace>/state/ntp-cache.json``。
+- ``set_persist_cache(enabled)``：只读命令（如 ``report``）关掉落盘，缓存 / 健康台账只留内存，不碰工作区磁盘。
 - ``now(tz)`` / ``utcnow()`` / ``timestamp()``：可信时间读数。
 - ``sync(force=...)``：强制或按需对齐，返回本轮状态字典。
 - ``state_info()``：给 status / now 展示用的精简状态。
@@ -43,6 +44,7 @@ import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from concurrent.futures import TimeoutError as FuturesTimeoutError
+from copy import deepcopy
 from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import Any
@@ -119,6 +121,7 @@ class _BadReply(Exception):
 __all__ = [
     "ClockUnavailable",
     "set_workspace",
+    "set_persist_cache",
     "now",
     "utcnow",
     "local_now",
@@ -141,6 +144,8 @@ _SOURCES: list[dict[str, Any]] = []
 _LIMITS: dict[str, Any] = dict(LIMIT_DEFAULTS)
 _SOURCE_ADDRESS: str = "auto"
 _CACHE: dict[str, Any] | None = None
+_HEALTH: dict[str, Any] | None = None
+_PERSIST: bool = True
 _LAST_ROUTE: str | None = None
 _TEST_NOW: datetime | None = None
 # 测试口子：按 host 覆盖目标端口；留空走标准 123。
@@ -153,10 +158,25 @@ def _dest(host: str, ip: str) -> tuple[str, int]:
 
 def set_workspace(path: Path) -> None:
     """切换工作区：缓存、健康文件与配置都跟着走。"""
-    global _WORKSPACE, _CACHE
+    global _WORKSPACE, _CACHE, _HEALTH
     _WORKSPACE = path
     _CACHE = None
+    _HEALTH = None
     _load_config()
+
+
+def set_persist_cache(enabled: bool) -> None:
+    """开关时钟台账是否落盘。
+
+    只读命令（``report`` 等）调 ``set_persist_cache(False)``：本轮拿到的锚点
+    与健康计数只留在进程内存，绝不写 ``state/ntp-cache.json`` / ``ntp-health.json``。
+    关掉时顺手清空内存缓存，避免上一个工作区的锚点被带到下一个落点。
+    """
+    global _PERSIST, _CACHE, _HEALTH
+    _PERSIST = bool(enabled)
+    if not _PERSIST:
+        _CACHE = None
+        _HEALTH = None
 
 
 def _ws() -> Path:
@@ -165,8 +185,8 @@ def _ws() -> Path:
 
 
 def _persist_enabled() -> bool:
-    """只有显式设过工作区才允许写缓存/健康文件。"""
-    return _WORKSPACE is not None
+    """只有显式设过工作区、且调用方没关掉落盘，才允许写缓存/健康文件。"""
+    return _WORKSPACE is not None and _PERSIST
 
 
 def _cache_path() -> Path:
@@ -566,23 +586,37 @@ def _health_entry() -> dict[str, Any]:
 
 
 def _read_health() -> dict[str, Any]:
-    """读健康文件；缺失 / 损坏 / 结构不对都退回空台账，不抛栈。"""
+    """读健康台账；缺失 / 损坏 / 结构不对都退回空台账，不抛栈。
+
+    落盘模式以磁盘为准（损坏文件照样容忍）；只读命令关掉落盘后，健康计数
+    只活在进程内存里。
+    """
+    global _HEALTH
     if not _persist_enabled():
-        return {"cursor": 0, "servers": {}}
+        return deepcopy(_HEALTH) if _HEALTH is not None else {"cursor": 0, "servers": {}}
     try:
         raw = json.loads(_health_path().read_text(encoding="utf-8"))
     except (FileNotFoundError, ValueError, OSError):
-        return {"cursor": 0, "servers": {}}
+        health = {"cursor": 0, "servers": {}}
+        _HEALTH = deepcopy(health)
+        return health
     if not isinstance(raw, dict):
-        return {"cursor": 0, "servers": {}}
+        health = {"cursor": 0, "servers": {}}
+        _HEALTH = deepcopy(health)
+        return health
     servers = raw.get("servers")
     if not isinstance(servers, dict):
         servers = {}
     cursor = raw.get("cursor")
-    return {"cursor": int(cursor) if isinstance(cursor, int) else 0, "servers": servers}
+    health = {"cursor": int(cursor) if isinstance(cursor, int) else 0, "servers": servers}
+    _HEALTH = deepcopy(health)
+    return health
 
 
 def _write_health(health: dict[str, Any]) -> None:
+    """把本轮健康计数留痕；落盘关掉时只进内存（#226 F2）。"""
+    global _HEALTH
+    _HEALTH = deepcopy(health)
     if not _persist_enabled():
         return
     try:

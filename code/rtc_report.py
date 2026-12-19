@@ -56,6 +56,8 @@ def _render_entries(entries: list[dict[str, Any]]) -> list[str]:
 def build_material(workspace: Path, day: date) -> list[str]:
     """产出注入模型 prompt 的素材。只读，绝不写任何文件。"""
     core.set_workspace(Path(workspace))
+    # report 是只读命令：时钟锚点 / 健康台账只留内存，不写工作区磁盘（#226 F2）。
+    rtc_clock.set_persist_cache(False)
     core.load_routine(read_only=True)  # 只校验可读：坏文件在这里报 Validation，且绝不写盘自愈
     state = core.load_state() or {}
     yesterday = (day - timedelta(days=1)).isoformat()
@@ -110,6 +112,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--date", help="覆盖「今天」，默认取系统当天（测试用）")
     args = p.parse_args(argv)
     core.set_workspace(Path(args.workspace))
+    # report 是只读命令：时钟锚点 / 健康台账只留内存，不写工作区磁盘（#226 F2）。
+    rtc_clock.set_persist_cache(False)
 
     try:
         if args.date:
