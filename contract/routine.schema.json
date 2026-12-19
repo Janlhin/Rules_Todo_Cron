@@ -103,6 +103,11 @@
         "intervalMin": { "type": "integer", "minimum": 1 },
         "expectFires": { "type": "integer", "minimum": 1, "description": "(end-start)/intervalMin + 1，生成时校验" },
         "ackHints": { "type": "array", "items": { "type": "string" }, "description": "用户说这些词即视为确认" },
+        "ackPolicy": {
+          "enum": ["required", "none", "optional"],
+          "default": "required",
+          "description": "确认策略：required=响了必须确认，过期未确认记 missed；none=广播送达即完成；optional=可未确认，零触发记 skipped，响过未确认单列「未确认」"
+        },
         "dateTypes": {
           "type": "array",
           "items": { "enum": ["workday", "weekend", "holiday"] },

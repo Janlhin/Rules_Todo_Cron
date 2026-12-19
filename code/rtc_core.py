@@ -602,11 +602,29 @@ def atomic_write(
 
 _ROUTINE_KEYS = ("version", "alarmWindows", "dateTypes")
 
+# 窗口确认策略：
+# - ``required``（默认）：响了必须确认，过期未确认记 missed，整窗零触发记 never_fired。
+# - ``none``：广播送达即完成，不要求确认；零触发记 skipped（隐藏、不告警）。
+# - ``optional``：响了可以不确认；零触发记 skipped（隐藏、不告警），响过未确认在
+#   简报里单列「未确认」，不计入 missed / never_fired。
+ACK_POLICIES = ("required", "none", "optional")
+
+
+def ack_policy(w: dict[str, Any] | None) -> str:
+    """窗口的确认策略；缺省 / 非法值按 ``required`` 兜底（旧配置行为不变）。"""
+    if w:
+        policy = w.get("ackPolicy")
+        if policy in ACK_POLICIES:
+            return str(policy)
+    return "required"
+
+
 # contract/routine.schema.json 的 alarmWindow.properties 全集（additionalProperties: false）。
 # 运行时只认这些键：多出来的字段是「空气开关」——写了不报错、也永远不生效。
 _WINDOW_KEYS = frozenset(
     {
         "ackHints",
+        "ackPolicy",
         "byMonthDay",
         "canceled",
         "checklist",
@@ -705,6 +723,9 @@ def _check_window_policy(w: dict[str, Any]) -> None:
                 f"窗口 {wid or '?'} 配了 ddlLadder 但没有 dueDate：阶梯锚定截止日，"
                 "普通窗口请改用 preRemind，或补上 dueDate。"
             )
+    policy = w.get("ackPolicy")
+    if policy is not None and policy not in ACK_POLICIES:
+        raise Validation(f"窗口 {wid or '?'} 的 ackPolicy 只能是 {' / '.join(ACK_POLICIES)}，收到 {policy!r}")
 
 
 def _check_window_required(index: int, w: dict[str, Any]) -> None:
@@ -1599,6 +1620,8 @@ def build_windows(
             "checked": [],
         }
         # 策略字段只在配置了才落状态：旧配置的账本形状与旧版逐字节一致。
+        if w.get("ackPolicy"):
+            entry["ackPolicy"] = w["ackPolicy"]
         if w.get("preRemind"):
             entry["preRemind"] = w["preRemind"]
             entry["preRemindFiredAt"] = None
@@ -1826,9 +1849,16 @@ def rollover(old: dict[str, Any] | None, today_iso: str) -> list[dict[str, Any]]
         state = w.get("state")
         reason = w.get("missedReason")
         if state in {"pending", "ringing"}:
-            # 整窗一次都没响 → never_fired（#180）；响过但没确认才是 missed。
-            state = "never_fired" if int(w.get("fireCount", 0) or 0) == 0 else "missed"
-            reason = reason or "day_rollover"
+            fired = int(w.get("fireCount", 0) or 0) > 0
+            policy = ack_policy(w)
+            if policy in ("none", "optional"):
+                # 不要求确认：响过就算交付；一次都没响记 skipped（隐藏、不告警）。
+                state = "delivered" if fired else "skipped"
+                reason = None
+            else:
+                # 整窗一次都没响 → never_fired（#180）；响过但没确认才是 missed。
+                state = "never_fired" if not fired else "missed"
+                reason = reason or "day_rollover"
         hist.append(
             {
                 "date": plan_date,
@@ -2997,7 +3027,7 @@ def _due_eval(
 
     rev = int(state["rev"])
     changed = False
-    missed_changes: list[tuple[str, dict[str, Any]]] = []
+    missed_changes: list[tuple[str, dict[str, Any], str]] = []
 
     # 1) 过期未确认 → missed
     # 兜底窗口例外：过了点的兜底窗口，只要当天有「汇报已送达」的投递回执，
@@ -3016,16 +3046,23 @@ def _due_eval(
                 else:
                     w["state"] = "skipped"
                     w["missedReason"] = "covered_by_receipt"
+                action = "due-receipt-close"
+            elif ack_policy(w) in ("none", "optional"):
+                # 不要求确认：响过就算交付；一次都没响记 skipped（隐藏、不告警）。
+                fired = int(w.get("fireCount", 0) or 0) > 0
+                w["state"] = "delivered" if fired else "skipped"
+                w["missedAt"] = None
+                w["missedReason"] = None
+                action = "due-policy-close"
             else:
                 # 零触发不走 missed：整窗一次都没响说明那段时间设备可能休眠，
                 # 与「响了没人确认」是两件事，记成 never_fired 单独收口（#180）。
-                if int(w.get("fireCount", 0) or 0) == 0:
-                    w["state"] = "never_fired"
-                else:
-                    w["state"] = "missed"
+                fired = int(w.get("fireCount", 0) or 0) > 0
+                w["state"] = "never_fired" if not fired else "missed"
                 w["missedAt"] = now.isoformat()
                 w["missedReason"] = "window_expired"
-            missed_changes.append((w["id"], prior))
+                action = "due-missed"
+            missed_changes.append((w["id"], prior, action))
             changed = True
 
     # 1b) 提前提醒 / 截止阶梯：锚点在普通 [start, end] 区间之外，单独判定、
@@ -3069,10 +3106,10 @@ def _due_eval(
         _record_history(state, routine, kind=hist_kind, window=pre_hit["id"], note=pre_cand["label"], ts=now)
         # 同一 tick 里过期转 missed 的窗口已随这次写盘提交：也要留痕，否则回放会
         # 停在 ringing / pending（与下面普通链路的 PR #110 复审 P2 同一口径）。
-        for wid, prior in missed_changes:
+        for wid, prior, action in missed_changes:
             after = next((x for x in state["windows"] if x["id"] == wid), None)
             audit.record(
-                "due-missed",
+                action,
                 wid,
                 actor=audit.ACTOR_PROGRAM,
                 source="due",
@@ -3118,7 +3155,7 @@ def _due_eval(
             else:
                 w["state"] = "skipped"
                 w["missedReason"] = "covered_by_receipt"
-            missed_changes.append((w["id"], prior))
+            missed_changes.append((w["id"], prior, "due-receipt-close"))
             changed = True
             continue
         if w["id"] in stuck:
@@ -3153,10 +3190,10 @@ def _due_eval(
             try:
                 atomic_write(STATE, state, expected_rev=rev)
                 _record_history(state, routine, ts=now)
-                for wid, prior in missed_changes:
+                for wid, prior, action in missed_changes:
                     after = next((x for x in state["windows"] if x["id"] == wid), None)
                     audit.record(
-                        "due-missed",
+                        action,
                         wid,
                         actor=audit.ACTOR_PROGRAM,
                         source="due",
@@ -3184,8 +3221,8 @@ def _due_eval(
         w["state"] = "ringing"
         w["fireCount"] = int(w["fireCount"]) + 1
         w["lastFiredAt"] = now.isoformat()
-        if w.get("oneOff"):
-            # 一次性提醒：送达即完成，不需要等确认（对应旧系统 deleteAfterRun 语义）
+        if w.get("oneOff") or ack_policy(w) == "none":
+            # 一次性提醒 / 不要求确认：送达即完成，不需要等确认（对应旧系统 deleteAfterRun 语义）
             w["state"] = "delivered"
     state["rev"] = rev + 1
     try:
@@ -3200,10 +3237,10 @@ def _due_eval(
     _record_history(state, routine, ts=now)
     # 同一个 tick 里“过期转 missed”和“命中开火”都已提交：两边都要留痕，
     # 否则按审计回放会把 missed 的窗口退回 pending（PR #110 复审 P2）。
-    for wid, prior in missed_changes:
+    for wid, prior, action in missed_changes:
         after = next((x for x in state["windows"] if x["id"] == wid), None)
         audit.record(
-            "due-missed",
+            action,
             wid,
             actor=audit.ACTOR_PROGRAM,
             source="due",
@@ -4366,6 +4403,8 @@ def cmd_add_window(args: argparse.Namespace) -> int:
         w["intervalMin"] = args.interval
     if args.ack:
         w["ackHints"] = list(args.ack)
+    if getattr(args, "ack_policy", None) is not None:
+        w["ackPolicy"] = args.ack_policy
     if getattr(args, "checklist", None) is not None:
         # 清单只能走命令写入：手改 routines.json 会触发 handedit 告警（#147）。
         w["checklist"] = [str(x).strip() for x in args.checklist if str(x).strip()]
@@ -5508,6 +5547,15 @@ def main(argv: list[str] | None = None) -> int:
         help="显式覆盖响铃次数（需与窗口算术一致）",
     )
     saw.add_argument("--ack", action="append", help="确认词，可重复")
+    saw.add_argument(
+        "--ack-policy",
+        dest="ack_policy",
+        choices=list(ACK_POLICIES),
+        help=(
+            "确认策略：required（默认，过期未确认记 missed）/ none（送达即完成）"
+            " / optional（可未确认，零触发记 skipped）"
+        ),
+    )
     saw.add_argument(
         "--checklist",
         action="append",
