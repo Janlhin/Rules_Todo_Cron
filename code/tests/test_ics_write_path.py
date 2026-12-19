@@ -43,7 +43,7 @@ import rtc_ics_sync as sync  # noqa: E402
 import rtc_migrate as migrate  # noqa: E402
 
 RTC = REPO / "code" / "rtc.py"
-ENV = dict(os.environ, PYTHONIOENCODING="utf-8")
+ENV = dict(os.environ, PYTHONIOENCODING="utf-8", RTC_TEST="1")
 
 NOW = "2026-11-30T06:00:00+08:00"
 START = "2026-12-01T15:00:00+08:00"
