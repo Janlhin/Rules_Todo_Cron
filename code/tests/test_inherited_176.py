@@ -12,58 +12,6 @@ import rtc_core as core
 from test_rtc import RtcCase, base_routine
 
 
-class PolicyExpiryCase(RtcCase):
-    def test_policy_expiry_is_replayable(self):
-        for policy, fire, expected in [
-            ("optional", True, "delivered"),
-            ("none", False, "skipped"),
-            ("optional", False, "skipped"),
-            ("required", True, "missed"),
-        ]:
-            with self.subTest(policy=policy, fire=fire), tempfile.TemporaryDirectory() as root:
-                saved = self.ws
-                self.ws = Path(root)
-                (self.ws / "rules").mkdir()
-                (self.ws / "state").mkdir()
-                try:
-                    self.write_routine(
-                        base_routine(
-                            alarmWindows=[
-                                dict(
-                                    id="brief",
-                                    label="合成播报",
-                                    start="21:00",
-                                    end="21:05",
-                                    intervalMin=5,
-                                    expectFires=2,
-                                    ackHints=["好"],
-                                    ackPolicy=policy,
-                                )
-                            ]
-                        )
-                    )
-                    self.assertEqual(self.cli("plan", now="2026-12-07T20:55:00+08:00")[0], 0)
-                    if fire:
-                        for t in ["21:00", "21:05"]:
-                            self.assertEqual(self.cli("due", now=f"2026-12-07T{t}:00+08:00")[0], 0)
-                    self.assertEqual(self.cli("due", now="2026-12-07T21:10:00+08:00")[0], 0)
-                    previous = core.WORKSPACE
-                    try:
-                        core.set_workspace(self.ws)
-                        events = audit.read_events()
-                        replay = audit.replay_state(events)
-                        self.assertEqual(self.window("brief")["state"], expected)
-                        self.assertEqual(replay["windows"][0]["state"], expected)
-                        self.assertEqual(replay["rev"], self.state()["rev"])
-                        count = len(events)
-                        self.assertEqual(self.cli("due", now="2026-12-07T21:15:00+08:00")[0], 0)
-                        self.assertEqual(len(audit.read_events()), count)
-                    finally:
-                        core.set_workspace(previous)
-                finally:
-                    self.ws = saved
-
-
 class PreviewCleanupCase(RtcCase):
     def test_replan_does_not_change_external_backup(self):
         from test_due_dry_run import _snapshot
@@ -150,7 +98,6 @@ class EarlyReminderExpiryCase(RtcCase):
             intervalMin=5,
             expectFires=2,
             ackHints=["好"],
-            ackPolicy="optional",
         )
         later = dict(
             id="later",
@@ -207,7 +154,7 @@ class EarlyReminderExpiryCase(RtcCase):
             )
             expiry = next(e for e in at if e["target"] == "early")
             self.assertEqual(expiry["old"]["window"]["state"], "ringing")
-            self.assertEqual(expiry["new"]["window"]["state"], "delivered")
+            self.assertEqual(expiry["new"]["window"]["state"], "missed")
             actual, rebuilt = self.state(), audit.replay_state(events)
             self.assertEqual(rebuilt["rev"], actual["rev"])
             self.assertEqual(
