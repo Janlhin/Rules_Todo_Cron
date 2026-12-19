@@ -8,6 +8,7 @@
 
 ### Added
 
+- 2026-12-20：#182 P4 L2 事件定义账本切到 JSCalendar 对象真相：新增 `state/jscalendar.json` 账本（`rtc_jscalendar_store.py`，逐条过契约校验）与迁移工具 `rtc_jscalendar_migrate.py`（dry-run、幂等、归档非破坏到 `state/legacy/`、manifest 留哈希）；`rtc_events` / `rtc_ics_sync` 读写路径改走 JSC 账本，迁移后不再双写旧 `events.json` / `.ics` 真相文件；备份清单纳入 `jscalendar.json`。执行态账本 `alarms.json` 仍按运行账本 / 审计保留（time-model §9）。
 - 2026-12-20：#182 P3 JSCalendar ↔ ICS 双向转换薄层（`code/rtc_jscalendar_ics.py`）：`to_ics` / `from_ics` 覆盖事件字段、`x-rtc:` 扩展、`TZID`/`VTIMEZONE`/折行/`UID`/`STATUS`，周期规则与标准例外对象往返不丢；复用既有 `rtc_ics` 折行/转义/VTIMEZONE 原语，现有导出契约不动（issue #182 P3）。
 - 2026-12-19：`due --dry-run` 只读预演契约补档：在临时影子副本上跑完整判定（开火 / 过期 / missed / 回执豁免 / 推迟），真实 `alarms.json`、`history.db`、`audit.jsonl`、心跳与简报块一字节不写，stdout 用 `[dry-run]` 说明「本来会写什么」；`due --help` 与 alarm-clock 技能文档明确警告不带 `--dry-run` 的 `due --now` 会真实写账本（issue #170）。
 - 2026-12-19：时间源收敛为**外部 NTP 唯一可信**：新增 `code/rtc_clock.py`（DoH 现查真实 IP 并绑定物理源地址绕开 Clash TUN fake-ip；80 源、7 分区池，16 源/批最多 3 批，凑够 quorum 即停；同 IP 多域名只算一个样本，需 ≥3 个不同真实 IP 且 ≥3 个 region；60s 缓存 / 300s 兜底；健康文件退避 30→3600s 且永不永久拉黑；启动漂移识别）。全仓 36 处 `datetime.now()` 改用 `rtc_clock`，新增 `clock` 子命令（缺省只读缓存 / `--json` / `--refresh` / `--all`），`now` 与 `status` 展示时钟来源、offset 与健康计数；`--now` 仅只读查询 / dry-run 或 `RTC_TEST=1` 放行（无 `--allow-fake-time`）；拿不到可信外部时间退出 `3` 且零写入（失败关闭）。

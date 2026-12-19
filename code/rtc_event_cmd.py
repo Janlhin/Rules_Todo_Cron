@@ -152,13 +152,22 @@ def _resolve_event(envelope: dict[str, Any], uid: str | None, alias: str | None)
     return None
 
 
+def _truth_path(ws: Path) -> Path:
+    """事件定义真相文件：已迁移工作区是 JSC 账本，未迁移是旧影子账本。"""
+    import rtc_jscalendar_store as store
+
+    if store.is_migrated(ws):
+        return store.store_path(ws)
+    return events.events_path(ws)
+
+
 def _save_envelope(ws: Path, envelope: dict[str, Any], digest: str | None) -> None:
     """排他锁内复核摘要后原子落盘；摘要对不上抛 Conflict，不覆盖别人写入。
 
     ``digest is None`` 表示读取时账本还不存在；保存前若文件已被别的进程创建，
     同样必须冲突，不能把空信封覆盖到别人的首条事件上。
     """
-    path = events.events_path(ws)
+    path = _truth_path(ws)
     with core._exclusive_file_lock(path):
         if digest is None:
             if path.exists():
@@ -263,7 +272,7 @@ def cmd_event_create(args: argparse.Namespace) -> int:
 
     ws = core.WORKSPACE
     envelope = events.load_events(ws)
-    digest = core.file_digest(events.events_path(ws))
+    digest = core.file_digest(_truth_path(ws))
 
     uid = args.uid or events.new_uid()
     if events.get_event(envelope, uid) is not None:
@@ -325,7 +334,7 @@ def cmd_event_edit(args: argparse.Namespace) -> int:
 
     ws = core.WORKSPACE
     envelope = events.load_events(ws)
-    digest = core.file_digest(events.events_path(ws))
+    digest = core.file_digest(_truth_path(ws))
 
     ev = _resolve_event(envelope, args.uid, args.alias)
     if ev is None:
@@ -385,7 +394,7 @@ def cmd_event_complete(args: argparse.Namespace) -> int:
 
     ws = core.WORKSPACE
     envelope = events.load_events(ws)
-    digest = core.file_digest(events.events_path(ws))
+    digest = core.file_digest(_truth_path(ws))
 
     ev = _resolve_event(envelope, args.uid, args.alias)
     if ev is None:
@@ -423,7 +432,7 @@ def cmd_event_cancel(args: argparse.Namespace) -> int:
 
     ws = core.WORKSPACE
     envelope = events.load_events(ws)
-    digest = core.file_digest(events.events_path(ws))
+    digest = core.file_digest(_truth_path(ws))
 
     ev = _resolve_event(envelope, args.uid, args.alias)
     if ev is None:
@@ -499,7 +508,7 @@ def _cmd_event_cancel_undo(args: argparse.Namespace) -> int:
 
     ws = core.WORKSPACE
     envelope = events.load_events(ws)
-    digest = core.file_digest(events.events_path(ws))
+    digest = core.file_digest(_truth_path(ws))
 
     ev = _resolve_event(envelope, args.uid, args.alias)
     if ev is None:

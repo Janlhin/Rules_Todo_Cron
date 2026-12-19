@@ -66,7 +66,15 @@ def _calendar_present(workspace: Path) -> bool:
 
 
 def load_view(workspace: Path) -> list[dict[str, Any]]:
-    """list / export 共用读路径：真相层在就直扫 ``.ics``，否则回退影子账本。"""
+    """list / export 共用读路径。
+
+    已迁移（#182 P4）读 JSCalendar 对象账本；未迁移沿用旧口径：真相层在就直扫
+    ``.ics``，否则回退影子账本。
+    """
+    import rtc_jscalendar_store as store
+
+    if store.is_migrated(workspace):
+        return store.load_catalog(workspace)
     if _calendar_present(workspace):
         return ics.load_all_events(workspace)
     return events.all_events(events.load_events(workspace))
@@ -93,7 +101,14 @@ def diff_shadow_vs_ics(workspace: Path) -> list[str]:
     只在真相层已落地（``calendar/*.ics`` 存在）时对账；纯旧工作区回退影子账本，
     不制造假漂移。比较口径：uid 集合、起止瞬时、标题、kind、别名；周期事件的
     当日状态不进定义，不参与对账。
+
+    已迁移（#182 P4）工作区：JSC 账本是唯一真相，``.ics`` 是按需再生成的出口，
+    不与归档旧层对账，直接视为无漂移。
     """
+    import rtc_jscalendar_store as store
+
+    if store.is_migrated(workspace):
+        return []
     if not _calendar_present(workspace):
         return []
     shadow = {str(e["uid"]): e for e in events.all_events(events.load_events(workspace))}
@@ -160,7 +175,15 @@ def _shadow_to_ics(ev: dict[str, Any], existing: dict[str, Any] | None) -> dict[
 
 
 def sync_envelope_to_ics(workspace: Path, envelope: dict[str, Any]) -> int:
-    """事件命令落账后，把影子信封合并进 ``.ics``；返回 ``.ics`` 事件条数。"""
+    """事件命令落账后，把影子信封合并进 ``.ics``；返回 ``.ics`` 事件条数。
+
+    已迁移（#182 P4）后 ``.ics`` 只是导出出口，运行时不再双写真相层；这里 no-op，
+    导出由 ``export`` 命令按需从 JSC 账本生成。
+    """
+    import rtc_jscalendar_store as store
+
+    if store.is_migrated(workspace):
+        return 0
     existing, snapshot = ics.load_all_events_with_snapshot(workspace)
     by_uid = {str(e["uid"]): e for e in existing}
     merged = [_shadow_to_ics(ev, by_uid.get(str(ev["uid"]))) for ev in events.all_events(envelope)]

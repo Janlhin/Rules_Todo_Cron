@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """rtc_events.py — L2 行程本事件模型：存储、旧窗口投影、双向别名表（P1）。
 
-定位（P1）：**派生影子副本**。旧真相源仍是 ``rules/routines.json`` +
-``state/alarms.json``；本模块只把旧窗口投影成一等公民 Event 写进
-``state/events.json``，读路径仍走旧链路。**P2 起 ``.ics`` 为源真相，
-本文件对应的 JSON 转为只读缓存**（见 ``contract/event.schema.json`` 头注）。
+定位：本模块是事件字典形状与既有读写路径的适配层。**#182 P4 起**，已迁移
+工作区的事件定义真相是 ``state/jscalendar.json``（JSCalendar 对象，见
+``rtc_jscalendar_store.py``）；本模块在迁移后把读写委派到该账本，旧
+``state/events.json`` 影子文件归档到 ``state/legacy/``，不再读、不再双写。
+执行态真相仍是 ``rules/routines.json`` + ``state/alarms.json``。
 
 边界：
 
@@ -288,8 +289,32 @@ def empty_envelope(now: datetime | None = None) -> dict[str, Any]:
     }
 
 
+def _routine_timezone(workspace: Path) -> str:
+    raw_path = workspace / Path("rules") / "routines.json"
+    try:
+        data = json.loads(raw_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        data = None
+    if isinstance(data, dict) and str(data.get("timezone") or "").strip():
+        return str(data["timezone"]).strip()
+    return "Asia/Shanghai"
+
+
 def load_events(workspace: Path) -> dict[str, Any]:
-    """读影子账本；文件缺失 / 损坏 / 形状不对时返回空信封，绝不抛栈给调用方。"""
+    """读影子账本；文件缺失 / 损坏 / 形状不对时返回空信封，绝不抛栈给调用方。
+
+    已迁移（#182 P4）工作区改读 JSCalendar 对象账本，旧影子文件归档后不再回读。
+    """
+    import rtc_jscalendar_store as store
+
+    if store.is_migrated(workspace):
+        env = empty_envelope()
+        env["events"] = store.load_catalog(workspace)
+        for ev in env["events"]:
+            for alias in ev.get("aliases") or []:
+                env["aliases"][str(alias)] = str(ev["uid"])
+        return env
+
     path = events_path(workspace)
     if not path.exists():
         return empty_envelope()
@@ -342,7 +367,23 @@ def upsert_event(envelope: dict[str, Any], event: dict[str, Any]) -> None:
 
 
 def save_events(workspace: Path, envelope: dict[str, Any]) -> None:
-    """原子落盘影子账本：临时文件 + fsync + ``os.replace``。只碰自己的影子文件。"""
+    """原子落盘影子账本：临时文件 + fsync + ``os.replace``。只碰自己的影子文件。
+
+    已迁移（#182 P4）工作区把事件定义落进 JSCalendar 对象账本；旧影子文件不再双写。
+    """
+    import rtc_jscalendar_store as store
+
+    if store.is_migrated(workspace):
+        jsc_env = store.empty_envelope()
+        time_zone = _routine_timezone(workspace)
+        for old in all_events(envelope):
+            try:
+                store.upsert_event(jsc_env, store.legacy_to_jsc(old, time_zone=time_zone))
+            except Exception:
+                continue
+        store.save_store(workspace, jsc_env)
+        return
+
     envelope["generatedAt"] = rtc_clock.now().astimezone().isoformat()
     path = events_path(workspace)
     path.parent.mkdir(parents=True, exist_ok=True)
