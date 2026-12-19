@@ -210,7 +210,8 @@ def effective_now(now_override: str | None = None) -> tuple[dict[str, Any], tzin
     except Validation as e:
         routine = _fallback_routine()
         warnings.append(
-            f"作息读不出来（{e}），按默认 {DEFAULT_TZ_NAME}（UTC{DEFAULT_OFFSET}）回答；时刻与时区不受影响"
+            f"作息读不出来（{e}），按默认 {DEFAULT_TZ_NAME}（UTC{DEFAULT_OFFSET}）回答；"
+            "如果作息设置了其他时区，此处的日期和时间可能与之不同"
         )
     tz = resolve_tz(routine)
     now = parse_iso(now_override, tz) if now_override is not None else datetime.now(tz)
