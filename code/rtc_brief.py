@@ -692,7 +692,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     stuck = core.pending_intents(state, now.date().isoformat())
     stuck_ids = [it["window"] for it in stuck]
     if args.json:
-# 告警只在 RTC_NOW 真存在时出现；时区字段始终随状态一起给出。
+        # 告警只在 RTC_NOW 真存在时出现；时区字段始终随状态一起给出。
         payload = {
             "planDate": state["planDate"],
             "ledger_date": ledger_date,
@@ -877,7 +877,7 @@ def cmd_now(args: argparse.Namespace) -> int:
         "weekday": "周" + "一二三四五六日"[day.weekday()],
         "dateKind": kind,
         "timezone": tz_info,
-"tzdata": core.tzdata_version(),
+        "tzdata": core.tzdata_version(),
         "clock": clock_info,
         "workspace": str(core.WORKSPACE),
         "plan": {

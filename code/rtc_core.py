@@ -2152,7 +2152,7 @@ def delivery_summary(day: str) -> dict[str, Any]:
 
 
 def cmd_delivery(args: argparse.Namespace) -> int:
-# 先判「有没有回执」再换算今天：没回执是退出 4，与时刻表读不读得出来无关。
+    # 先判「有没有回执」再换算今天：没回执是退出 4，与时刻表读不读得出来无关。
     if not delivery_log().exists():
         print(
             "delivery: 还没有投递回执（state/delivery.log 不存在）——"
@@ -2177,7 +2177,7 @@ def cmd_delivery_record(args: argparse.Namespace) -> int:
     if args.result not in ("ok", "fail"):
         print(f"delivery-record: --result 只能是 ok / fail，收到 {args.result}", file=sys.stderr)
         return 3
-# at 的偏移必须与 due 同源：--at 没带偏移时按工作区时区解释（#181），
+    # at 的偏移必须与 due 同源：--at 没带偏移时按工作区时区解释（#181），
     # 否则回执落在别的日期/偏移上，delivery 与 due 对不上账。
     # 显式带偏移的 --at 不需要读时刻表：时刻表坏了也必须能记回执，不能因为
     # 一次配置故障把「已经发出去的消息」记成没发。
@@ -5251,6 +5251,7 @@ def fake_time_allowed(cmd: str | None, *, dry_run: bool = False, sync: bool = Fa
     if dry_run:
         return True
     return os.environ.get("RTC_TEST") == "1"
+
 
 def _now_allowed(args: argparse.Namespace) -> bool:
     if getattr(args, "now", None) is None:
