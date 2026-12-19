@@ -8,6 +8,7 @@
 
 ### Added
 
+- 2026-12-07：新增 `rebuild-ics`：从影子账本幂等重建 `calendar/<YYYY>.ics`，清掉没有事件的陈旧年份文件，连跑两次产物字节一致（issue #160）。
 - 2026-12-06：备份改为 **Git 主账本 + 周度 zip 冷备**。`gitarchive` 把 `rules/`、`state/`、`calendar/`、`AGENTS.md`、`tasks.md` 放在仓库根目录，每天 commit 只记录真实变化；旧 `archive/<日期>/` 历史保留但不新增。zip 默认每 7 天一份（`zipEveryDays` 可配，`0` 关闭自动 zip），本地 Git 目录默认 `Hermes_RTC_Backup`。
 - 2026-12-05：`status --context` 输出每轮注入模型上下文的权威时间块（now / 星期 / `planDate` / `planKind` / 是否跨日），账本损坏或缺失时仍作答并显式标注计划不可用；此前重启后模型只能从对话历史推断日期，跨日即错一天（issue #143）。
 - 2026-11-28：`cancel --undo` 支持撤销当天的误取消：按审计流里的取消前快照逐字段恢复今天账本实例，当天有效；跨日 / 无痕迹 / 永久停用窗口拒绝复活，写入走既有 rev 乐观锁（FR-3.4）。
@@ -15,6 +16,9 @@
 
 ### Fixed
 
+- 2026-12-07：事件与时刻表的写路径接通 `calendar/<YYYY>.ics`：`create` / `edit` / `complete` / `cancel`（含 undo）与 `set-time` / `add-window --update` / `disable` / `enable` / `postpone` / `cancel` / `complete` 落账后立即双写，沿用原 `UID` / 别名；此前只有迁移与 export 会碰 `.ics`，新建事件导不出（实测 3 条只出 2 条）（issue #160）。
+- 2026-12-07：`.ics` 导出三处修正：`SUMMARY` 取 `title` 而不是落成 `UID`；`DTSTART` / `DTEND` 带 `TZID` 或换算正确的 UTC `Z`，不再写「墙钟 + Z」（导入手机日历整体偏 8 小时）；周期事件的 VEVENT 只表达定义，不再把当日 `STATUS` / `X-RTC-STATUS` 写进日程（issue #160）。
+- 2026-12-07：`export` 与影子账本逐条对账，漂移时退出 `3` 并逐条列出缺 / 旧条目，不再静默少导；12-05 之前没有 `title` 的 legacy 影子事件由 `rebuild-ics` 从 `.ics` 的 `SUMMARY` 回填，标题为空不再被误判成漂移（issue #160）。
 - 2026-12-08：一次性提醒不再因为 tick 晚半秒而整条漏响：`rtc_once.py` 的 `--window-min` 默认值与下限提到 **5 分钟**（= 一个 `due` tick，显式小于 5 拒绝，退出 `2`）；一次性窗口的结束点统一加 **90 秒宽限**（`one_off_effective_end`，命中 / 过期转 `missed` / `plan` 过期判定三处共用），周期与倒计时窗口判定逐字不变（issue #173）。
 - 2026-12-05：备份清单补上 L2 真相层与审计流：`calendar/**/*.ics`、`state/history.db`（SQLite 一致性快照，含 WAL 已提交事务）、`state/audit.jsonl`、`state/events.json` 现在都会进本地 zip / gitarchive / remote-sync；此前白名单停在旧账本，备份包缺少这些文件。
 - 2026-12-05：安装器默认开启三层：本地多盘 zip、本地 Git 镜像（有第二块盘时，`--no-git` 可关）、`calendar/*.ics` 迁移（`--no-ics` 可关）；老 `backup.json` 重装时自动补 `git` 段但不覆盖用户已有值。Git 无远端时只本地提交，status 显示「git 已提交」。
