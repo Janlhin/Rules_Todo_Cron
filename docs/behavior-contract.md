@@ -145,6 +145,12 @@ tick 之间，`now <= end` 精确比较**必然**失败，窗口永不投递并�
 - **迁移**：`rtc_migrate.py --to-ics` 默认 dry-run；`--apply` 真跑前自动备份（`.ics` 目录、索引、影子账本 + 旧文件快照与哈希 manifest）；写完 `.ics`、重建索引后接着从 `.ics` 重建影子派生视图；重跑幂等（旧 id 命中别名保留原 `UID`，不重生；影子视图事件集合与核心字段不漂移）；`--rollback <备份目录>` 按 manifest 恢复，影子产物一并还原或删除。旧 `routines.json` / `alarms.json` 全程只读，迁移后留在原地，不删不改。
 - **本批边界**：P2 只落地 `.ics` 真相层、索引重建与迁移工具；不改 `plan` / `due` / `ack` 的判定，不做 RRULE 实例展开（P3）、不接 NLU（P4）、不开放 CRUD 命令面（P5）、不做查询筛选与导出命令（P6）。
 
+### 3.4 `due --dry-run`：只读预演（#170）
+
+- `due --dry-run` 把工作区复制到临时影子目录后跑**同一套判定**（开火 / 过期 / `missed` / `covered_by_receipt` / 推迟），真实 `alarms.json`、`history.db`、`audit.jsonl`、心跳与简报块**一字节不写**；stdout 以 `[dry-run]` 前缀说明「本来会开火 / 本来会记为 missed / 本来会收口」。
+- 影子副本不搬判定不读的大块数据：`archive/`（旧版按日期归档的完整快照）、`.git/`、`__pycache__/`、`*.pyc`；`state/backups/` 只保留 `routines.program-last.json`——时刻表被写坏时 `_restore_from_last_backup` 要读它自愈，属判定输入。影子内 `rules/backup.json` 覆写为 `{}`，不沿用外部备份路径或远端。
+- 不带 `--dry-run` 的 `due --now` 仍是可写路径：`rtc_due.py` 从 `RTC_NOW` 注入 `--now`，cron 生产走同一条，**不能改成「有 `--now` 就只读」**。`due --help` 与 `skills/alarm-clock/SKILL.md` 必须警告「会真实写入账本，验证请用 `--dry-run`」。
+
 ## 4. 冲突策略（乐观锁）
 
 写入前读 `rev`，写入时比对，不符即放弃：
