@@ -58,6 +58,7 @@ BACKUP_FILES = (
     "state/metrics.db",
     "state/audit.jsonl",
     "state/events.json",
+    "state/jscalendar.json",
     "AGENTS.md",
     "tasks.md",
 )

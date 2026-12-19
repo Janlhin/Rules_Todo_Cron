@@ -1,0 +1,376 @@
+#!/usr/bin/env python3
+"""#182 P4：JSCalendar 对象运行时账本（事件定义真相）。
+
+三层分工（``docs/time-model.md``）：**JSCalendar 对象是唯一真相**，RFC 9557 只做
+单向展示，ICS(RFC 5545) 只做导出出口。本模块是事件定义在运行时的持久化账本：
+
+- 真相文件：``<workspace>/state/jscalendar.json``，信封里每条都是通过契约校验的
+  RFC 8984 Event 对象；
+- 旧影子账本（``state/events.json``）与旧导出层（``calendar/*.ics``）在迁移后归档到
+  ``state/legacy/``，运行时不再读、不再双写；
+- 执行态（ack / missed / fireCount / 当天窗口）属运行账本与审计，不进事件定义对象，
+  仍留在既有 ``state/alarms.json`` / history.db / audit.jsonl（见 time-model §9）。
+
+边界：纯标准库 + 既有 ``rtc_jscalendar`` 校验层；不在 ``plan`` / ``due`` / ``ack``
+tick 热路径上。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any, cast
+
+import rtc_clock
+import rtc_jscalendar as jsc
+
+JSC_REL = Path("state") / "jscalendar.json"
+LEGACY_DIR_REL = Path("state") / "legacy"
+MANIFEST_REL = LEGACY_DIR_REL / "MANIFEST.json"
+
+__all__ = [
+    "JSC_REL",
+    "LEGACY_DIR_REL",
+    "MANIFEST_REL",
+    "store_path",
+    "legacy_dir",
+    "manifest_path",
+    "empty_envelope",
+    "load_store",
+    "save_store",
+    "all_events",
+    "get_event",
+    "find_uid",
+    "upsert_event",
+    "is_migrated",
+    "legacy_to_jsc",
+    "jsc_to_legacy",
+]
+
+#: 旧账本状态枚举 → JSC status 枚举（RFC 8984：confirmed / cancelled / tentative）。
+_LEGACY_STATUS_TO_JSC: dict[str, str] = {
+    "scheduled": "confirmed",
+    "ringing": "confirmed",
+    "done": "confirmed",
+    "missed": "confirmed",
+    "cancelled": "cancelled",
+}
+
+
+def store_path(workspace: Path) -> Path:
+    return workspace / JSC_REL
+
+
+def legacy_dir(workspace: Path) -> Path:
+    return workspace / LEGACY_DIR_REL
+
+
+def manifest_path(workspace: Path) -> Path:
+    return workspace / MANIFEST_REL
+
+
+def empty_envelope(now: datetime | None = None) -> dict[str, Any]:
+    return {
+        "version": 1,
+        "generatedAt": (now or rtc_clock.now().astimezone()).isoformat(),
+        "events": [],
+        "aliases": {},
+    }
+
+
+def load_store(workspace: Path) -> dict[str, Any]:
+    """读 JSC 账本；缺失 / 损坏 / 形状不对时返回空信封，绝不抛栈给调用方。"""
+    path = store_path(workspace)
+    if not path.exists():
+        return empty_envelope()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return empty_envelope()
+    if not isinstance(raw, dict):
+        return empty_envelope()
+    raw.setdefault("version", 1)
+    raw.setdefault("events", [])
+    raw.setdefault("aliases", {})
+    # 逐条过契约校验；坏对象丢弃并留空信封，不让脏数据进真相层。
+    cleaned: list[dict[str, Any]] = []
+    for ev in raw["events"]:
+        try:
+            jsc.validate_event(ev)
+            cleaned.append(ev)
+        except jsc.JSCalendarError:
+            continue
+    raw["events"] = cleaned
+    return raw
+
+
+def save_store(workspace: Path, envelope: dict[str, Any]) -> None:
+    """原子落盘：临时文件 + fsync + ``os.replace``。只碰自己的真相文件。"""
+    envelope["generatedAt"] = rtc_clock.now().astimezone().isoformat()
+    path = store_path(workspace)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(envelope, ensure_ascii=False, indent=2) + "\n"
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".jsc.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def all_events(envelope: dict[str, Any]) -> list[dict[str, Any]]:
+    return list(envelope.get("events") or [])
+
+
+def get_event(envelope: dict[str, Any], uid: str) -> dict[str, Any] | None:
+    for ev in all_events(envelope):
+        if ev.get("uid") == uid:
+            return ev
+    return None
+
+
+def find_uid(envelope: dict[str, Any], alias: str) -> str | None:
+    hit = (envelope.get("aliases") or {}).get(alias)
+    return str(hit) if hit else None
+
+
+def _event_aliases(ev: dict[str, Any]) -> list[str]:
+    raw = ev.get("x-rtc:aliases")
+    return [str(a) for a in (raw or [])] if isinstance(raw, list) else []
+
+
+def upsert_event(envelope: dict[str, Any], event: dict[str, Any]) -> None:
+    """按 uid 落一条 JSC 对象，并刷新旧身份 → uid 正向别名索引。"""
+    jsc.validate_event(event)
+    events = envelope.setdefault("events", [])
+    uid = str(event["uid"])
+    for i, existing in enumerate(events):
+        if existing.get("uid") == uid:
+            events[i] = event
+            break
+    else:
+        events.append(event)
+    aliases = envelope.setdefault("aliases", {})
+    for alias in _event_aliases(event):
+        aliases[alias] = uid
+
+
+def is_migrated(workspace: Path) -> bool:
+    """已迁移：JSC 真相账本存在，且归档 manifest 在位。"""
+    return store_path(workspace).exists() and manifest_path(workspace).exists()
+
+
+def load_catalog(workspace: Path) -> list[dict[str, Any]]:
+    """目录事件统一读入口：已迁移读 JSC 账本（还原旧字典形状），未迁移回退旧目录。
+
+    迁移后不再读 ``state/events.json`` 与 ``calendar/*.ics`` 旧真相文件。
+    """
+    if is_migrated(workspace):
+        env = load_store(workspace)
+        return [jsc_to_legacy(ev) for ev in all_events(env)]
+    import rtc_events as events
+    import rtc_ics as ics
+
+    if ics.calendar_dir(workspace).exists():
+        return ics.load_all_events(workspace)
+    return events.all_events(events.load_events(workspace))
+
+
+# --------------------------------------------------------------------------- #
+# 旧事件字典 ↔ JSCalendar 对象 边界桥接
+# --------------------------------------------------------------------------- #
+
+
+def _ext(event: dict[str, Any], key: str) -> Any:
+    return event.get(f"x-rtc:{key}")
+
+
+def _aware_wall_to_iso(wall: str, time_zone: str) -> str:
+    """JSC 墙钟 + IANA 时区 → 旧账本口径的带偏移 ISO 时刻。"""
+    from zoneinfo import ZoneInfo
+
+    zone = ZoneInfo(time_zone)
+    dt = datetime.fromisoformat(wall).replace(tzinfo=zone)
+    return dt.isoformat()
+
+
+def _legacy_status_to_jsc(status: str | None) -> str:
+    return _LEGACY_STATUS_TO_JSC.get(str(status or ""), "confirmed")
+
+
+def legacy_to_jsc(legacy: dict[str, Any], *, time_zone: str) -> dict[str, Any]:
+    """把旧 Event 字典（``rtc_events`` 影子账本形状）投影成 JSCalendar 对象。
+
+    只搬运本来就有语义的字段；执行态旧枚举整体保留进 ``x-rtc:status``，不丢。
+    缺字段不补第二份真相。
+    """
+    uid = str(legacy["uid"])
+    start = str(legacy["start"])
+    end = legacy.get("end")
+    title = legacy.get("title") or legacy.get("summary")
+
+    extensions: dict[str, Any] = {}
+    for ext_key, legacy_key in (
+        ("owner", "owner"),
+        ("deadline", "deadline"),
+        ("reminderPolicy", "reminderPolicy"),
+        ("aliases", "aliases"),
+        ("categories", "categories"),
+        ("kind", "kind"),
+        ("rrule", "rrule"),
+        ("expectFires", "expectFires"),
+        ("unknown", "unknown"),
+        ("rev", "rev"),
+        ("source", "source"),
+        ("summary", "summary"),
+        ("createdAt", "createdAt"),
+        ("updatedAt", "updatedAt"),
+        ("dtstamp", "dtstamp"),
+        ("crossYear", "crossYear"),
+        ("tzid", "tzid"),
+    ):
+        value = legacy.get(legacy_key)
+        if value is not None:
+            extensions[f"x-rtc:{ext_key}"] = value
+
+    # 旧状态枚举原样留痕；JSC 状态按映射落标准枚举。
+    extensions["x-rtc:status"] = legacy.get("status") or "scheduled"
+    status_jsc = _legacy_status_to_jsc(legacy.get("status"))
+
+    # end 与 start 同刻视为零时长，不传 end，避免「end 必须晚于 start」误判。
+    end_arg: str | None = None
+    if end and str(end) != start:
+        end_arg = str(end)
+
+    event: dict[str, Any] = cast(
+        "dict[str, Any]",
+        jsc.to_jscalendar(
+            uid=uid,
+            start=start,
+            time_zone=time_zone,
+            end=end_arg,
+            title=str(title) if title else None,
+            extensions=extensions,
+        ),
+    )
+    event["status"] = status_jsc
+
+    # 周期规则：旧 RRULE 字符串能解析就落成 recurrenceRules，原文仍留 x-rtc:rrule。
+    rrule_text = legacy.get("rrule")
+    if isinstance(rrule_text, str) and rrule_text.strip():
+        rule = _rrule_string_to_rule(rrule_text)
+        if rule:
+            event["recurrenceRules"] = [rule]
+
+    description = legacy.get("description")
+    if description:
+        event["description"] = str(description)
+    return event
+
+
+def _rrule_string_to_rule(rrule_text: str) -> dict[str, Any] | None:
+    """复用 ``rtc_rrule`` 解析，落成 RFC 8984 recurrenceRule 对象；失败返回 None。"""
+    import rtc_rrule as rrule
+
+    try:
+        parsed = rrule.parse_rrule(rrule_text)
+    except (ValueError, AttributeError):
+        return None
+    freq_map = {
+        "YEARLY": "yearly",
+        "MONTHLY": "monthly",
+        "WEEKLY": "weekly",
+        "DAILY": "daily",
+        "HOURLY": "hourly",
+        "MINUTELY": "minutely",
+        "SECONDLY": "secondly",
+    }
+    rule: dict[str, Any] = {"frequency": freq_map.get(parsed.freq, "daily")}
+    if parsed.interval != 1:
+        rule["interval"] = parsed.interval
+    if parsed.count is not None:
+        rule["count"] = parsed.count
+    if parsed.until is not None:
+        rule["until"] = parsed.until.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if parsed.byday:
+        rule["byDay"] = [("MO", "TU", "WE", "TH", "FR", "SA", "SU")[spec.weekday] for spec in parsed.byday]
+    if parsed.bymonthday:
+        rule["byMonthDay"] = list(parsed.bymonthday)
+    if parsed.bymonth:
+        rule["byMonth"] = list(parsed.bymonth)
+    return rule
+
+
+def jsc_to_legacy(event: dict[str, Any]) -> dict[str, Any]:
+    """把 JSC 对象还原成旧 Event 字典形状（兼容既有读取 / 导出路径）。"""
+    time_zone = str(event.get("timeZone") or "Etc/UTC")
+    wall = event["start"]
+    start_iso = _aware_wall_to_iso(wall, time_zone)
+
+    duration = event.get("duration") or "PT0S"
+    end_iso = start_iso
+    if duration != "PT0S":
+        span = _duration_to_timedelta(duration)
+        end_dt = datetime.fromisoformat(start_iso) + span
+        end_iso = end_dt.isoformat()
+
+    legacy: dict[str, Any] = {
+        "uid": event["uid"],
+        "kind": _ext(event, "kind") or "once",
+        "start": start_iso,
+        "end": end_iso,
+        "rrule": _ext(event, "rrule"),
+        "owner": _ext(event, "owner") or "self",
+        "deadline": _ext(event, "deadline"),
+        "status": _ext(event, "status") or "scheduled",
+        "reminderPolicy": _ext(event, "reminderPolicy")
+        or {"preRemind": None, "ddlLadder": None, "snooze": None},
+        "aliases": _ext(event, "aliases") or [],
+        "summary": _ext(event, "summary"),
+        "categories": _ext(event, "categories"),
+        "tzid": _ext(event, "tzid") or time_zone,
+        "dtstamp": _ext(event, "dtstamp"),
+        "unknown": _ext(event, "unknown"),
+        "rev": _ext(event, "rev") or 0,
+        "crossYear": _ext(event, "crossYear"),
+        "createdAt": _ext(event, "createdAt") or start_iso,
+        "updatedAt": _ext(event, "updatedAt") or start_iso,
+    }
+    title = event.get("title")
+    if title:
+        legacy["title"] = title
+    description = event.get("description")
+    if description:
+        legacy["description"] = description
+    source = _ext(event, "source")
+    if source:
+        legacy["source"] = source
+    return legacy
+
+
+def _unit(part: str, unit: str) -> int:
+    import re
+
+    match = re.search(rf"(\d+){re.escape(unit)}", part)
+    return int(match.group(1)) if match else 0
+
+
+def _duration_to_timedelta(duration: str) -> timedelta:
+    if not jsc._valid_duration(duration):
+        return timedelta(0)
+    body = duration.lstrip("-")
+    date_part, _, time_part = body.partition("T")
+    return timedelta(
+        days=_unit(date_part, "W") * 7 + _unit(date_part, "D"),
+        hours=_unit(time_part, "H"),
+        minutes=_unit(time_part, "M"),
+        seconds=_unit(time_part, "S"),
+    )

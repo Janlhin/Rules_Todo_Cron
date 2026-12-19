@@ -105,12 +105,21 @@ def _year_of(iso: str) -> int:
     return datetime.fromisoformat(iso).year
 
 
-def rebuild(workspace: Path) -> int:
-    """从零扫描全部 ``.ics`` 重建索引，返回灌入的事件条数。
+def _source_events(workspace: Path) -> list[dict[str, Any]]:
+    """索引灌入/对账的事件来源：已迁移读 JSC 账本，未迁移直扫 ``.ics``。"""
+    import rtc_jscalendar_store as store
 
-    先在一个事务里清空旧表再灌入；旧索引损坏 / 删除都不影响 ``.ics`` 真相。
+    if store.is_migrated(workspace):
+        return store.load_catalog(workspace)
+    return ics.load_all_events(workspace)
+
+
+def rebuild(workspace: Path) -> int:
+    """从零扫描全部事件定义重建索引，返回灌入的事件条数。
+
+    先在一个事务里清空旧表再灌入；旧索引损坏 / 删除都不影响真相层。
     """
-    events = ics.load_all_events(workspace)
+    events = _source_events(workspace)
     con = _connect(workspace)
     try:
         con.execute("BEGIN")
@@ -207,7 +216,7 @@ def find_uid(workspace: Path, alias: str) -> str | None:
 
 def diff_with_source(workspace: Path) -> list[str]:
     """比对索引与直扫 ``.ics``，返回不一致描述列表；空列表 = 逐条一致。"""
-    source = {str(ev["uid"]): ev for ev in ics.load_all_events(workspace)}
+    source = {str(ev["uid"]): ev for ev in _source_events(workspace)}
     indexed = {str(ev["uid"]): ev for ev in all_events(workspace)}
     problems: list[str] = []
 
