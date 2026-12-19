@@ -165,7 +165,7 @@ RFC 5545 ICS 导出保持同一身份与 `SEQUENCE` 口径（#198），RFC 9557 
 
 | 项 | 状态 |
 |---|---|
-| `to_ics` / `from_ics` 双向转换 | **未做**，属 P3；现有 ICS 导出不动（`code/rtc_ics.py`） |
+| `to_ics` / `from_ics` 双向转换 | **已做（P3）**，薄层在 `code/rtc_jscalendar_ics.py`；现有 ICS 导出契约不动（`code/rtc_ics.py`） |
 | 账本全量迁移（`routines.json` / `events.json` / `alarms.json`） | **未做**，属 P4 |
 | 运行时接入（`rtc.py` 子命令改走新模型） | **未做**，随 P4 |
 | 9557 字符串反向解析 | **永不做**（§3） |
