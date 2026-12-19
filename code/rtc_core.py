@@ -5219,17 +5219,30 @@ _NOW_READ_ONLY_CMDS = frozenset(
 )
 
 
-def _now_allowed(args: argparse.Namespace) -> bool:
-    if getattr(args, "now", None) is None:
-        return True
-    cmd = getattr(args, "cmd", None)
-    if cmd == "brief" and getattr(args, "sync", False):
+FAKE_TIME_DENIED_MSG = (
+    "拒绝使用伪造时间：--now 只允许只读查询与预演；写命令会真实改账本，请在隔离环境设置 RTC_TEST=1 后使用"
+)
+
+
+def fake_time_allowed(cmd: str | None, *, dry_run: bool = False, sync: bool = False) -> bool:
+    """带 --now 的命令是否放行：只读白名单 / dry-run / RTC_TEST=1。独立入口共用此判定。"""
+    if cmd == "brief" and sync:
         return os.environ.get("RTC_TEST") == "1"
     if cmd in _NOW_READ_ONLY_CMDS:
         return True
-    if getattr(args, "dry_run", False):
+    if dry_run:
         return True
     return os.environ.get("RTC_TEST") == "1"
+
+
+def _now_allowed(args: argparse.Namespace) -> bool:
+    if getattr(args, "now", None) is None:
+        return True
+    return fake_time_allowed(
+        getattr(args, "cmd", None),
+        dry_run=bool(getattr(args, "dry_run", False)),
+        sync=bool(getattr(args, "sync", False)),
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -5593,11 +5606,7 @@ def main(argv: list[str] | None = None) -> int:
         if getattr(args, "now", None) is not None:
             parse_iso(args.now, UTC)  # Validate syntax before early returns or file writes.
             if not _now_allowed(args):
-                print(
-                    "拒绝使用伪造时间：--now 只允许只读查询与预演；"
-                    "写命令会真实改账本，请在隔离环境设置 RTC_TEST=1 后使用",
-                    file=sys.stderr,
-                )
+                print(FAKE_TIME_DENIED_MSG, file=sys.stderr)
                 return 3
         return cast(int, args.func(args))
     except Validation as e:

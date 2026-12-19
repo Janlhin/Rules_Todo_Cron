@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 import sys
@@ -193,3 +194,41 @@ class TestInvalidNow(RtcCase):
         self.assertNotIn("拒绝使用伪造时间", result.stderr)
         after = {str(p.relative_to(self.ws)): p.read_bytes() for p in self.ws.rglob("*") if p.is_file()}
         self.assertEqual(before, after)
+
+    def test_standalone_wake_entry_rejects_fake_time_without_test_env(self):
+        """独立入口 rtc_wake.py 同样接入 --now 门禁；只有 RTC_TEST=1 才放行写标记。"""
+        repo = Path(__file__).resolve().parents[2]
+        self.cli("plan", now="2026-11-09T06:00:00+08:00")
+        hb = {
+            "attemptAt": "2026-11-09T12:40:00+08:00",
+            "lastOkAt": "2026-11-09T12:40:00+08:00",
+            "at": "2026-11-09T12:40:00+08:00",
+        }
+        (self.ws / "state" / "heartbeat.json").write_text(json.dumps(hb), encoding="utf-8")
+        env = dict(os.environ, PYTHONIOENCODING="utf-8")
+        env.pop("RTC_TEST", None)
+        before = {str(p.relative_to(self.ws)): p.read_bytes() for p in self.ws.rglob("*") if p.is_file()}
+        cmd = [
+            sys.executable,
+            str(repo / "code" / "rtc_wake.py"),
+            "--workspace",
+            str(self.ws),
+            "--now",
+            "2026-11-11T09:00:00+08:00",
+        ]
+        result = subprocess.run(cmd, env=env, capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("拒绝使用伪造时间", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        after = {str(p.relative_to(self.ws)): p.read_bytes() for p in self.ws.rglob("*") if p.is_file()}
+        self.assertEqual(before, after)
+        self.assertFalse((self.ws / "state" / ".wake-material.json").exists())
+
+        # 隔离测试环境放行，停摆素材与标记照常生成
+        result = subprocess.run(
+            cmd, env=dict(env, RTC_TEST="1"), capture_output=True, text=True, encoding="utf-8"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("重启唤醒素材", result.stdout)
+        self.assertTrue((self.ws / "state" / ".wake-material.json").exists())

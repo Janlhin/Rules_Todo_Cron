@@ -189,6 +189,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"rtc_wake: {e}", file=sys.stderr)
         return 3
 
+    if args.now is not None and not core.fake_time_allowed("wake"):
+        print(core.FAKE_TIME_DENIED_MSG, file=sys.stderr)
+        return 3
+
     try:
         for line in build_material(Path(args.workspace), now):
             print(line)

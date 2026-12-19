@@ -335,5 +335,5 @@
 - **背景**：issue #170 的事故——代理用 `--now` 验证提醒，把假时刻写进真实账本，`ack --text` 把测试文本落进 `ackText`，用户当天真实完成时间再也写不回去。owner 2026-12-07 定「`--now` 一律只读」，但 #176 分支实现为「默认拒绝、`RTC_TEST=1` 或 `--allow-fake-time` 放行」，两套口径并存。2026-12-15 owner 裁决：真本子永远锁死，只在隔离测试环境放行。
 - **被采纳**：① 只读白名单按命令面判定，新增只读命令需显式加入；② `brief --sync` 会写 `AGENTS.md`，带 `--now` 同样拒绝；③ `due --dry-run` 已在影子副本运行、不写真账本，放行；④ `RTC_TEST=1` 是测试专用环境变量，不是用户口令——正常运行时不会设置。
 - **被否决**：① `--allow-fake-time` 显式放行——用户一旦传口令就能把假时刻写真账本，等于没锁；② 让测试改用真实时间或全部改 dry-run——675 处写命令用例依赖注入时刻，重写代价大且丢掉写路径的可复现验证；③ 只改文档不动代码——事故仍可复现。
-- **影响**：`code/rtc_core.py`（`_NOW_READ_ONLY_CMDS` + `_now_allowed` + `main` 入口门禁）、`code/rtc.py`（用法头）、`code/tests/` 各文件的测试环境标记 `RTC_TEST=1`（`dict(ENV)` 自动继承；进程内调 `rtc.main` 的两个 postpone 测试类用 `patch.dict`）。
+- **影响**：`code/rtc_core.py`（`_NOW_READ_ONLY_CMDS` + `fake_time_allowed` + `main` 入口门禁）、`code/rtc_wake.py`（独立入口复用 `fake_time_allowed`，写标记前拦截）、`code/rtc.py`（用法头）、`code/tests/` 各文件的测试环境标记 `RTC_TEST=1`（`dict(ENV)` 自动继承；进程内调 `rtc.main` 的两个 postpone 测试类用 `patch.dict`）。
 - **复审条件**：新增带 `--now` 的写命令时确认它默认被拒；新增只读命令若需 `--now` 回溯，加入白名单并补用例；宿主若提供隔离沙箱，再评估是否放宽 `RTC_TEST=1` 以外的放行条件。
