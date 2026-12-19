@@ -145,6 +145,15 @@ tick 之间，`now <= end` 精确比较**必然**失败，窗口永不投递并�
 - **迁移**：`rtc_migrate.py --to-ics` 默认 dry-run；`--apply` 真跑前自动备份（`.ics` 目录、索引、影子账本 + 旧文件快照与哈希 manifest）；写完 `.ics`、重建索引后接着从 `.ics` 重建影子派生视图；重跑幂等（旧 id 命中别名保留原 `UID`，不重生；影子视图事件集合与核心字段不漂移）；`--rollback <备份目录>` 按 manifest 恢复，影子产物一并还原或删除。旧 `routines.json` / `alarms.json` 全程只读，迁移后留在原地，不删不改。
 - **本批边界**：P2 只落地 `.ics` 真相层、索引重建与迁移工具；不改 `plan` / `due` / `ack` 的判定，不做 RRULE 实例展开（P3）、不接 NLU（P4）、不开放 CRUD 命令面（P5）、不做查询筛选与导出命令（P6）。
 
+### 3.3.1 写路径双写与导出对账（#160）
+
+- **双写**：`create` / `edit` / `complete` / `cancel`（含 `--undo`）与窗口级 `set-time` / `add-window --update` / `disable` / `enable` / `postpone` / `cancel` / `complete` 成功落账后，立即把当前视图合并进 `calendar/<YYYY>.ics`（`code/rtc_ics_sync.py`），沿用原 `UID` / 别名，不重生、不换 `UID`。序列化仍走 `rtc_ics.write_events`：临时文件 + `os.replace` + 快照 CAS；失败不留半截 `.ics`。同步失败不回滚已落账的影子账本 / 时刻表，下一次写命令重读后自愈。
+- **标题与摘要**：`SUMMARY` 取值顺序 `title` → `summary` → `UID`，不再把 UUID 写进标题。12-05 之前的影子账本不存标题，标题只存在于 `.ics` 的 `SUMMARY`：`rebuild-ics` 会把 `SUMMARY` 回填进影子 `title`（已有标题一律不动），对账时空影子标题视为 legacy、不算漂移。
+- **时刻与时区写出**：能加载 IANA 时区时写 `DTSTART;TZID=<IANA>` / `DTEND;TZID=<IANA>`；加载不了（如 Windows 缺 `tzdata`）按该事件固定偏移换算成**正确的 UTC `Z`**。**不允许把墙钟直接当 `Z` 写出去**——那是导入手机日历整体偏 8 小时的根因。
+- **周期事件的日程定义**：`kind=recurring` 的 VEVENT 只表达定义，不写当日 `STATUS` / `X-RTC-STATUS`；一次性事件的 `done` / `cancelled` 仍写 `CONFIRMED` / `CANCELLED`（`done` 不写 `COMPLETED`，见 #169）。当日执行状态留在 `alarms.json` / `history`，不污染日程定义。
+- **条数对账与重建**：`list` / `export` 共用一条读路径（`calendar/*.ics` 在就直扫，否则回退影子账本）。`export` 先对账 `uid` 集合、起止瞬时、标题、`kind`、别名；漂移时退出码 `3` + stderr 逐条列出缺失 / 陈旧条目，**不静默少导**。`rebuild-ics` 从影子整份幂等重建，清掉没有事件的陈旧年份文件，连跑两次产物字节一致。
+- **索引一致性**：上述三条写路径后都重建 `state/calendar-index.db`；删掉索引（含 WAL / SHM）后重建，与直扫 `calendar/*.ics` 逐条一致。跨年事件在结束年份文件保留 `X-RTC-CROSS-YEAR` 交叉段，合并查询按 `UID` 去重。
+
 ## 4. 冲突策略（乐观锁）
 
 写入前读 `rev`，写入时比对，不符即放弃：
@@ -364,7 +373,7 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 - 空结果退出 `0`（空数组），不当错误；`--json` 纯 JSON 到 stdout，诊断只走 stderr。
 - `show <uid|旧id>`：先按 uid 命中，未中再查别名表；按**事件定义**返回，不展开 occurrence；找不到退出 `4`、stdout 为空。
 - 性能：筛选在事件定义层做，命中后再展开实例；单次查询实例条数预算 `2000`，超限退出 `4` 并提示收窄范围，不卡死、不静默截断；引擎侧另有 `MAX_OCCURRENCES` / `MAX_SCAN_YEARS` 双硬上限兜底死循环。
-- `export --ics`：序列化 / 折行 / 转义 / 跨年分组全部复用 P2 `rtc_ics.py`，命令层只做路径路由；不给路径整份日历走 stdout，`.ics` 结尾写单文件，其余按目录落 `<YYYY>.ics`；无可导出事件退出 `4`。
+- `export --ics`：序列化 / 折行 / 转义 / 跨年分组全部复用 P2 `rtc_ics.py`，命令层只做路径路由；不给路径整份日历走 stdout，`.ics` 结尾写单文件，其余按目录落 `<YYYY>.ics`；无可导出事件退出 `4`。导出前先与影子账本对账，漂移退出 `3`（见 §3.3.1），`rebuild-ics` 收口。
 - 旧命令面零改动：`status` / `history` / `schedule` / `due` / `rtc_report.py` 在无 `events.json` 的工作区上与 P1 基线逐字节一致（SHA256 diff=0）。
 
 ### 5d.1 与 #112 的筛选语义对齐
@@ -435,6 +444,9 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 | L2 P6 五条旧命令对 P1 基线逐字节一致 | `TestOldCommandsByteIdentical` |
 | L2 P6 `.ics` 导出：按年分组 / 单文件 / stdout / 空结果 rc=4 | `TestExport.test_export_dir_year_files_roundtrip`、`test_export_single_file_holds_all_events`、`test_export_stdout_pure_calendar`、`test_export_empty_workspace_rc4` |
 | L2 P6 导出 CRLF、75 octet 折行与转义读回一致 | `TestExport.test_ics_uses_crlf_and_folds_long_lines` |
+| `.ics` 双写 / SUMMARY 取 title / TZID / 周期语义 / 对账 / rebuild-ics / 索引一致 | `test_ics_write_path.py` `TestEventDoubleWrite`、`TestSummaryOrder`、`TestTimezoneWrite`、`TestRecurringSemantics`、`TestReconcileAndRebuild`、`TestCalindexConsistency` |
+| 窗口级 `complete` 落账后 `.ics` 同步（一次性窗口投影为 cancelled，UID 不变） | `test_ics_write_path.py` `TestWindowDoubleWrite.test_complete_oneoff_window_reflects_cancelled_and_keeps_uid` |
+| legacy 影子无 title：export 不误报漂移、rebuild-ics 回填标题 | `TestLegacyShadowTitles` |
 
 ## 7.1 RRULE 周期规则语义（`code/rtc_rrule.py`）
 
