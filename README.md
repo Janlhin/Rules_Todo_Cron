@@ -97,6 +97,8 @@ python code/rtc.py --workspace {{WORKSPACE_DIR}} simulate --date 2026-11-17 --js
 判定用的是 `plan` 那一套（有效期 / `skipDates` / `disabled` / 日期类型 / `expectFires` 算术校验），
 所以预演结果和真跑逐条一致——写两份逻辑迟早会各说一套。
 
+> 可信时间由外部 NTP 唯一时间源提供（批次轮询、quorum 仲裁、健康退避与缓存语义），见 [`docs/ntp-clock.md`](docs/ntp-clock.md)。
+
 
 ---
 

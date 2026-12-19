@@ -36,6 +36,7 @@ from typing import Any, cast
 from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import rtc_clock  # noqa: E402
 import rtc_core as core  # noqa: E402
 
 
@@ -262,8 +263,17 @@ def export_calendar(workspace: Path) -> str:
         "METHOD:PUBLISH",
         "X-WR-CALNAME:RTC 行程归档",
     ]
-    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    uncalibrated = False
+    try:
+        clock_stamp = rtc_clock.utcnow()
+    except rtc_clock.ClockUnavailable as exc:
+        clock_stamp = rtc_clock.local_now()
+        uncalibrated = True
+        print(f"rtc_ics: ⚠ 未校准：外部 NTP 不可用（{exc}），导出时间戳降级使用本机时钟", file=sys.stderr)
+    stamp = clock_stamp.strftime("%Y%m%dT%H%M%SZ")
     lines.append(f"DTSTAMP:{stamp}")
+    if uncalibrated:
+        lines.append("X-RTC-CLOCK-CALIBRATED:FALSE")
 
     windows = (state or {}).get("windows") or []
     vtz: dict[str, list[str]] = {}
@@ -326,7 +336,11 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     ws = Path(args.workspace)
-    content = export_calendar(ws)
+    try:
+        content = export_calendar(ws)
+    except rtc_clock.ClockUnavailable as exc:
+        print(f"rtc_ics: 拒绝使用本机时间：外部 NTP 不可用（{exc}）", file=sys.stderr)
+        return 3
     if args.output:
         Path(args.output).write_text(content, encoding="utf-8")
         print(f"已导出 {args.output}", file=sys.stderr)
@@ -536,7 +550,7 @@ def _normalize_dtstamp(raw: Any) -> str:
             return dt.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
         except (TypeError, ValueError):
             pass
-    return datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    return rtc_clock.utcnow().strftime("%Y%m%dT%H%M%SZ")
 
 
 def _prop(name: str, value: str, params: dict[str, str] | None = None) -> str:

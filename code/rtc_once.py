@@ -34,11 +34,12 @@ import re
 import shutil
 import subprocess
 import sys
-from datetime import date, datetime, timedelta, timezone, tzinfo
+from datetime import date, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import rtc_clock
 import rtc_core as core
 import rtc_nlu
 
@@ -69,7 +70,7 @@ def seal_routine(ws: Path, routines: Path) -> None:
             "windows": len(
                 (json.loads(routines.read_text(encoding="utf-8")) or {}).get("alarmWindows") or []
             ),
-            "at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "at": rtc_clock.now().astimezone().isoformat(timespec="seconds"),
         }
         seal = ws / "state" / "routine-seal.json"
         seal.parent.mkdir(parents=True, exist_ok=True)
@@ -106,7 +107,7 @@ def _resolve_tz(routine: dict[str, Any]) -> tzinfo:
     return _fixed_offset("+08:00")
 
 
-def main() -> int:
+def _main() -> int:
     ap = argparse.ArgumentParser(description="添加一个一次性提醒（纯确定性，无模型）")
     ap.add_argument("at", help="触发时刻 HH:MM，24 小时制")
     ap.add_argument("label", nargs="?", default="提醒", help="提醒文案")
@@ -154,14 +155,14 @@ def main() -> int:
                 raise ValueError
         except ValueError:
             return fail("时间必须是 24 小时制 HH:MM，例如 11:30")
-        target = date.fromisoformat(args.date) if args.date is not None else datetime.now(tz).date()
+        target = date.fromisoformat(args.date) if args.date is not None else rtc_clock.now(tz).date()
         clock_str = f"{hh:02d}:{mm:02d}"
         date_iso = target.isoformat()
     else:
         # NLU L0/L1 路径：中文短语 → 结构化日期 + 时刻。
         if args.date is not None:
             return fail("自然语言短语与 --date 不能同时指定；日期已包含在短语里")
-        now = datetime.now(tz)
+        now = rtc_clock.now(tz)
         try:
             parsed = rtc_nlu.parse_phrase(args.at, now, tz)
         except rtc_nlu.UnsupportedExpression as exc:
@@ -285,6 +286,14 @@ def main() -> int:
     print(f"已登记：{iso} {start}–{end} 「{args.label}」一次性，id={wid}")
     print("到点由 cron 的 rtc-due 自动投递；此处不会手动触发 due。")
     return 0
+
+
+def main() -> int:
+    try:
+        return _main()
+    except rtc_clock.ClockUnavailable as exc:
+        print(f"rtc_once: 拒绝使用本机时间：外部 NTP 不可用（{exc}）", file=sys.stderr)
+        return 3
 
 
 if __name__ == "__main__":

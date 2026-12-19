@@ -39,6 +39,7 @@
 | T-022 | done | 周期事件 occurrence 展开：当前 `create --when` 只落账 `rrule` + 首个 `start`，`plan` / `due` 尚不展开后续 occurrence（合入 #120） | P3 展开引擎接线：按 RRULE 生成命中槽位，接 plan/due/ack 幂等键；本 lane 不展开、不写 `.ics` | 一条 `FREQ=WEEKLY;BYDAY=WE` 事件在一周内 plan 出对应槽位并可重复响铃；旧五条命令逐字节 diff=0 | 2026-11-28 | 2026-11-29 |
 | T-023 | done | L2 P6：事件 / 旧窗口只读查询（日 / 年 / 区间 / 跨年 / 筛选）与 `.ics` 导出（合入 #122） | `rtc_query.py` + `list` / `show` / `export` 接线 + 筛选 / occurrence 实例展开 / 条数预算；导出复用 P2 `rtc_ics.py`；口径见 D-022 | 按日 / 年 / 区间与跨年两侧用例通过；空结果 rc=0、`--json` 纯 JSON；非法参数 rc=4、stdout 空；导出事件/周期/跨年/特殊字符读回一致；五条旧命令对当前 main 基线 SHA256 diff=0；`pwsh -File scripts/verify.ps1` → 0 | 2026-11-28 | 2026-11-29 |
 | T-024 | blocked | L2 P7：迁移 / 恢复 / 文档 / 全链路集成验收（#116 末段） | 集成验收 PR #125 仍为 draft、未合入；端到验收待 #182 P3（JSCalendar↔ICS 转换）、P4（账本全量替换）落地后收口 | #125 head 门禁与全链路实测以其自身 PR 为准；本仓不提前勾选验收项 | 2026-12-19 | — |
+| T-027 | done | 全仓时间源是 `datetime.now()`：本机比真实时间慢约 11.8s 无人知晓，且 Clash TUN 的 fake-ip 让直连 NTP 全部超时 | 新增 `code/rtc_clock.py`：DoH 拿真 IP + 绑定物理源地址，80 源分区池批次轮询（16/批 × 3 批、8s 预算）、跨区 quorum 按去重真实 IP、60s/300s 缓存、健康退避 30→3600s；36 处 `datetime.now()` 全切 `rtc_clock`，新增 `clock` 子命令与 `--now` 门禁（只读/dry-run 或 `RTC_TEST=1`，无 `--allow-fake-time`），不可用时 exit 3 零写入 | `test_clock.py` + `test_clock_wiring.py` 全绿；`pwsh -File scripts/verify.ps1` → 0 | 2026-12-19 | 2026-12-19 |
 
 ## 待裁决台账
 

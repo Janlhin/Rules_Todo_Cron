@@ -30,9 +30,10 @@ import json
 import sys
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol, TextIO, runtime_checkable
+
+import rtc_clock
 
 # ---------------------------------------------------------------- 默认配置
 
@@ -163,7 +164,7 @@ class DryRunAdapter:
     def send(self, message: str, target: str, *, window: str = "") -> DeliveryResult:
         self._append(
             {
-                "at": datetime.now().astimezone().isoformat(),
+                "at": rtc_clock.now().astimezone().isoformat(),
                 "kind": "outbound",
                 "channel": "dry-run",
                 "target": target,
@@ -181,7 +182,7 @@ class DryRunAdapter:
     def record_inbound(self, message: str, *, sender: str = "") -> dict[str, Any]:
         """本地模拟一条入站消息，用来在 dry-run 下验证 receive 链路。"""
         row = {
-            "at": datetime.now().astimezone().isoformat(),
+            "at": rtc_clock.now().astimezone().isoformat(),
             "kind": "inbound",
             "channel": "dry-run",
             "sender": sender,

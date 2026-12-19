@@ -131,6 +131,8 @@ try {
     }
     New-Item -ItemType Directory -Force -Path $tmp | Out-Null
     $ws = Join-Path $tmp 'ws'
+    $oldRtcTest = $env:RTC_TEST
+    $env:RTC_TEST = '1'
 
     $steps = @(
         @{ name = 'install'; cmd = { & $py (Join-Path $root 'install.py') --workspace $ws --harness-scripts-dir (Join-Path $tmp 'scripts') --harness-skills-dir (Join-Path $tmp 'skills') --timezone Asia/Shanghai --yes } }
@@ -170,6 +172,7 @@ try {
     }
 
     Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    $env:RTC_TEST = $oldRtcTest
 
     exit $fail
 }

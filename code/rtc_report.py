@@ -24,13 +24,14 @@ from __future__ import annotations
 import argparse
 import os
 import sys
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import rtc_brief as brief  # noqa: E402
+import rtc_clock  # noqa: E402
 import rtc_core as core  # noqa: E402
 
 
@@ -120,13 +121,16 @@ def main(argv: list[str] | None = None) -> int:
             tz = core.resolve_tz(routine)
             # RTC_NOW 与 plan / due 同一个解析口径：带偏移就照它，不带就按工作区时区解释。
             raw_now = os.environ.get("RTC_NOW")
-            now = core.parse_iso(raw_now, tz) if raw_now else datetime.now(tz)
+            now = core.parse_iso(raw_now, tz) if raw_now else rtc_clock.now(tz)
             day = now.date()
     except ValueError:
         print(f"rtc_report: 日期看不懂：{args.date}（要 YYYY-MM-DD）", file=sys.stderr)
         return 3
     except core.Validation as e:
         print(f"rtc_report: {e}", file=sys.stderr)
+        return 3
+    except rtc_clock.ClockUnavailable as e:
+        print(f"rtc_report: 拒绝使用本机时间：外部 NTP 不可用（{e}）", file=sys.stderr)
         return 3
 
     try:

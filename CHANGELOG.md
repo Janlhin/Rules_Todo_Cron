@@ -9,6 +9,7 @@
 ### Added
 
 - 2026-12-19：`due --dry-run` 只读预演契约补档：在临时影子副本上跑完整判定（开火 / 过期 / missed / 回执豁免 / 推迟），真实 `alarms.json`、`history.db`、`audit.jsonl`、心跳与简报块一字节不写，stdout 用 `[dry-run]` 说明「本来会写什么」；`due --help` 与 alarm-clock 技能文档明确警告不带 `--dry-run` 的 `due --now` 会真实写账本（issue #170）。
+- 2026-12-19：时间源收敛为**外部 NTP 唯一可信**：新增 `code/rtc_clock.py`（DoH 现查真实 IP 并绑定物理源地址绕开 Clash TUN fake-ip；80 源、7 分区池，16 源/批最多 3 批，凑够 quorum 即停；同 IP 多域名只算一个样本，需 ≥3 个不同真实 IP 且 ≥3 个 region；60s 缓存 / 300s 兜底；健康文件退避 30→3600s 且永不永久拉黑；启动漂移识别）。全仓 36 处 `datetime.now()` 改用 `rtc_clock`，新增 `clock` 子命令（缺省只读缓存 / `--json` / `--refresh` / `--all`），`now` 与 `status` 展示时钟来源、offset 与健康计数；`--now` 仅只读查询 / dry-run 或 `RTC_TEST=1` 放行（无 `--allow-fake-time`）；拿不到可信外部时间退出 `3` 且零写入（失败关闭）。
 - 2026-12-07：新增 `rebuild-ics`：从影子账本幂等重建 `calendar/<YYYY>.ics`，清掉没有事件的陈旧年份文件，连跑两次产物字节一致（issue #160）。
 - 2026-12-06：备份改为 **Git 主账本 + 周度 zip 冷备**。`gitarchive` 把 `rules/`、`state/`、`calendar/`、`AGENTS.md`、`tasks.md` 放在仓库根目录，每天 commit 只记录真实变化；旧 `archive/<日期>/` 历史保留但不新增。zip 默认每 7 天一份（`zipEveryDays` 可配，`0` 关闭自动 zip），本地 Git 目录默认 `Hermes_RTC_Backup`。
 - 2026-12-05：`status --context` 输出每轮注入模型上下文的权威时间块（now / 星期 / `planDate` / `planKind` / 是否跨日），账本损坏或缺失时仍作答并显式标注计划不可用；此前重启后模型只能从对话历史推断日期，跨日即错一天（issue #143）。

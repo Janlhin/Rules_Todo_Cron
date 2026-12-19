@@ -66,6 +66,7 @@ __all__ = [
     "dispatch",
 ]
 
+import rtc_clock
 import rtc_core
 
 # 三态；取值稳定，别在文档/测试里写死中文再做比较。
@@ -321,7 +322,7 @@ def dispatch(
     cfg = config or GatewayConfig()
     registry: Mapping[str, Adapter] = {**DEFAULT_ADAPTERS, **(adapters or {})}
     receipt_index: Mapping[tuple[str, str], str] = dict(receipts or {})
-    when = at or datetime.now(rtc_core._fixed_offset(rtc_core.DEFAULT_OFFSET))
+    when = at or rtc_clock.now(rtc_core._fixed_offset(rtc_core.DEFAULT_OFFSET))
 
     results = [
         _send_one(message, window, channel, ROLE_PRIMARY, cfg, registry, receipt_index, when)

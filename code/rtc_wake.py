@@ -30,6 +30,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import rtc_brief as brief  # noqa: E402
+import rtc_clock  # noqa: E402
 import rtc_core as core  # noqa: E402
 import rtc_history as hist  # noqa: E402
 import rtc_recovery as recovery  # noqa: E402
@@ -181,17 +182,22 @@ def main(argv: list[str] | None = None) -> int:
     try:
         routine = core.load_routine(read_only=True)
         tz = core.resolve_tz(routine)
-        now = core.parse_iso(args.now, tz) if args.now else datetime.now(tz)
+        now = core.parse_iso(args.now, tz) if args.now else rtc_clock.now(tz)
     except ValueError:
         print(f"rtc_wake: 时刻看不懂：{args.now}（要 ISO 8601）", file=sys.stderr)
         return 3
     except core.Validation as e:
         print(f"rtc_wake: {e}", file=sys.stderr)
         return 3
+    except rtc_clock.ClockUnavailable as e:
+        print(f"rtc_wake: 拒绝使用本机时间：外部 NTP 不可用（{e}）", file=sys.stderr)
+        return 3
 
     if args.now is not None and not core.fake_time_allowed("wake"):
         print(core.FAKE_TIME_DENIED_MSG, file=sys.stderr)
         return 3
+    if args.now is not None:
+        rtc_clock.set_test_now(args.now, force=True)
 
     try:
         for line in build_material(Path(args.workspace), now):

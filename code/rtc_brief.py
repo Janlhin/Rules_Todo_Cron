@@ -11,6 +11,7 @@ from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 
+import rtc_clock
 import rtc_core as core
 import rtc_history as history
 
@@ -595,14 +596,19 @@ def now_context(args: argparse.Namespace) -> int:
     today = now.date().isoformat()
     stale = bool(plan_date) and plan_date != today
     kind = core.plan_kind(now.date(), routine)
-    head = " · ".join(
-        [
-            f"[RTC 时间] {now.isoformat()} 周{_WEEKDAY_CN[now.weekday()]}",
-            f"planDate={plan_date or '无账本'}{'（已过期）' if stale else ''}",
-            f"planKind={kind}",
-            f"时区 {core.zone_badge(routine, now)}",
-        ]
-    )
+    head_parts = [
+        f"[RTC 时间] {now.isoformat()} 周{_WEEKDAY_CN[now.weekday()]}",
+        f"planDate={plan_date or '无账本'}{'（已过期）' if stale else ''}",
+        f"planKind={kind}",
+        f"时区 {core.zone_badge(routine, now)}",
+    ]
+    clock_info = _clock_info()
+    if clock_info.get("source"):
+        clock_seg = f"时钟 {clock_info['source']}"
+        if clock_info.get("offset") is not None:
+            clock_seg += f" offset {clock_info['offset']}"
+        head_parts.append(clock_seg)
+    head = " · ".join(head_parts)
     print(head)
     if stale:
         print(
@@ -638,16 +644,26 @@ def _zone_lines(routine: dict[str, Any], badge: str) -> None:
 def cmd_status(args: argparse.Namespace) -> int:
     if getattr(args, "context", False):
         return now_context(args)
+    clock_info = _clock_info()
     routine = core.load_routine()
     state = core.load_state()
     rtc_now = rtc_now_warning()
-    now = core.now_for(routine)
+    degraded = False
+    try:
+        now = core.now_for(routine)
+    except rtc_clock.ClockUnavailable:
+        now = rtc_clock.local_now(core.resolve_tz(routine))
+        clock_info = {"source": "local-clock", "calibrated": False}
+        degraded = True
     badge = core.zone_badge(routine, now)
+    if degraded:
+        print("  ⚠ 未校准：外部 NTP 不可用，已降级使用本机时钟", file=sys.stderr)
     if not state:
         _zone_lines(routine, badge)
         print("尚无计划。先跑：python rtc.py plan")
         if rtc_now:
             print(f"  ⚠ {rtc_now}")
+        print("  " + _clock_line(clock_info))
         return 0
     rows = []
     for w in state["windows"]:
@@ -676,7 +692,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     stuck = core.pending_intents(state, now.date().isoformat())
     stuck_ids = [it["window"] for it in stuck]
     if args.json:
-        # 告警只在 RTC_NOW 真存在时出现；时区字段始终随状态一起给出。
+# 告警只在 RTC_NOW 真存在时出现；时区字段始终随状态一起给出。
         payload = {
             "planDate": state["planDate"],
             "ledger_date": ledger_date,
@@ -691,6 +707,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             "timezone": core.zone_label(routine),
             "timezone_badge": badge,
             "tzdata": core.tzdata_version(),
+            "clock": clock_info,
             "windows": rows,
         }
         if rtc_now:
@@ -701,6 +718,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     _zone_lines(routine, badge)
     if rtc_now:
         print(f"  ⚠ {rtc_now}")
+    print("  " + _clock_line(clock_info))
     if ledger_stale:
         print(f"  ⚠ 账本是 {ledger_date} 的、不是今天——今天不会响；先跑一次 plan")
     if missing:
@@ -749,6 +767,42 @@ def cmd_status(args: argparse.Namespace) -> int:
 _KIND_CN = {"workday": "工作日", "weekend": "周末", "holiday": "节假日 / 调休"}
 
 
+def _clock_info() -> dict[str, Any]:
+    """读外部时钟状态；时钟层异常时返回空 dict，绝不拖累时间作答。
+
+    健康计数（ok / fail / backoff）由时钟池批次回填；时钟层可能放在顶层，
+    也可能包在嵌套 ``health`` 字典里，这里两种形状都归一成顶层，缺省不展示。
+    """
+    try:
+        info = rtc_clock.state_info()
+    except Exception:
+        return {}
+    if not isinstance(info, dict):
+        return {}
+    info = dict(info)
+    info.setdefault("calibrated", True)
+    health = info.get("health")
+    if isinstance(health, dict):
+        for key in ("ok", "fail", "backoff"):
+            if info.get(key) is None and health.get(key) is not None:
+                info[key] = health[key]
+    return info
+
+
+def _clock_line(info: dict[str, Any]) -> str:
+    """文本态一行时钟信息：来源 + offset，有健康计数再带上。字段顺序固定可断言。"""
+    source = info.get("source") or "unknown"
+    parts = [f"时钟  {source}"]
+    if info.get("offset") is not None:
+        parts.append(f"offset {info['offset']}")
+    for key in ("ok", "fail", "backoff"):
+        if info.get(key) is not None:
+            parts.append(f"{key}={info[key]}")
+    if info.get("calibrated") is False:
+        parts.append("未校准")
+    return " · ".join(parts)
+
+
 def _next_pending(state: dict[str, Any] | None, now: datetime, tz: Any) -> dict[str, Any] | None:
     """账本里最近一个还没到点、也没被取消/暂停的窗口。"""
     if not state:
@@ -793,6 +847,7 @@ def cmd_now(args: argparse.Namespace) -> int:
     routine, tz, now, warnings = core.effective_now(args.now)
     day = now.date()
     kind = core.plan_kind(day, routine)
+    degraded = any("未校准" in w for w in warnings)
     # 账本坏掉也要能回答「现在几点」：时间不依赖业务文件可用性。
     # 但要显式标注计划不可用，并原样保留损坏文件——绝不静默当成「今天没排计划」。
     plan_available = True
@@ -812,6 +867,9 @@ def cmd_now(args: argparse.Namespace) -> int:
         "utcOffset": core.utc_offset_text(now),
         "badge": badge,
     }
+    clock_info = _clock_info()
+    if degraded:
+        clock_info = {"source": "local-clock", "calibrated": False}
     payload = {
         "now": now.isoformat(),
         "date": day.isoformat(),
@@ -819,7 +877,8 @@ def cmd_now(args: argparse.Namespace) -> int:
         "weekday": "周" + "一二三四五六日"[day.weekday()],
         "dateKind": kind,
         "timezone": tz_info,
-        "tzdata": core.tzdata_version(),
+"tzdata": core.tzdata_version(),
+        "clock": clock_info,
         "workspace": str(core.WORKSPACE),
         "plan": {
             "available": plan_available,
@@ -834,6 +893,7 @@ def cmd_now(args: argparse.Namespace) -> int:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
     print(f"{day.isoformat()} {payload['time']} {tz_info['utcOffset']}  {payload['weekday']}")
+    print(_clock_line(clock_info))
     print(f"时区  {badge} · {core.zone_how(tz)}")
     print(f"tzdata  {core.tzdata_label()}")
     print(f"工作区  {core.WORKSPACE}")

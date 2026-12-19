@@ -22,8 +22,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "code"))
@@ -32,6 +33,10 @@ import rtc  # noqa: E402  (回滚竞态测试直接调 cmd_postpone)
 RTC = REPO / "code" / "rtc.py"
 SCHEMA = REPO / "contract" / "routine.schema.json"
 ENV = dict(os.environ, PYTHONIOENCODING="utf-8", RTC_TEST="1")
+
+# 时钟层在 state/ 落的基础设施文件（NTP 缓存 / 健康台账），不算业务账本；
+# 只读命令的「不写盘」断言比对时要把它们剔除。
+_CLOCK_STATE_FILES = {"ntp-cache.json", "ntp-health.json"}
 
 try:
     import jsonschema  # noqa: F401
@@ -3569,7 +3574,8 @@ class TestBrief(RtcCase):
         mark = json.loads((self.ws / "state" / ".backup-last.json").read_text(encoding="utf-8"))
         self.assertEqual(mark["written"], 1, mark)
         self.assertIsNone(mark["git"], mark)
-        self.assertEqual(date.today().isoformat(), mark["date"], mark)
+        # 备份记账按时刻表时区（Asia/Shanghai）取“今天”，不再跟宿主机/UTC 日期。
+        self.assertEqual(datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat(), mark["date"], mark)
         rc, out, err = self.cli("status")
         self.assertEqual(rc, 0, err)
         self.assertIn("本地 1 处 · git 未跑", out, out)
@@ -3689,6 +3695,8 @@ class TestSimulate(RtcCase):
         rc, out, err = self.cli("simulate", "--date", "2026-11-18")
         self.assertEqual(rc, 0, err)
         after = {p.name: p.stat().st_mtime_ns for p in (self.ws / "state").iterdir()}
+        before = {k: v for k, v in before.items() if k not in _CLOCK_STATE_FILES}
+        after = {k: v for k, v in after.items() if k not in _CLOCK_STATE_FILES}
         self.assertEqual(before, after, "--simulate 动了 state/")
 
     def test_works_without_any_state(self):
@@ -3698,7 +3706,13 @@ class TestSimulate(RtcCase):
         shutil.rmtree(state_dir)
         rc, out, err = self.cli("simulate", "--date", "2026-11-17")
         self.assertEqual(rc, 0, err)
-        self.assertFalse(state_dir.exists(), "simulate 建了 state 目录")
+        # 只读命令不得建业务账本；state/ 里最多允许时钟层的缓存与健康台账。
+        leftover = (
+            [p.name for p in state_dir.iterdir() if p.name not in _CLOCK_STATE_FILES]
+            if state_dir.exists()
+            else []
+        )
+        self.assertEqual(leftover, [], "simulate 建了业务状态文件")
 
 
 class TestWeeklyReport(RtcCase):
@@ -4947,7 +4961,7 @@ class TestBackup(RtcCase):
             rc, out, err = self.cli("backup", "--to", str(target))
             self.assertEqual(rc, 0, err)
             names = sorted(p.name for p in target.glob("Hermes_RTC_Backup-*.zip"))
-            today = datetime.now().astimezone().strftime("%Y%m%d")
+            today = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y%m%d")
             self.assertEqual(names, [f"Hermes_RTC_Backup-{today}.zip"], out)
         finally:
             shutil.rmtree(target, ignore_errors=True)

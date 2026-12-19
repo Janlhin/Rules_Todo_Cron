@@ -1,0 +1,341 @@
+{
+  "version": 1,
+  "sourceAddress": "auto",
+  "probeBatchSize": 16,
+  "maxBatches": 3,
+  "limits": {
+    "cacheTtlSec": 60,
+    "maxStaleSec": 300,
+    "maxSpreadSec": 1.0,
+    "minQuorum": 3,
+    "minRegions": 3,
+    "perSourceTimeoutSec": 2.0,
+    "perSourceRetries": 2,
+    "perSourceBudgetSec": 4.0,
+    "totalBudgetSec": 8.0,
+    "maxIpsPerHost": 3,
+    "restartDriftSec": 60.0
+  },
+  "sources": [
+    {
+      "host": "ntp.aliyun.com",
+      "region": "mainland"
+    },
+    {
+      "host": "ntp1.aliyun.com",
+      "region": "mainland"
+    },
+    {
+      "host": "ntp2.aliyun.com",
+      "region": "mainland"
+    },
+    {
+      "host": "ntp3.aliyun.com",
+      "region": "mainland"
+    },
+    {
+      "host": "ntp4.aliyun.com",
+      "region": "mainland"
+    },
+    {
+      "host": "ntp5.aliyun.com",
+      "region": "mainland"
+    },
+    {
+      "host": "ntp6.aliyun.com",
+      "region": "mainland"
+    },
+    {
+      "host": "ntp7.aliyun.com",
+      "region": "mainland"
+    },
+    {
+      "host": "ntp.tencent.com",
+      "region": "mainland"
+    },
+    {
+      "host": "ntp.bupt.edu.cn",
+      "region": "mainland"
+    },
+    {
+      "host": "ntp.sjtu.edu.cn",
+      "region": "mainland"
+    },
+    {
+      "host": "cn.pool.ntp.org",
+      "region": "mainland"
+    },
+    {
+      "host": "0.cn.pool.ntp.org",
+      "region": "mainland"
+    },
+    {
+      "host": "1.cn.pool.ntp.org",
+      "region": "mainland"
+    },
+    {
+      "host": "2.cn.pool.ntp.org",
+      "region": "mainland"
+    },
+    {
+      "host": "3.cn.pool.ntp.org",
+      "region": "mainland"
+    },
+    {
+      "host": "ntp.cnnic.cn",
+      "region": "mainland"
+    },
+    {
+      "host": "hk.pool.ntp.org",
+      "region": "hongkong"
+    },
+    {
+      "host": "0.hk.pool.ntp.org",
+      "region": "hongkong"
+    },
+    {
+      "host": "1.hk.pool.ntp.org",
+      "region": "hongkong"
+    },
+    {
+      "host": "2.hk.pool.ntp.org",
+      "region": "hongkong"
+    },
+    {
+      "host": "3.hk.pool.ntp.org",
+      "region": "hongkong"
+    },
+    {
+      "host": "stdtime.gov.hk",
+      "region": "hongkong"
+    },
+    {
+      "host": "time.hko.hk",
+      "region": "hongkong"
+    },
+    {
+      "host": "tw.pool.ntp.org",
+      "region": "taiwan"
+    },
+    {
+      "host": "0.tw.pool.ntp.org",
+      "region": "taiwan"
+    },
+    {
+      "host": "1.tw.pool.ntp.org",
+      "region": "taiwan"
+    },
+    {
+      "host": "2.tw.pool.ntp.org",
+      "region": "taiwan"
+    },
+    {
+      "host": "3.tw.pool.ntp.org",
+      "region": "taiwan"
+    },
+    {
+      "host": "time.stdtime.gov.tw",
+      "region": "taiwan"
+    },
+    {
+      "host": "ntp.ntu.edu.tw",
+      "region": "taiwan"
+    },
+    {
+      "host": "time.smg.gov.mo",
+      "region": "macau"
+    },
+    {
+      "host": "uk.pool.ntp.org",
+      "region": "europe"
+    },
+    {
+      "host": "0.uk.pool.ntp.org",
+      "region": "europe"
+    },
+    {
+      "host": "1.uk.pool.ntp.org",
+      "region": "europe"
+    },
+    {
+      "host": "2.uk.pool.ntp.org",
+      "region": "europe"
+    },
+    {
+      "host": "3.uk.pool.ntp.org",
+      "region": "europe"
+    },
+    {
+      "host": "de.pool.ntp.org",
+      "region": "europe"
+    },
+    {
+      "host": "0.de.pool.ntp.org",
+      "region": "europe"
+    },
+    {
+      "host": "1.de.pool.ntp.org",
+      "region": "europe"
+    },
+    {
+      "host": "2.de.pool.ntp.org",
+      "region": "europe"
+    },
+    {
+      "host": "3.de.pool.ntp.org",
+      "region": "europe"
+    },
+    {
+      "host": "fr.pool.ntp.org",
+      "region": "europe"
+    },
+    {
+      "host": "0.fr.pool.ntp.org",
+      "region": "europe"
+    },
+    {
+      "host": "nl.pool.ntp.org",
+      "region": "europe"
+    },
+    {
+      "host": "0.nl.pool.ntp.org",
+      "region": "europe"
+    },
+    {
+      "host": "ch.pool.ntp.org",
+      "region": "europe"
+    },
+    {
+      "host": "0.ch.pool.ntp.org",
+      "region": "europe"
+    },
+    {
+      "host": "se.pool.ntp.org",
+      "region": "europe"
+    },
+    {
+      "host": "no.pool.ntp.org",
+      "region": "europe"
+    },
+    {
+      "host": "fi.pool.ntp.org",
+      "region": "europe"
+    },
+    {
+      "host": "es.pool.ntp.org",
+      "region": "europe"
+    },
+    {
+      "host": "it.pool.ntp.org",
+      "region": "europe"
+    },
+    {
+      "host": "ptbtime1.ptb.de",
+      "region": "europe"
+    },
+    {
+      "host": "ptbtime2.ptb.de",
+      "region": "europe"
+    },
+    {
+      "host": "ptbtime3.ptb.de",
+      "region": "europe"
+    },
+    {
+      "host": "time.cloudflare.com",
+      "region": "europe"
+    },
+    {
+      "host": "time.google.com",
+      "region": "europe"
+    },
+    {
+      "host": "ntp.ubuntu.com",
+      "region": "europe"
+    },
+    {
+      "host": "0.us.pool.ntp.org",
+      "region": "americas"
+    },
+    {
+      "host": "1.us.pool.ntp.org",
+      "region": "americas"
+    },
+    {
+      "host": "2.us.pool.ntp.org",
+      "region": "americas"
+    },
+    {
+      "host": "3.us.pool.ntp.org",
+      "region": "americas"
+    },
+    {
+      "host": "ca.pool.ntp.org",
+      "region": "americas"
+    },
+    {
+      "host": "0.ca.pool.ntp.org",
+      "region": "americas"
+    },
+    {
+      "host": "mx.pool.ntp.org",
+      "region": "americas"
+    },
+    {
+      "host": "br.pool.ntp.org",
+      "region": "americas"
+    },
+    {
+      "host": "ar.pool.ntp.org",
+      "region": "americas"
+    },
+    {
+      "host": "cl.pool.ntp.org",
+      "region": "americas"
+    },
+    {
+      "host": "time.nist.gov",
+      "region": "americas"
+    },
+    {
+      "host": "time-a.nist.gov",
+      "region": "americas"
+    },
+    {
+      "host": "time-b.nist.gov",
+      "region": "americas"
+    },
+    {
+      "host": "time-c.nist.gov",
+      "region": "americas"
+    },
+    {
+      "host": "time-d.nist.gov",
+      "region": "americas"
+    },
+    {
+      "host": "time.apple.com",
+      "region": "americas"
+    },
+    {
+      "host": "au.pool.ntp.org",
+      "region": "asia-oceania"
+    },
+    {
+      "host": "nz.pool.ntp.org",
+      "region": "asia-oceania"
+    },
+    {
+      "host": "sg.pool.ntp.org",
+      "region": "asia-oceania"
+    },
+    {
+      "host": "jp.pool.ntp.org",
+      "region": "asia-oceania"
+    },
+    {
+      "host": "kr.pool.ntp.org",
+      "region": "asia-oceania"
+    }
+  ]
+}

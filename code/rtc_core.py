@@ -39,6 +39,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import rtc_archive as archive
 import rtc_audit as audit
 import rtc_brief as brief
+import rtc_clock
 import rtc_event_cmd as event_cmd
 import rtc_history as hist
 import rtc_ics as ics
@@ -167,7 +168,7 @@ def resolve_tz(routine: dict[str, Any]) -> tzinfo:
 
 
 def now_for(routine: dict[str, Any]) -> datetime:
-    return datetime.now(resolve_tz(routine))
+    return rtc_clock.now(resolve_tz(routine))
 
 
 def _fallback_routine() -> dict[str, Any]:
@@ -216,7 +217,12 @@ def effective_now(now_override: str | None = None) -> tuple[dict[str, Any], tzin
             "如果作息设置了其他时区，此处的日期和时间可能与之不同"
         )
     tz = resolve_tz(routine)
-    now = parse_iso(now_override, tz) if now_override is not None else datetime.now(tz)
+    if now_override is not None:
+        now = parse_iso(now_override, tz)
+    else:
+        now, calibrated = rtc_clock.now_read(tz)
+        if not calibrated:
+            warnings.append(f"未校准：外部 NTP 不可用，已降级使用本机时钟 {now.isoformat()}")
     return routine, tz, now, warnings
 
 
@@ -301,6 +307,7 @@ def set_workspace(path: Path) -> None:
     ROUTINE = WORKSPACE / "rules" / "routines.json"
     DB = WORKSPACE / "state" / "metrics.db"
     SCHEDULE_DIR = WORKSPACE / "state" / "schedule"
+    rtc_clock.set_workspace(path)
 
 
 def load_json(path: Path) -> Any:
@@ -809,7 +816,7 @@ def _restore_from_last_backup() -> str | None:
     try:
         bdir.mkdir(parents=True, exist_ok=True)
         if ROUTINE.exists():
-            stamp = datetime.now().astimezone().strftime("%Y%m%d-%H%M%S")
+            stamp = rtc_clock.now().astimezone().strftime("%Y%m%d-%H%M%S")
             bad = bdir / f"routines.corrupt-{stamp}.json"
             shutil.copyfile(ROUTINE, bad)
     except OSError:
@@ -2145,7 +2152,7 @@ def delivery_summary(day: str) -> dict[str, Any]:
 
 
 def cmd_delivery(args: argparse.Namespace) -> int:
-    # 先判「有没有回执」再换算今天：没回执是退出 4，与时刻表读不读得出来无关。
+# 先判「有没有回执」再换算今天：没回执是退出 4，与时刻表读不读得出来无关。
     if not delivery_log().exists():
         print(
             "delivery: 还没有投递回执（state/delivery.log 不存在）——"
@@ -2170,7 +2177,7 @@ def cmd_delivery_record(args: argparse.Namespace) -> int:
     if args.result not in ("ok", "fail"):
         print(f"delivery-record: --result 只能是 ok / fail，收到 {args.result}", file=sys.stderr)
         return 3
-    # at 的偏移必须与 due 同源：--at 没带偏移时按工作区时区解释（#181），
+# at 的偏移必须与 due 同源：--at 没带偏移时按工作区时区解释（#181），
     # 否则回执落在别的日期/偏移上，delivery 与 due 对不上账。
     # 显式带偏移的 --at 不需要读时刻表：时刻表坏了也必须能记回执，不能因为
     # 一次配置故障把「已经发出去的消息」记成没发。
@@ -2770,7 +2777,15 @@ def _cmd_due(args: argparse.Namespace) -> int:
     for line in take_notices():
         print(line)
     tz = resolve_tz(routine)
-    now = parse_iso(args.now, tz) if args.now else now_for(routine)
+    if args.now:
+        now = parse_iso(args.now, tz)
+    elif dry_run:
+        # 只读预演可降级：NTP 不可用时用本机时钟，但必须显式标注「未校准」。
+        now, calibrated = rtc_clock.now_read(tz)
+        if not calibrated:
+            print("[dry-run] ⚠ 未校准：外部 NTP 不可用，已降级使用本机时钟")
+    else:
+        now = now_for(routine)
     pre_state = deepcopy(load_state()) if dry_run else None
     # 先记下「本次刷新之前」的心跳：自检要看的是上一次到底有没有判完，
     # 不能拿自己刚写的 attemptAt 冒充证据。
@@ -4102,7 +4117,7 @@ def seal_routine(digest: str | None = None) -> None:
         data = {
             "digest": digest or file_digest(ROUTINE),
             "windows": len((load_json(ROUTINE) or {}).get("alarmWindows") or []),
-            "at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "at": rtc_clock.now().astimezone().isoformat(timespec="seconds"),
         }
         p = seal_path()
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -4136,7 +4151,7 @@ def audit_routine(routine: dict[str, Any]) -> list[str]:
     try:
         bdir = WORKSPACE / "state" / BACKUP_DIR
         bdir.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now().astimezone().strftime("%Y%m%d-%H%M%S")
+        stamp = rtc_clock.now().astimezone().strftime("%Y%m%d-%H%M%S")
         backup = bdir / f"routines.handedit-{stamp}.json"
         shutil.copyfile(ROUTINE, backup)
     except OSError:
@@ -5198,7 +5213,7 @@ def _today_for_tasks() -> date:
     try:
         return now_for(load_routine()).date()
     except (Validation, OSError, ValueError, TypeError):
-        return date.today()
+        return rtc_clock.now().astimezone().date()
 
 
 # --now 是测试 / 回溯参数：只读查询与 dry-run 预演放行，写命令默认拒绝。
@@ -5236,7 +5251,6 @@ def fake_time_allowed(cmd: str | None, *, dry_run: bool = False, sync: bool = Fa
     if dry_run:
         return True
     return os.environ.get("RTC_TEST") == "1"
-
 
 def _now_allowed(args: argparse.Namespace) -> bool:
     if getattr(args, "now", None) is None:
@@ -5594,6 +5608,20 @@ def main(argv: list[str] | None = None) -> int:
     sno.add_argument("--json", action="store_true")
     sno.set_defaults(func=brief.cmd_now)
 
+    sck = sub.add_parser("clock", help="外部 NTP 时钟状态：来源 / 偏移 / 批次健康统计")
+    sck.add_argument("--json", action="store_true")
+    sck.add_argument(
+        "--refresh",
+        action="store_true",
+        help="批次轮询刷新时钟缓存（默认只读缓存 / 按需校对）",
+    )
+    sck.add_argument(
+        "--all",
+        action="store_true",
+        help="全量探测全部时钟源（纯诊断，慢）",
+    )
+    sck.set_defaults(func=rtc_clock.cmd_clock)
+
     sl = sub.add_parser("list", help="L2 行程本查询：事件 + 旧窗口（只读）")
     sl.add_argument("--date", help="YYYY-MM-DD，查这一天")
     sl.add_argument("--year", help="YYYY，查这一年 1/1–12/31")
@@ -5656,15 +5684,18 @@ def main(argv: list[str] | None = None) -> int:
     sr.set_defaults(func=remote_sync.cmd_remote_sync)
 
     args = p.parse_args(argv)
-    if args.workspace:
-        set_workspace(Path(args.workspace))
-
     try:
+        if args.workspace:
+            set_workspace(Path(args.workspace))
+        else:
+            # 时钟的缓存/健康文件必须跟着 core 的工作区走，不能落在进程 cwd。
+            set_workspace(WORKSPACE)
         if getattr(args, "now", None) is not None:
             parse_iso(args.now, UTC)  # Validate syntax before early returns or file writes.
             if not _now_allowed(args):
                 print(FAKE_TIME_DENIED_MSG, file=sys.stderr)
                 return 3
+            rtc_clock.set_test_now(args.now, force=True)
         rc = cast(int, args.func(args))
         if rc == 0 and not getattr(args, "dry_run", False):
             _sync_routine_truth_if_writer(args.func, args)
@@ -5675,3 +5706,6 @@ def main(argv: list[str] | None = None) -> int:
     except Conflict as e:
         print(f"状态冲突：{e}", file=sys.stderr)
         return 2
+    except rtc_clock.ClockUnavailable:
+        print("拒绝使用本机时间：外部 NTP 不可用", file=sys.stderr)
+        return 3

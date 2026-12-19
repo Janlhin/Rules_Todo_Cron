@@ -30,6 +30,7 @@ from typing import Any
 from urllib.parse import quote, urlparse
 
 import rtc_archive as archive
+import rtc_clock
 import rtc_core as core
 
 BACKUP_CFG = "rules/backup.json"
@@ -356,7 +357,7 @@ def _sync_one(
 
 def sync_all(now: datetime | None = None, provider: str | None = None) -> list[str]:
     """同步所有启用的远端。返回要报给 stderr / daily_backup 的错误行（已脱敏）。"""
-    now = now or datetime.now().astimezone()
+    now = now or rtc_clock.now().astimezone()
     configs, warnings = remote_configs()
     lines = [f"远端配置：{w}" for w in warnings]
     targets = [c for c in configs if c["enabled"]]
@@ -424,7 +425,7 @@ def dry_run_plan(provider: str | None = None) -> list[str]:
     members_count = 0
     with archive.archive_members() as members:
         members_count = len(members)
-    day = datetime.now().astimezone().date().isoformat()
+    day = rtc_clock.now().astimezone().date().isoformat()
     for cfg in targets:
         mirror = _mirror_dir(cfg, mirror_root())
         present = "已设置" if os.environ.get(cfg["token_env"], "").strip() else "未设置"
