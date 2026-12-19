@@ -8,6 +8,7 @@
 
 ### Added
 
+- 2026-12-19：`due --dry-run` 只读预演契约补档：在临时影子副本上跑完整判定（开火 / 过期 / missed / 回执豁免 / 推迟），真实 `alarms.json`、`history.db`、`audit.jsonl`、心跳与简报块一字节不写，stdout 用 `[dry-run]` 说明「本来会写什么」；`due --help` 与 alarm-clock 技能文档明确警告不带 `--dry-run` 的 `due --now` 会真实写账本（issue #170）。
 - 2026-12-06：备份改为 **Git 主账本 + 周度 zip 冷备**。`gitarchive` 把 `rules/`、`state/`、`calendar/`、`AGENTS.md`、`tasks.md` 放在仓库根目录，每天 commit 只记录真实变化；旧 `archive/<日期>/` 历史保留但不新增。zip 默认每 7 天一份（`zipEveryDays` 可配，`0` 关闭自动 zip），本地 Git 目录默认 `Hermes_RTC_Backup`。
 - 2026-12-05：`status --context` 输出每轮注入模型上下文的权威时间块（now / 星期 / `planDate` / `planKind` / 是否跨日），账本损坏或缺失时仍作答并显式标注计划不可用；此前重启后模型只能从对话历史推断日期，跨日即错一天（issue #143）。
 - 2026-11-28：`cancel --undo` 支持撤销当天的误取消：按审计流里的取消前快照逐字段恢复今天账本实例，当天有效；跨日 / 无痕迹 / 永久停用窗口拒绝复活，写入走既有 rev 乐观锁（FR-3.4）。

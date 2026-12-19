@@ -308,6 +308,14 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} check --window pack --i
 
 写之前读 `rev`、写入后 `rev + 1`；发现 `rev` 已变则放弃写入、记一条 `concurrent_write`、不重试不合并。
 
+⚠️ **`due` 会真实写账本。** 带 `--now` 跑 `due` 不是只读演练：判定命中就会写 `alarms.json` / `history.db` / 审计 jsonl / 心跳，真提醒可能被这次回溯吞掉。要在不改账本的前提下看「本来会响什么、本来会记什么」，加 `--dry-run`：
+
+```bash
+python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} due --dry-run --now <ISO 时刻>
+```
+
+`--dry-run` 在临时副本上跑同一套判定，真实账本一个字节不动；不带它的 `due --now` 保持可写，cron 与回溯需要这条路径。
+
 ## §6.1 查状态
 
 ```
