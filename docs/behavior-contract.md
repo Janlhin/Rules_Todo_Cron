@@ -156,6 +156,12 @@ tick 之间，`now <= end` 精确比较**必然**失败，窗口永不投递并�
 - **条数对账与重建**：`list` / `export` 共用一条读路径（`calendar/*.ics` 在就直扫，否则回退影子账本）。`export` 先对账 `uid` 集合、起止瞬时、标题、`kind`、别名；漂移时退出码 `3` + stderr 逐条列出缺失 / 陈旧条目，**不静默少导**。`rebuild-ics` 从影子整份幂等重建，清掉没有事件的陈旧年份文件，连跑两次产物字节一致。
 - **索引一致性**：上述三条写路径后都重建 `state/calendar-index.db`；删掉索引（含 WAL / SHM）后重建，与直扫 `calendar/*.ics` 逐条一致。跨年事件在结束年份文件保留 `X-RTC-CROSS-YEAR` 交叉段，合并查询按 `UID` 去重。
 
+### 3.4 `due --dry-run`：只读预演（#170）
+
+- `due --dry-run` 把工作区复制到临时影子目录后跑**同一套判定**（开火 / 过期 / `missed` / `covered_by_receipt` / 推迟），真实 `alarms.json`、`history.db`、`audit.jsonl`、心跳与简报块**一字节不写**；stdout 以 `[dry-run]` 前缀说明「本来会开火 / 本来会记为 missed / 本来会收口」。
+- 影子副本不搬判定不读的大块数据：`archive/`（旧版按日期归档的完整快照）、`.git/`、`__pycache__/`、`*.pyc`；`state/backups/` 只保留 `routines.program-last.json`——时刻表被写坏时 `_restore_from_last_backup` 要读它自愈，属判定输入。影子内 `rules/backup.json` 覆写为 `{}`，不沿用外部备份路径或远端。
+- 不带 `--dry-run` 的 `due --now` 仍是可写路径：`rtc_due.py` 从 `RTC_NOW` 注入 `--now`，cron 生产走同一条，**不能改成「有 `--now` 就只读」**。`due --help` 与 `skills/alarm-clock/SKILL.md` 必须警告「会真实写入账本，验证请用 `--dry-run`」。
+
 ## 4. 冲突策略（乐观锁）
 
 写入前读 `rev`，写入时比对，不符即放弃：
