@@ -445,6 +445,30 @@ class TestWindowDoubleWrite(_WorkspaceCase):
         self.assertEqual(len(stored), 1)
         self.assertEqual(stored[0]["uid"], old_uid)
 
+    def test_complete_oneoff_window_reflects_cancelled_and_keeps_uid(self):
+        routine = _fixture_routine()
+        routine["alarmWindows"].append(
+            {
+                "id": "dentist",
+                "label": "看牙",
+                "start": "15:00",
+                "end": "15:30",
+                "intervalMin": 30,
+                "expectFires": 1,
+                "ackHints": ["好了"],
+                "oneOff": True,
+                "validFrom": "2026-11-20",
+                "validUntil": "2026-11-20",
+            }
+        )
+        self.write_routine(routine)
+        migrate.apply_migration_to_ics(self.ws, self.ws / "_bak")
+        old = next(e for e in self.ics_events() if e["summary"] == "看牙")
+        rc, _, err = self.cli("complete", "--window", "dentist", "--now", NOW)
+        self.assertEqual(rc, 0, err)
+        stored = next(e for e in self.ics_events() if e["uid"] == old["uid"])
+        self.assertEqual(stored["status"], "cancelled")
+
 
 class TestCalindexConsistency(_WorkspaceCase):
     """G：索引可删可重建，重建后与直扫 ``calendar/*.ics`` 逐条一致。"""
