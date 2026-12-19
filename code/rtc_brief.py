@@ -1008,11 +1008,22 @@ def render_brief(routine: dict[str, Any], state: dict[str, Any] | None, now: dat
     ringing = [w for w in windows if w.get("state") == "ringing"]
     pending = [w for w in windows if w.get("state") == "pending" and key(w) > now.isoformat()]
     # 欠着的：过期没确认的（含整窗零触发的 never_fired），以及已到点但系统还没收口的。
+    # none / optional 不要求确认：它们的零触发记 skipped、不进告警；响过未确认单列「未确认」。
     unsettled = [
         w
         for w in windows
-        if w.get("state") in ("missed", "never_fired")
-        or (w.get("state") == "pending" and (w.get("start") or "") <= now.isoformat())
+        if core.ack_policy(w) == "required"
+        and (
+            w.get("state") in ("missed", "never_fired")
+            or (w.get("state") == "pending" and (w.get("start") or "") <= now.isoformat())
+        )
+    ]
+    unconfirmed = [
+        w
+        for w in windows
+        if core.ack_policy(w) == "optional"
+        and w.get("state") in ("ringing", "delivered")
+        and not w.get("ackedAt")
     ]
     done = [
         w
@@ -1044,6 +1055,14 @@ def render_brief(routine: dict[str, Any], state: dict[str, Any] | None, now: dat
         more = "" if len(unsettled) <= 3 else f"，等 {len(unsettled)} 条"
         lines.append("欠着的：" + "、".join(words) + more)
 
+    if unconfirmed:
+        # 响过但没回话的 optional 窗口：只提示一声，不并入 missed / never_fired。
+        words = [
+            f"{_hhmm(w.get('start'))} {w['label']}（响 {w.get('fireCount', 0)} 次）"
+            for w in sorted(unconfirmed, key=key)
+        ]
+        lines.append("未确认：" + "、".join(words))
+
     if pending:
         rest = sorted(pending, key=key)
         nxt = rest[0]
@@ -1068,7 +1087,9 @@ def render_brief(routine: dict[str, Any], state: dict[str, Any] | None, now: dat
 
     fires = sum(int(w.get("fireCount") or 0) for w in windows)
     settled = sum(1 for w in windows if w.get("state") in ("acked", "delivered"))
-    missed = sum(1 for w in windows if w.get("state") in ("missed", "never_fired"))
+    missed = sum(
+        1 for w in windows if core.ack_policy(w) == "required" and w.get("state") in ("missed", "never_fired")
+    )
     lines.append(f"今天的账：计划 {len(windows)} 条 · 响 {fires} 次 · 确认 {settled} 条 · 漏 {missed} 条")
     return lines
 
@@ -1163,9 +1184,9 @@ def _window_tally(state: dict[str, Any]) -> dict[str, Any]:
         st = w.get("state")
         if st in ("acked", "delivered"):
             tally["acked"].append(w)
-        elif st in ("missed", "never_fired"):
+        elif st in ("missed", "never_fired") and core.ack_policy(w) == "required":
             # 零触发的 never_fired 归入「漏响」统计：对用户来说同样是「该响没响」，
-            # 但文案层会区分成「未响过」（#180）。
+            # 但文案层会区分成「未响过」（#180）。none/optional 不计漏。
             tally["missed"].append(w)
         elif st != "skipped":
             tally["pending"].append(w)

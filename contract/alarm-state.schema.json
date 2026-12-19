@@ -70,6 +70,11 @@
         "disabled": { "type": "boolean", "description": "这个窗口已被永久停用（完成 / 永不提醒）" },
         "missedReason": { "type": ["string", "null"] },
         "ackHint": { "type": "string" },
+        "ackPolicy": {
+          "enum": ["required", "none", "optional"],
+          "default": "required",
+          "description": "确认策略：required=过期未确认记 missed；none=广播送达即完成；optional=可未确认，零触发记 skipped，响过未确认单列「未确认」"
+        },
         "format": {
           "enum": ["follow", "summary", "report", "report-fallback", null],
           "description": "摘要窗口类型：follow=跟进、summary=总结、report=早报（读 state/reports/<日期>.md，缺失时用静态汇报兜底）、report-fallback=早报兜底窗口（当日有 result=ok 的投递回执则记 skipped 并静默，否则有文件补发文件正文、没文件发静态汇报）；null = 普通静态提醒"

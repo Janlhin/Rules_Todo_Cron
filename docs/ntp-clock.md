@@ -166,6 +166,9 @@ lastOffset, lastRtt, lastStratum, lastIp}}}`。
 - **重启识别**：monotonic 回退，或 monotonic 推进与墙钟推进差超过 60s，视为重启，
   旧缓存作废并重查。
 - `now()` 不会每调一次就探网；新鲜期内直接读缓存，过期才对齐一轮。
+- **只读命令不落盘**：`report` 这类只读命令通过 `set_persist_cache(False)` 把锚点缓存与健康
+  台账留在进程内存，不写 `state/ntp-cache.json` / `state/ntp-health.json`；命令结束即清空，
+  保证只读前后工作区字节不变。
 
 ## 9. 诊断用法
 
