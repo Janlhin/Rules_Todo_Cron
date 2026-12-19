@@ -5268,6 +5268,7 @@ _ROUTINE_TRUTH_WRITERS = (
     cmd_enable,
     cmd_postpone,
     cmd_cancel,
+    cmd_complete,
 )
 
 
