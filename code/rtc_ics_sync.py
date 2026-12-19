@@ -29,6 +29,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import rtc_calindex as calindex  # noqa: E402
+import rtc_clock  # noqa: E402
 import rtc_events as events  # noqa: E402
 import rtc_ics as ics  # noqa: E402
 
@@ -272,7 +273,8 @@ def sync_routine_windows_to_ics(workspace: Path, *, as_of: date | None = None) -
     """
     if not _truth_layer_present(workspace):
         return 0
-    ref_day = as_of or datetime.now().date()
+    routine = _read_json(workspace / ROUTINE_REL)
+    ref_day = as_of or rtc_clock.now(events.resolve_tz(routine)).date()
     merged, snapshot = _project_routine(workspace, ref_day)
     ics.write_events(workspace, merged, expected_snapshot=snapshot)
     calindex.rebuild(workspace)

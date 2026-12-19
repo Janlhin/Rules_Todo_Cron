@@ -3,13 +3,17 @@
 import argparse
 import json
 import shutil
+import sys
 import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
-import rtc_audit as audit
-import rtc_core as core
-from test_rtc import RtcCase, base_routine
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "code"))
+
+import rtc_audit as audit  # noqa: E402
+import rtc_core as core  # noqa: E402
+from test_rtc import RtcCase, base_routine  # noqa: E402
 
 
 class PreviewCleanupCase(RtcCase):
