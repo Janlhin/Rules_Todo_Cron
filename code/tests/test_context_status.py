@@ -63,6 +63,21 @@ class TestContextStatus(RtcCase):
         self.assertIn("12:30 喝水", out)  # 下一档
         self.assertIn("还有", out)
 
+    def test_owing_includes_expired_missed_windows(self):
+        self._plan_two_windows()
+        state = self.state()
+        morning = state["windows"][0]
+        morning["state"] = "missed"
+        morning["fireCount"] = 2
+        morning["missedReason"] = "window_expired"
+        (self.ws / "state" / "alarms.json").write_text(
+            json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        rc, out, err = self._context()
+        self.assertEqual(rc, 0, err)
+        self.assertIn("[RTC 欠账] 1 条未确认", out)
+        self.assertIn("07:00 起床（响 2 次）", out)
+
     def test_missing_ledger_still_answers_time(self):
         self.write_routine(base_routine())
         rc, out, err = self._context()

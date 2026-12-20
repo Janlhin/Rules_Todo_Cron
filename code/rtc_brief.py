@@ -614,9 +614,14 @@ def _profile(state: dict[str, Any] | None) -> dict[str, int]:
 def _owing_windows(
     state: dict[str, Any], now: datetime
 ) -> list[tuple[dict[str, Any], str | None, str | None]]:
-    """已过还没确认的窗口：正在响（ringing），或已过期却仍是 pending。
+    """已过还没确认的窗口，与 brief 的「欠着的 / 未确认」同口径。
 
-    显式禁用 / 已取消的窗口不算欠账；missed 已在概况里记为漏响，不重复列。
+    - 正在响的窗口；
+    - 要求确认（ack_policy=required）且已过期未确认的 missed / never_fired，
+      以及已到点的 pending；
+    - 可选确认（optional）响过但没回话的 delivered（无 ackedAt）。
+
+    显式禁用 / 已取消的窗口不算欠账。
     """
     owing: list[tuple[dict[str, Any], str | None, str | None]] = []
     for w in state.get("windows") or []:
@@ -626,15 +631,16 @@ def _owing_windows(
             continue
         st = str(w.get("state") or "")
         start_s, end_s = _clock_pair(w)
-        if st == "ringing":
+        policy = str(core.ack_policy(w) or "")
+        start_iso = str(w.get("start") or "")
+        is_owing = (
+            st == "ringing"
+            or (policy == "required" and st in {"missed", "never_fired"})
+            or (policy == "required" and st == "pending" and start_iso and start_iso <= now.isoformat())
+            or (policy == "optional" and st == "delivered" and not w.get("ackedAt"))
+        )
+        if is_owing:
             owing.append((w, start_s, end_s))
-        elif st == "pending" and end_s is not None:
-            try:
-                end = datetime.fromisoformat(str(w["end"]))
-            except (ValueError, TypeError):
-                continue
-            if end <= now:
-                owing.append((w, start_s, end_s))
     owing.sort(key=lambda item: str(item[0].get("start") or ""))
     return owing
 
