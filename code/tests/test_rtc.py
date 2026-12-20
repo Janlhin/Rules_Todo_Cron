@@ -4236,13 +4236,14 @@ class TestDigestWindow(RtcCase):
         self.assertEqual(rc, 0, err)
         self.assertEqual(out.splitlines()[0], "🔔 助理跟进 — 2026-11-17 15:00")
         self.assertIn("📋 今日待办：", out)
-        self.assertIn("💬 进展：", out)
+        self.assertIn("📈 进展：", out)
+        self.assertIn("🙋 需要做什么：", out)
 
     def test_summary_selfcheck_numbers(self):
         self.seed_day()
         rc, out, err = self.cli("due", now="2026-11-17T19:00:00+08:00")
         self.assertEqual(rc, 0, err)
-        self.assertEqual(out.splitlines()[0], "📋 助理总结 — 2026-11-17")
+        self.assertEqual(out.splitlines()[0], "🌙 助理总结 — 2026-11-17")
         self.assertIn("今日闹钟：5 个窗口，响 4 次，确认 3 / 漏 1 / 未到 1", out)
         self.assertIn("📅 明日预告：", out)
         self.assertIn("12:00 午间提醒", out)  # 漏的那条要出现在「未完成」
@@ -4251,12 +4252,12 @@ class TestDigestWindow(RtcCase):
 
     def test_label_with_its_own_icon_is_not_doubled(self):
         r = self.digest_routine()
-        r["alarmWindows"][4]["label"] = "📋晚总结"  # 实机里的写法
+        r["alarmWindows"][4]["label"] = "🌙晚总结"  # 实机里的写法
         self.write_routine(r)
         self.cli("plan", now="2026-11-17T06:00:00+08:00")
         rc, out, err = self.cli("due", now="2026-11-17T19:00:00+08:00")
         self.assertEqual(rc, 0, err)
-        self.assertEqual(out.splitlines()[0], "📋 晚总结 — 2026-11-17")
+        self.assertEqual(out.splitlines()[0], "🌙 晚总结 — 2026-11-17")
 
     def test_tasks_today_feeds_the_digest(self):
         # 任务真相在 state/tasks.db；tasks.md 只是导出视图。
@@ -5473,7 +5474,7 @@ class TestMorningReport(RtcCase):
     def test_report_window_uses_model_file(self):
         """有 reports 文件时，9:00 窗口原文输出模型写的内容。"""
         body = (
-            "📊 昨日汇报 — 2026-11-16\n"
+            "🌅 早报 · 昨日汇报 — 2026-11-16\n"
             "✅ 已完成：\n- 跑了 3 公里\n"
             "❌ 未完成：\n- 无\n"
             "📝 备注：\n- 下午去医院\n"
@@ -5492,7 +5493,7 @@ class TestMorningReport(RtcCase):
         self.cli("plan", now="2026-11-17T06:00:00+08:00")
         rc, out, err = self.cli("due", now="2026-11-17T09:01:00+08:00")
         self.assertEqual(rc, 0, err)
-        self.assertIn("📊 昨日汇报 — 2026-11-16", out)
+        self.assertIn("🌅 早报 · 昨日汇报 — 2026-11-16", out)
         self.assertIn("✅ 已完成", out)
         self.assertIn("📝 备注", out)
 
@@ -5502,7 +5503,7 @@ class TestMorningReport(RtcCase):
         self.cli("plan", now="2026-11-17T06:00:00+08:00")
         rc, out, err = self.cli("due", now="2026-11-17T09:01:00+08:00")
         self.assertEqual(rc, 0, err)
-        self.assertIn("📊 昨日汇报 — 2026-11-16", out)
+        self.assertIn("🌅 早报 · 昨日汇报 — 2026-11-16", out)
 
     def test_invalid_utf8_report_does_not_block_other_windows(self):
         """乱码文件只让这一窗退回静态，不能让整天的提醒全挂（审计 2026-11）。"""
@@ -5543,7 +5544,7 @@ class TestMorningReport(RtcCase):
         self.assertEqual(rc, 0, err)
         rc, out, err = self.cli("due", now="2026-11-17T09:01:00+08:00")
         self.assertEqual(rc, 0, f"乱码不该让 due 退出非 0：{err}")
-        self.assertIn("📊 昨日汇报 — 2026-11-16", out, "读不动就发静态，不能失声")
+        self.assertIn("🌅 早报 · 昨日汇报 — 2026-11-16", out, "读不动就发静态，不能失声")
         rc, out, err = self.cli("due", now="2026-11-17T20:00:00+08:00")
         self.assertEqual(rc, 0, err)
         self.assertIn("泡茶", out, "其它窗口照常响")
@@ -5576,7 +5577,7 @@ class TestMorningFallback(RtcCase):
 
     def test_fallback_silent_only_with_delivery_receipt(self):
         """回执 result=ok 才是「已送达」；文件存在不算。"""
-        self.write_report("2026-11-17", "📊 昨日汇报 — 2026-11-16\n模型写的")
+        self.write_report("2026-11-17", "🌅 早报 · 昨日汇报 — 2026-11-16\n模型写的")
         self.cli("plan", now="2026-11-17T06:00:00+08:00")
         self.cli(
             "delivery-record",
@@ -5601,7 +5602,7 @@ class TestMorningFallback(RtcCase):
 
     def test_fallback_resends_report_file_without_receipt(self):
         """写好了但没送达（无回执）→ 兜底要把文件内容补发出去，而不是静默判 delivered。"""
-        self.write_report("2026-11-17", "📊 昨日汇报 — 2026-11-16\n模型写的")
+        self.write_report("2026-11-17", "🌅 早报 · 昨日汇报 — 2026-11-16\n模型写的")
         self.cli("plan", now="2026-11-17T06:00:00+08:00")
         rc, out, err = self.cli("due", now="2026-11-17T09:11:00+08:00")
         self.assertEqual(rc, 0, err)
@@ -5613,7 +5614,7 @@ class TestMorningFallback(RtcCase):
         self.cli("plan", now="2026-11-17T06:00:00+08:00")
         rc, out, err = self.cli("due", now="2026-11-17T09:11:00+08:00")
         self.assertEqual(rc, 0, err)
-        self.assertIn("📊 昨日汇报 — 2026-11-16", out)
+        self.assertIn("🌅 早报 · 昨日汇报 — 2026-11-16", out)
         self.assertEqual(self.window("brief-morning-fallback")["fireCount"], 1)
 
     def test_fallback_expired_with_receipt_is_skipped_not_missed(self):
@@ -5675,7 +5676,7 @@ class TestMorningFallback(RtcCase):
 
         rc, out, err = self.cli("due", now="2026-11-17T09:11:00+08:00")
         self.assertEqual(rc, 0, err)
-        self.assertIn("📊 昨日汇报 — 2026-11-16", out, "坏日志不能让兜底失声")
+        self.assertIn("🌅 早报 · 昨日汇报 — 2026-11-16", out, "坏日志不能让兜底失声")
         self.assertIn("投递回执读取失败", err, "读取失败要留诊断")
 
         rc, out, err = self.cli("due", now="2026-11-17T10:01:00+08:00")
@@ -5687,7 +5688,7 @@ class TestMorningFallback(RtcCase):
         self.cli("plan", now="2026-11-17T06:00:00+08:00")
         rc, out, err = self.cli("due", now="2026-11-17T09:11:00+08:00")
         self.assertEqual(rc, 0, err)
-        self.assertIn("📊 昨日汇报 — 2026-11-16", out)
+        self.assertIn("🌅 早报 · 昨日汇报 — 2026-11-16", out)
         self.assertEqual(self.window("brief-morning-fallback")["fireCount"], 1)
 
         self.cli(

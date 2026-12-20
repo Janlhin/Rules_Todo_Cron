@@ -297,7 +297,7 @@ class TestEveningDigestLines(RtcCase):
         self.assertEqual(rc, 0, err)
         lines = out.splitlines()
         tb = next(i for i, line in enumerate(lines) if "时基" in line)
-        sc = next(i for i, line in enumerate(lines) if line.startswith("今日闹钟："))
+        sc = next(i for i, line in enumerate(lines) if line.startswith("⏰ 今日闹钟："))
         self.assertLess(tb, sc, "时基行必须排在「今日闹钟」自检行之前")
         self.assertIn("本次已回读", lines[tb])
         self.assertIn("当日违规 0 次", lines[tb])

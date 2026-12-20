@@ -1385,7 +1385,7 @@ def _tomorrow_line(routine: dict[str, Any], today: date) -> str:
 
 
 def _label_plain(w: dict[str, Any], icon: str) -> str:
-    """实机窗口的 label 常自带同样的表情（「📋晚总结」），别让它和版式头撞成两个。"""
+    """实机窗口的 label 常自带同样的表情（「🌙晚总结」），别让它和版式头撞成两个。"""
     label = str(w.get("label") or w.get("id") or "")
     if label.startswith(icon):
         label = label[len(icon) :].lstrip()
@@ -1467,7 +1467,7 @@ def _static_report(routine: dict[str, Any], state: dict[str, Any], now: datetime
     undone = [h for h in entries if str(h.get("state")) in ("missed", "never_fired")]
     tasks = _tasks_today()
 
-    lines = [f"📊 昨日汇报 — {yesterday}"]
+    lines = [f"🌅 早报 · 昨日汇报 — {yesterday}"]
     lines.append("✅ 已完成：")
     lines.extend(_bullets([str(h.get("label") or h.get("id") or "") for h in done], "（昨天没有确认的）"))
     lines.append("❌ 未完成：")
@@ -1530,11 +1530,11 @@ def build_digest(
         lines = [f"🔔 {_label_plain(hit, '🔔')} — {now.date().isoformat()} {stamp}"]
         lines.append("📋 今日待办：")
         lines.extend(_bullets(tasks, "（tasks.md 里今天没有待办）"))
-        lines.append("💬 进展：")
+        lines.append("📈 进展：")
         lines.extend(
             _bullets([f"{_span_text(w)} 已确认" for w in tally["acked"]], "（还没有确认过任何一条）")
         )
-        lines.append("❓ 需要做什么：")
+        lines.append("🙋 需要做什么：")
         todo = []
         for w in tally["pending"]:
             todo.append(f"{_hhmm(w['start'])} {w['label']} 还没到点")
@@ -1542,7 +1542,7 @@ def build_digest(
             todo.append(f"{_hhmm(w['start'])} {w['label']} 漏了（{_miss_word(w)}）")
         lines.extend(_bullets(todo, "今天的窗口都处理完了"))
     else:
-        lines = [f"📋 {_label_plain(hit, '📋')} — {now.date().isoformat()}"]
+        lines = [f"🌙 {_label_plain(hit, '🌙')} — {now.date().isoformat()}"]
         lines.append("✅ 已完成：")
         lines.extend(_bullets([f"{_span_text(w)} {w['label']}" for w in tally["acked"]], "（没有确认的）"))
         lines.append("❌ 未完成：")
@@ -1568,7 +1568,7 @@ def build_digest(
             )
         )
         lines.append(
-            f"今日闹钟：{tally['windows']} 个窗口，响 {tally['fires']} 次，"
+            f"⏰ 今日闹钟：{tally['windows']} 个窗口，响 {tally['fires']} 次，"
             f"确认 {len(tally['acked'])} / 漏 {len(tally['missed'])} / 未到 {len(tally['pending'])}"
         )
         if str(state.get("planDate")) != now.date().isoformat():
