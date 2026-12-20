@@ -680,6 +680,10 @@ def _recovery_line(state: dict[str, Any] | None, now: datetime) -> str:
         ts = str(last.get("ts") or "")
         if ts[:10] == now.date().isoformat():
             return f"[RTC 恢复] 最近已恢复（{ts}）"
+    if attempt_at is None:
+        return "[RTC 恢复] 正常：账本已是今天，无心跳记录"
+    if now - attempt_at > timedelta(minutes=recovery.RECOVERY_STALE_MIN):
+        return "[RTC 恢复] 正常：账本已是今天（心跳较旧，同日稀疏 tick 不算停摆）"
     return "[RTC 恢复] 正常：心跳新鲜，无停摆记录"
 
 

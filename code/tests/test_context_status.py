@@ -119,6 +119,16 @@ class TestContextStatus(RtcCase):
 
     def test_recovery_normal(self):
         self._plan_two_windows()
+        (self.ws / "state" / "heartbeat.json").write_text(
+            json.dumps(
+                {
+                    "attemptAt": "2026-12-05T09:25:00+08:00",
+                    "lastOkAt": "2026-12-05T09:25:00+08:00",
+                    "at": "2026-12-05T09:25:00+08:00",
+                }
+            ),
+            encoding="utf-8",
+        )
         rc, out, err = self._context()
         self.assertEqual(rc, 0, err)
         self.assertIn("正常：心跳新鲜，无停摆记录", out)
@@ -151,6 +161,32 @@ class TestContextStatus(RtcCase):
         rc, out, err = self._context()
         self.assertEqual(rc, 0, err)
         self.assertIn("最近已恢复（2026-12-05T09:00:00+08:00）", out)
+
+    def test_recovery_current_ledger_without_heartbeat_not_fresh_claim(self):
+        self._plan_two_windows()
+        (self.ws / "state" / "heartbeat.json").unlink(missing_ok=True)
+        rc, out, err = self._context()
+        self.assertEqual(rc, 0, err)
+        self.assertIn("账本已是今天，无心跳记录", out)
+        self.assertNotIn("心跳新鲜", out)
+
+    def test_recovery_current_ledger_with_stale_heartbeat_is_not_outage(self):
+        self._plan_two_windows()
+        (self.ws / "state" / "heartbeat.json").write_text(
+            json.dumps(
+                {
+                    "attemptAt": "2026-12-05T06:00:00+08:00",
+                    "lastOkAt": "2026-12-05T06:00:00+08:00",
+                    "at": "2026-12-05T06:00:00+08:00",
+                }
+            ),
+            encoding="utf-8",
+        )
+        rc, out, err = self._context()
+        self.assertEqual(rc, 0, err)
+        self.assertIn("账本已是今天（心跳较旧，同日稀疏 tick 不算停摆）", out)
+        self.assertNotIn("检测到停摆待 bootstrap", out)
+        self.assertNotIn("心跳新鲜", out)
 
     def test_context_readonly_after_plan(self):
         self._plan_two_windows()
