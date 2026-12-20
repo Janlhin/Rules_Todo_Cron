@@ -352,8 +352,9 @@ class TestRoutineEventCoexistence(OccurrenceCase):
         self.plan("2026-11-30T06:00:00+08:00")
         self.assertEqual(len(self.windows()), 2, "身份对不上的同时刻窗口不得去重")
 
-    def test_same_wall_clock_different_offset_not_deduped(self):
-        # 同为 09:00 墙钟，但 +08:00 与 +00:00 相隔八小时，不是同一个触发时刻。
+    def test_same_local_date_different_offset_is_deduped(self):
+        # 同一本地日期、同一身份：切时区后旧窗口按新偏移、事件 occurrence 仍带事件自己的
+        # 偏移，绝对时刻差 8 小时，但仍是同一天的同一件事（#245）→ 去重，只留旧窗口。
         self.write_routine(base_routine(alarmWindows=[self._old_window("yoga", "yoga")]))
         self.write_events(
             [
@@ -368,8 +369,8 @@ class TestRoutineEventCoexistence(OccurrenceCase):
         )
         self.plan("2026-11-30T06:00:00+08:00")
         wins = self.windows()
-        self.assertEqual(len(wins), 2, "墙钟相同但偏移不同的窗口不得当成重复")
-        self.assertIn("yoga", {w["id"] for w in wins}, "旧窗口必须保留")
+        self.assertEqual(len(wins), 1, "同一本地日期 + 同一身份必须去重（切时区场景）")
+        self.assertEqual(wins[0]["id"], "yoga", "旧窗口必须保留")
 
 
 def _sha(text: str) -> str:
