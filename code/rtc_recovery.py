@@ -40,7 +40,14 @@ class RecoveryReport:
     already_handled: bool = False
 
 
-def detect_outage(now: datetime, attempt_at: datetime | None, *, bootstrap: bool, ledger_stale: bool) -> bool:
+def detect_outage(
+    now: datetime,
+    attempt_at: datetime | None,
+    *,
+    bootstrap: bool,
+    ledger_stale: bool,
+    clock_fault: bool = False,
+) -> bool:
     """是否判定为「刚从停摆恢复」。
 
     证据要两条凑齐：心跳陈旧 **且** 账本滞后于今天（旧 planDate 还没补建）。
@@ -51,7 +58,11 @@ def detect_outage(now: datetime, attempt_at: datetime | None, *, bootstrap: bool
       现在就跑一次核对；账本新鲜时仍不伪造停摆。
     - 没有 ``attemptAt``（心跳文件缺失或损坏）：自动判定不猜；显式 bootstrap
       且账本滞后才当作「需要核对账本」。
+    - ``clock_fault=True``：上一 tick 因外部 NTP 不可用（due 退 3）没能取时，
+      心跳因此陈旧不代表宿主停摆；照常补建当天计划，但不报「刚恢复」、不唤醒。
     """
+    if clock_fault:
+        return False
     if not ledger_stale:
         return False
     if attempt_at is None:
@@ -146,10 +157,17 @@ def build_report(
     *,
     bootstrap: bool,
     ledger_stale: bool,
+    clock_fault: bool = False,
     errors: list[str],
 ) -> RecoveryReport:
     """判定停摆并算出归档清单。只读，不落盘。"""
-    outage = detect_outage(now, attempt_at, bootstrap=bootstrap, ledger_stale=ledger_stale)
+    outage = detect_outage(
+        now,
+        attempt_at,
+        bootstrap=bootstrap,
+        ledger_stale=ledger_stale,
+        clock_fault=clock_fault,
+    )
     if not outage:
         return RecoveryReport(False, attempt_at, 0)
     gap = int((now - attempt_at).total_seconds() // 60) if attempt_at else 0

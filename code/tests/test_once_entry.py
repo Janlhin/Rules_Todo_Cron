@@ -234,12 +234,13 @@ class TestOnceTickTolerance(_OnceCase):
         super().setUp()
         self.routine = base_routine()
         self.write_routine(self.routine)
-        # rtc_once.py runs its own `plan --force` on the real clock. On today's date, once real
-        # time is past 11:3x that plan closes the window as skipped/late_plan before plan_at /
-        # due_at take over, so the cases pass only before ~11:30 in the routine zone. Tomorrow's
-        # windows are not in today's ledger, so the controlled --now runs below decide alone.
+        # rtc_once.py runs its own `plan --force` on the real clock. Put the controlled
+        # window two days out so rolling over today's ledger can't feed yesterday's
+        # zero-fire history into the due self-check (early morning flake).
+        # 夹具用「后天」：若次日就跑受控 due，日切会把今天尚未到点的窗口记成
+        # never_fired，触发「昨天起床没响过」的零触发告知，污染静默断言。
         # Skip Monday: plan prints the weekly report then, and plan_at expects silence.
-        day = core.now_for(self.routine).date() + timedelta(days=1)
+        day = core.now_for(self.routine).date() + timedelta(days=2)
         if day.weekday() == 0:
             day += timedelta(days=1)
         self.today = day.isoformat()

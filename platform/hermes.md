@@ -184,6 +184,58 @@ python rtc.py --workspace <dir> due --bootstrap
 
 `--bootstrap` 只是不等下一个 cron tick、现在就跑核对；心跳新鲜，或账本已是今天，都说明宿主一直在跑，不会伪造停摆。
 
+## 零系统设置唤醒（扩展现有 rtc-due，不装 #159）
+
+宿主不注册 `schtasks`、不加启动项/注册表、不新增常驻进程或 Hermes cron、不安装
+#159 登录任务；`rtc-due`（job `45b761d48ba6`，`*/5 * * * *`，`no_agent`，脚本
+`rtc_due.py`）仍是唯一入口。本次只扩展 RTC 自己的脚本：
+
+- `rtc_due.py` 在 due 前后只读数 `history.db` 的 `recovery` 事件；只有本次**新产生**
+  recovery 事件才调用 `rtc_due_wake.maybe_wake()`。健康 tick（心跳新鲜、账本当天）
+  不产生 recovery 事件 → 0 次模型调用、连 `rtc_wake.py` 都不跑。
+- `maybe_wake()` 先拿 `state/.due-wake.lock`（600s stale），再隐藏执行只读
+  `rtc_wake.py`；输出为空立即退出（空素材绝不启模型）。
+- 素材非空才调 Hermes 自带非交互入口：
+  `hermes chat --query-file <temp> --oneshot -Q --source tool --in <ws> --max-turns 8 --run-budget 115`
+  （Windows `CREATE_NO_WINDOW`，POSIX `start_new_session`；超时 120s，stdin 关闭、
+  stderr 丢弃）。prompt 只写临时 query 文件，调用后删除，不进 argv、不进日志。
+- 回复成功时追加到 due stdout 一起投递；超时/非 0/找不到 Hermes 一律 fail-open：
+  due 原有恢复提示与退出码不变。
+- 费用护栏：同一身份（`.wake-material.json` identity = 停摆前最后一次 `attemptAt`）
+  无论成功失败只记一条 `model_call`，重复 tick/重复登录/删 marker 均跳过；只有新
+  停摆才可再次调用；默认每日硬上限 3 次（`RTC_WAKE_DAILY_CAP`，0 关闭）；
+  `state/wake-calls.jsonl` 只记元数据（`at/event/result/rc/elapsed_ms/identity/...`），
+  不写 prompt/素材/回复/原始异常；`rtc_wake` bootstrap 接力只认最近 1 小时的
+  recovery 事件，旧事件不再唤醒。
+- 宿主入口已实测（Hermes v1.0.8）：隐藏子进程调用 `chat --query-file ... --oneshot -Q
+  --source tool --in ... --max-turns 1 --run-budget 45`，rc=0、19.71s、stdout=`OK`；
+  单测用 `RTC_WAKE_HERMES_BIN` 指向 fake Hermes，`RTC_TEST=1` 且未显式指定时
+  `_hermes_prefix()` 为空，避免误调真实模型。
+
+### 时钟不可用 ≠ 宿主停摆（2026-12-20 20:10:45 真实事故）
+
+真实证据：`rtc-due` 在 2026-12-20 20:10:45 失败，输出
+`2026-12-20_20-10-45.md` 内容为 `Script exited with code 3 / stderr: 拒绝使用本机时间：
+外部 NTP 不可用`；20:05/20:15 与 23:20–23:55 均 completed/silent；incident last seen
+20:10:45 已 resolved。此前 2026-12-19 00:00:33 同类失败后，00:05:34 下一 tick 因旧
+heartbeat 超 10 分钟 + 旧 planDate 被误判 `host_outage` 并输出「刚恢复」。
+
+现在：due 因 `ClockUnavailable` 退 3 时在 `state/clock-failures.json` 递增 `count` 并
+记旧 `heartbeat.attemptAt`（不写墙钟时间戳、不动账本/心跳）；下一成功 tick 识别为
+时钟故障：正常补建当天计划，但不输出「刚恢复」、不记 recovery 事件、不触发
+`rtc_wake` / 模型唤醒；`rtc_wake` / `rtc_due_wake` 另有 pending 门禁。证据与策略
+配置评估见 `docs/ntp-clock.md` 第 13 节；测试见 `code/tests/test_clock_fault_recovery.py`
+与 `code/tests/test_due_wake.py`。
+
+**入口静默（不改 `failure_deliver`）**：真实 `jobs.json` 里 `rtc-due` 的 `deliver`
+和 `failure_deliver` 都是 `weixin`，直接退 3 会把「拒绝使用本机时间：外部 NTP 不可用」
+当失败通知推到微信。`rtc_due.py` 现在捕获输出，只在 `rc==3` 且 stderr 精确含
+`拒绝使用本机时间：外部 NTP 不可用` 时本地写 stderr 并以 **0 退出且 stdout 为空**——
+Hermes 按 silent/ok 记录，不触发 `failure_deliver`；`clock-failures.json` 证据保留，
+下一成功 tick 仍按时钟故障处理、不误报停摆、不误唤醒。其他真实脚本错误（例如账本
+损坏的 `校验失败`）仍非 0 并照常通知。**不把 `failure_deliver` 改成 `local`/关掉**：
+那会把所有真实失败一起静默；`rtc-due` 任务配置与其他 cron 均不动。
+
 ## 已验证的事实（2026-11，Hermes v0.23.0 / Windows）
 
 - `--no-agent` 任务在没有任何模型凭据的情况下也能跑；stdout 原样成为投递内容，空 stdout 不投递
