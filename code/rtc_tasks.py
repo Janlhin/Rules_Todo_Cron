@@ -204,7 +204,7 @@ def _id_from_title(title: str, due: str | None, daily: bool) -> str:
     return f"td-{compact}-{slug}"
 
 
-def _today() -> date:
+def resolve_today() -> date:
     try:
         return rtc_clock.now().astimezone().date()
     except (ValueError, TypeError, OSError):
@@ -450,7 +450,7 @@ def _daily_templates(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def materialize_daily(*, day: date | None = None, dry_run: bool = False) -> list[str]:
     """把每日固定模板落成当天实例；同日幂等。返回本次新建的实例 id 列表。"""
-    day = day or _today()
+    day = day or resolve_today()
     compact = day.strftime("%Y%m%d")
     existing = {r["id"]: r for r in load_all()}
     created: list[str] = []
@@ -666,7 +666,7 @@ def _render_item(r: dict[str, Any], today: date) -> str:
 
 def render_markdown(rows: list[dict[str, Any]] | None = None, *, today: date | None = None) -> str:
     """从 DB 行渲染 tasks.md 导出视图。"""
-    today = today or _today()
+    today = today or resolve_today()
     rows = rows if rows is not None else load_all()
     buckets = _section_rows(rows, today)
     out: list[str] = [_EXPORT_HEADER]
@@ -712,7 +712,7 @@ def summary(*, today: date | None = None) -> dict[str, Any] | None:
     rows = load_all()
     if not rows:
         return None
-    today = today or _today()
+    today = today or resolve_today()
     buckets = _section_rows(rows, today)
     items = [f"{r['id']} {r['title']}" for r in buckets[_SECTION_TODAY][:5]]
     return {
@@ -843,7 +843,7 @@ def run(args: argparse.Namespace) -> int:
                     print(tid)
                 return 0
             export_markdown()
-            today = day or _today()
+            today = day or resolve_today()
             open_today = [
                 r for r in load_all() if r["status"] == STATUS_OPEN and r["due_date"] == today.isoformat()
             ]

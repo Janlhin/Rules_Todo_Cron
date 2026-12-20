@@ -16,11 +16,13 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from datetime import date
+from datetime import timedelta
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "code"))
+
+import rtc_tasks  # noqa: E402  (sys.path 在模块级插入后才能导入本仓代码)
 
 RTC = REPO / "code" / "rtc.py"
 ENV = dict(os.environ, PYTHONIOENCODING="utf-8", RTC_TEST="1")
@@ -378,24 +380,28 @@ class TestAudit(TasksCase):
 
 class TestExportView(TasksCase):
     def test_sections_render_and_done_skipped_omitted(self):
-        self.cli("tasks", "add", "--id", "td-20261221-today", "--title", "今天要动", "--due", "2026-12-21")
-        self.cli("tasks", "add", "--id", "td-20261207-old", "--title", "遗留一条", "--due", "2026-12-07")
-        self.cli("tasks", "add", "--id", "td-20261225-future", "--title", "未来安排", "--due", "2026-12-25")
-        self.cli("tasks", "add", "--id", "td-20261221-backlog", "--title", "没日期")
+        # 日期全部相对受控时钟当天推导，避免 runner 时区 / 跨日导致时间炸弹。
+        today = rtc_tasks.resolve_today()
+        legacy = (today - timedelta(days=14)).isoformat()
+        future = (today + timedelta(days=4)).isoformat()
+        self.cli("tasks", "add", "--id", "td-today", "--title", "今天要动", "--due", today.isoformat())
+        self.cli("tasks", "add", "--id", "td-legacy", "--title", "遗留一条", "--due", legacy)
+        self.cli("tasks", "add", "--id", "td-future", "--title", "未来安排", "--due", future)
+        self.cli("tasks", "add", "--id", "td-backlog", "--title", "没日期")
         self.cli("tasks", "add", "--id", "td-daily-demo", "--title", "每日示范", "--daily")
-        self.cli("tasks", "done", "td-20261221-today")
+        self.cli("tasks", "done", "td-today")
 
         md = (self.ws / "tasks.md").read_text(encoding="utf-8")
-        self.assertIn("## Today（2026-12-21）", md)
+        self.assertIn(f"## Today（{today.isoformat()}）", md)
         self.assertIn("## 遗留（早于今天，未完成）", md)
         self.assertIn("## 待安排（有日期）", md)
         self.assertIn("## 待安排（没日期）", md)
         self.assertIn("## 每日固定", md)
-        self.assertIn("td-20261207-old", md)
-        self.assertIn("td-20261225-future", md)
-        self.assertIn("td-20261221-backlog", md)
+        self.assertIn("td-legacy", md)
+        self.assertIn("td-future", md)
+        self.assertIn("td-backlog", md)
         self.assertIn("td-daily-demo", md)
-        self.assertNotIn("td-20261221-today", md, "done 项不进导出视图")
+        self.assertNotIn("td-today", md, "done 项不进导出视图")
 
     def test_hand_edited_md_is_not_read_back(self):
         # 库为先：手工在 md 里塞一条库里没有的任务，migrate 之后不会回写库。
@@ -434,9 +440,10 @@ class TestPrep(TasksCase):
 
 class TestContextSummary(TasksCase):
     def test_status_context_reports_todo_counts(self):
-        today = date.today().isoformat()
-        self.cli("tasks", "add", "--id", "td-today-c1", "--title", "待办一", "--due", today)
-        self.cli("tasks", "add", "--id", "td-20261207-c2", "--title", "遗留二", "--due", "2026-12-07")
+        today = rtc_tasks.resolve_today()
+        legacy = (today - timedelta(days=14)).isoformat()
+        self.cli("tasks", "add", "--id", "td-today-c1", "--title", "待办一", "--due", today.isoformat())
+        self.cli("tasks", "add", "--id", "td-legacy-c2", "--title", "遗留二", "--due", legacy)
         self.cli("tasks", "add", "--id", "td-daily-c3", "--title", "每日三", "--daily")
         rc, out, err = self.cli("status", "--context")
         self.assertEqual(rc, 0, err)
