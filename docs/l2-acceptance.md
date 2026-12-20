@@ -93,17 +93,17 @@ P7 分支已 rebase 到当前 main（`438f7c5`）。叠栈内容对应 #117–#1
 
 ### 3.1 CI 双平台结果
 
-PR #125 触发的 GitHub Actions（run 号本次复跑回填）：
+PR #125 触发的 GitHub Actions run `50560648978`（head `69ac82c`）：
 
 | Job | 结果 | 测试数 |
 |---|---|---|
-| 静态检查 | 回填 | — |
-| py3.11 / ubuntu-latest | 回填 | 回填 |
-| py3.13 / ubuntu-latest | 回填 | 回填 |
-| py3.11 / windows-latest | 回填 | 回填 |
-| py3.13 / windows-latest | 回填 | 回填 |
+| 静态检查 | success | — |
+| py3.11 / ubuntu-latest | success | 1306（skipped=2） |
+| py3.13 / ubuntu-latest | success | 1306（skipped=2） |
+| py3.11 / windows-latest | success | 1306（skipped=1） |
+| py3.13 / windows-latest | success | 1306（skipped=1） |
 
-**D4 闭环**：ubuntu 与 windows、py3.11 与 py3.13 四个测试 job 测试数一致，无跨 OS 测试数差值。日志中偶见的 `audit: 写入失败 FileExistsError state` 为既有隔离用例诊断输出，不影响结果判定。
+**D4 闭环**：四个测试 job 采集到的用例数一致（1306），无跨 OS 测试数差值。唯一跳过差异是 `test_generated_hook_runs_against_temp_workspace`（Windows 生成物钩子，仅在本机 PowerShell 真跑），在两个 ubuntu job 跳过、windows job 真跑；属既有条件跳过，不是缺测。日志中偶见的 `audit: 写入失败 FileExistsError state` 为既有隔离用例诊断输出，不影响结果判定。
 
 ## 4. 审计项逐条定性
 
