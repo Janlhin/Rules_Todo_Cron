@@ -1,14 +1,27 @@
 #!/usr/bin/env python3
-"""Hermes pre_llm_call hook template: inject the authoritative RTC time block.
+"""Hermes pre_llm_call hook template: inject the authoritative RTC status block.
 
 Copy this file to a host path (for example ``%LOCALAPPDATA%\\hermes\\hooks\\rtc_pre_llm_call.py``)
 and replace the two placeholders below, or set them at run time via
 ``RTC_HOOK_WORKSPACE`` / ``RTC_HOOK_SCRIPTS_DIR``.
 
+The injected context comes from ``rtc.py status --context``: authoritative time,
+today's reminder profile, outstanding windows, the next scheduled window, latest
+delivery receipt, outage/recovery state, and the authority statement. This hook
+only forwards that output; it does not judge RTC state itself.
+
 Wire contract (docs/host-hermes-hooks.md, #183):
 - Success: print exactly one JSON object ``{"context": "<rtc status --context>"}``.
 - Failure or empty output: print NOTHING and exit 0 (fail open, never block).
 - Never emit ``{"action": "block", ...}``.
+
+Hermes-only delivery sidecar (fail open, read-only): the RTC ``delivery.log`` can
+sit on an old receipt if the host never writes ``delivery-record``; that old
+``ok`` must not be read as today's delivery success. This hook additionally reads
+``$HERMES_HOME/cron/jobs.json`` (default ``%LOCALAPPDATA%/hermes``, overridden by
+``HERMES_HOME``), looks up the ``name=rtc-due`` job, and appends one compact line
+for a non-empty ``last_delivery_error`` / ``last_error``. Missing file, bad JSON,
+or absent job are silently ignored: never block, never change the wire shape.
 
 Windows note: Hermes runs hooks with the triggering process cwd, which is not
 the RTC workspace. Pass the workspace explicitly to rtc.py and set cwd there.
@@ -26,6 +39,56 @@ SCRIPTS_DIR = Path(os.environ.get("RTC_HOOK_SCRIPTS_DIR") or r"{{CODE_DIR}}")
 RTC_WORKSPACE = Path(os.environ.get("RTC_HOOK_WORKSPACE") or r"{{WORKSPACE_DIR}}")
 RTC_SCRIPT = SCRIPTS_DIR / "rtc.py"
 TIMEOUT_SEC = 25
+
+
+def _hermes_home() -> Path:
+    raw = os.environ.get("HERMES_HOME")
+    if raw:
+        return Path(raw)
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        return Path(local) / "hermes"
+    return Path.home() / ".hermes"
+
+
+def _clip(text: str, n: int) -> str:
+    return text if len(text) <= n else text[: n - 1] + "…"
+
+
+def hermes_delivery_notes(home: Path) -> list[str]:
+    """Return compact failure summary lines for the rtc-due Hermes job.
+
+    Reads ``cron/jobs.json`` under ``home``; any missing/invalid state yields an
+    empty list. Never raises, never blocks the turn.
+    """
+    notes: list[str] = []
+    try:
+        path = home / "cron" / "jobs.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        jobs = data.get("jobs") if isinstance(data, dict) else None
+        if not isinstance(jobs, list):
+            return notes
+        job = next(
+            (j for j in jobs if isinstance(j, dict) and str(j.get("name") or "") == "rtc-due"),
+            None,
+        )
+        if job is None:
+            return notes
+        last_run = str(job.get("last_run_at") or "").strip()
+        run_tag = f"（last_run_at={last_run}）" if last_run else ""
+        delivery_err = str(job.get("last_delivery_error") or "").strip()
+        if delivery_err:
+            notes.append(
+                f"[RTC 投递] Hermes rtc-due 最近投递失败：{_clip(delivery_err, 60)}{run_tag}"
+            )
+        last_error = str(job.get("last_error") or "").strip()
+        if last_error:
+            notes.append(
+                f"[RTC 投递] Hermes rtc-due 最近运行错误：{_clip(last_error, 60)}{run_tag}"
+            )
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    return notes
 
 
 def main() -> int:
@@ -52,6 +115,9 @@ def main() -> int:
         out = proc.stdout.decode("utf-8", errors="replace").strip()
         if proc.returncode != 0 or not out:
             return 0
+        notes = hermes_delivery_notes(_hermes_home())
+        if notes:
+            out = f"{out}\n" + "\n".join(notes)
         payload = json.dumps({"context": out}, ensure_ascii=False)
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
         sys.stdout.write(payload)
