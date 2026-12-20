@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "20261207T200800-0b1c2d3e",
+  "timestamp": "2026-12-07T20:08:00+08:00[Asia/Shanghai]",
+  "severityText": "WARN",
+  "severityNumber": 13,
+  "body": "time-read",
+  "component": "time-read",
+  "attributes": {
+    "source": "context_inferred",
+    "value": "2026-12-07T07:35:00+08:00",
+    "stale_ms": 45180000,
+    "caller": "evening-report"
+  }
+}

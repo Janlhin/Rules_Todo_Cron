@@ -132,7 +132,7 @@ python code/rtc.py --workspace <工作区> status
   15:00  brief-follow → weixin  iLink session not ready ret=-2
 ```
 
-回执是 `state/delivery.log`，一行一条 JSON（`at` / `window` / `target` / `result` / `error`）。
+回执是 `state/delivery.log`，一行一条 JSON；v1 信封记录域字段在 `attributes`（旧顶层键 `at` / `window` / `target` / `result` / `error` 为读取投影），统一信封与校验口径见 `docs/logging-contract.md`。
 没写回执时 `status` 不显示这一行，`delivery` 会直接说「还没有投递回执」——**不会假装成功**。
 
 **宿主接不了回执怎么办**：那就必须配 `--failure-deliver`（见 2.1），
@@ -318,6 +318,8 @@ D:\RTC-Backup\Hermes_RTC_Backup\     # Git 主账本（根目录每天 commit）
 - `state/history.db`：执行历史的 SQLite **一致性快照**；WAL 里已提交但还没 checkpoint 的
   事务也会被收进去，恢复时不需要再带 `-wal` / `-shm`。
 - `state/audit.jsonl`：只追加的审计流。
+- `state/time-read.jsonl`：时基回读留痕流。
+- `state/delivery.log`：投递回执流。
 - `state/events.json`：P1/P2 事件影子账本（存在才收）。
 
 > **默认开三层**：安装器默认写入本地多盘 `targets`、本地 Git 主账本

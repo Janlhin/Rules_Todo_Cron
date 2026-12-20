@@ -44,6 +44,7 @@ import rtc_event_cmd as event_cmd
 import rtc_history as hist
 import rtc_ics as ics
 import rtc_ics_sync as ics_sync
+import rtc_logcontract as logcontract
 import rtc_metrics as metrics
 import rtc_occurrence as occurrence
 import rtc_query as query
@@ -2205,23 +2206,37 @@ def record_delivery(window: str, target: str, result: str, error: str | None, at
     RTC 脚本只能把话交给 stdout，投递发生在退出之后——「说出去了」和「收到了」
     之间有一段脚本看不见的路。这一行就是那段路的回执：没有它，昨天的提醒到底
     发出去没有，谁都答不上来。
+
+    新记录走统一信封（见 ``docs/logging-contract.md``）；写失败由调用方隔离
+    （网关逐路 try/except，不中断后续渠道），不向上冒泡成主操作崩溃。
     """
     path = delivery_log()
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8", newline="\n") as fh:
-        fh.write(
-            json.dumps(
-                {
-                    "at": at.isoformat(),
-                    "window": window,
-                    "target": target,
-                    "result": result,
-                    "error": error,
-                },
-                ensure_ascii=False,
-            )
-            + "\n"
+    attributes: dict[str, Any] = {"window": window, "target": target, "result": result, "error": error}
+    payload = logcontract.build_record(
+        component=logcontract.COMPONENT_DELIVERY,
+        body=f"delivery.{result}",
+        attributes=attributes,
+        at=at,
+    )
+    # 旧顶层键投影到磁盘：既有读取路径直接取 window/result/...；域字段权威落点在
+    # attributes（投影键的契约说明见 docs/logging-contract.md §4）。
+    payload.update(logcontract.project_legacy(payload["component"], payload["attributes"]))
+    payload["at"] = payload["timestamp"]
+    data = (json.dumps(payload, ensure_ascii=False, default=str) + "\n").encode("utf-8")
+    with _exclusive_file_lock(path):
+        fd = os.open(
+            str(path),
+            os.O_CREAT | os.O_WRONLY | os.O_APPEND | getattr(os, "O_BINARY", 0),
+            0o600,
         )
+        try:
+            written = os.write(fd, data)
+            if written != len(data):
+                raise OSError(f"delivery 日志短写：{written}/{len(data)} 字节")
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
 
 def read_delivery(day: str | None = None) -> list[dict[str, Any]]:
@@ -2238,11 +2253,13 @@ def read_delivery(day: str | None = None) -> list[dict[str, Any]]:
             row = json.loads(line)
         except ValueError:
             continue
-        if not isinstance(row, dict) or "result" not in row:
+        normalized = logcontract.normalize(row, component=logcontract.COMPONENT_DELIVERY)
+        if normalized is None or "result" not in normalized:
             continue
-        if day and str(row.get("at", ""))[:10] != day:
+        stamp = str(normalized.get("at") or normalized.get("timestamp") or "")
+        if day and stamp[:10] != day:
             continue
-        rows.append(row)
+        rows.append(normalized)
     return rows
 
 
@@ -2308,6 +2325,28 @@ def cmd_delivery_record(args: argparse.Namespace) -> int:
     record_delivery(args.window or "-", args.target, args.result, args.error, at)
     print(f"delivery-record: 已记 {at.isoformat()} {args.result}")
     return 0
+
+
+def cmd_logs_verify(args: argparse.Namespace) -> int:
+    """校验三条只追加日志流的结构（只读；不写任何日志）。"""
+    streams: list[tuple[str, Path]] = [
+        (logcontract.COMPONENT_AUDIT, audit.audit_path()),
+        (logcontract.COMPONENT_TIME_READ, timeread.log_path()),
+        (logcontract.COMPONENT_DELIVERY, delivery_log()),
+    ]
+    if getattr(args, "stream", None):
+        streams = [s for s in streams if s[0] == args.stream]
+    failed = False
+    for stream, path in streams:
+        report = logcontract.verify_stream(path, stream)
+        if report.ok:
+            print(f"{stream}: ok（{report.records} 条 v1，{report.legacy} 条旧格式）")
+        else:
+            failed = True
+            print(f"{stream}: {len(report.defects)} 处缺陷", file=sys.stderr)
+            for defect in report.defects:
+                print(f"  line {defect.lineno} [{defect.code}] {defect.message}", file=sys.stderr)
+    return 1 if failed else 0
 
 
 def _carry_windows_from_previous(
@@ -5206,6 +5245,7 @@ _NOW_READ_ONLY_CMDS = frozenset(
         "delivery",
         "brief",
         "time-read",
+        "logs",
     }
 )
 
@@ -5355,6 +5395,29 @@ def main(argv: list[str] | None = None) -> int:
     sdr.add_argument("--error", help="失败原因，一行话")
     sdr.add_argument("--at", help="投递时刻 ISO（默认现在；没带偏移时按工作区时区解释）")
     sdr.set_defaults(func=cmd_delivery_record)
+
+    slog = sub.add_parser("logs", help="日志流校验（只读）")
+    slog.add_argument(
+        "--stream",
+        choices=[
+            logcontract.COMPONENT_AUDIT,
+            logcontract.COMPONENT_TIME_READ,
+            logcontract.COMPONENT_DELIVERY,
+        ],
+        help="只校验指定流（默认三条全校验）",
+    )
+    slog_sub = slog.add_subparsers(dest="logs_cmd")
+    pverify = slog_sub.add_parser("verify", help="校验只追加日志流结构")
+    pverify.add_argument(
+        "--stream",
+        choices=[
+            logcontract.COMPONENT_AUDIT,
+            logcontract.COMPONENT_TIME_READ,
+            logcontract.COMPONENT_DELIVERY,
+        ],
+        help="只校验指定流（默认三条全校验）",
+    )
+    pverify.set_defaults(func=cmd_logs_verify)
 
     sa = sub.add_parser("ack")
     sa.add_argument("--window")

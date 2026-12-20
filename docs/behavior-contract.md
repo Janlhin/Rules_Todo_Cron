@@ -245,7 +245,7 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 
 ## 5c. 审计日志契约（`state/audit.jsonl`）
 
-- **定位**：JSON Lines、一行一条、**只追加**的事件溯源流，用于事后追溯与按时点回放重建。它与 `state/history.db` 分工不同：history.db 是可删可重建的派生执行索引（参与统计聚合）；audit.jsonl 落盘后既有行**永不重写、永不删除、永不原地修改**。
+- **定位**：JSON Lines、一行一条、**只追加**的事件溯源流，用于事后追溯与按时点回放重建。它与 `state/history.db` 分工不同：history.db 是可删可重建的派生执行索引（参与统计聚合）；audit.jsonl 落盘后既有行**永不重写、永不删除、永不原地修改**。v1 统一信封（`schemaVersion` / `id` / `timestamp` / `severityText` / `severityNumber` / `body` / `component` / `attributes`）见 [logging-contract.md](logging-contract.md)；本节字段表为旧顶层键口径，读取侧在信封与旧键之间双向投影。
 - **谁写**：任何一次让 `rules/routines.json` 或 `state/alarms.json` 内容发生变化的成功写操作，都必须落一条记录。覆盖：`add` / `edit` / `set-time` / `postpone` / `cancel` / `complete` / `disable` / `enable`（时刻表侧），`plan` 账本生成、`due-fire` / `due-missed`、`ack` / `snooze` / `check` / `cancel` / `cancel-undo` / `complete` / `disable`（账本侧），以及预排激活、恢复归档、自愈恢复底稿、过期一次性清理。纯文件搬运不记：备份、剪枝归档、快照导出、投递回执、指标库。
 - **字段**：
 
@@ -281,6 +281,16 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 
 - **统计**：`rtc.py status` 按工作区时区统计当日 `context_inferred` 条数（人读一行 + `--json` 字段 `time_read_violations_today`）。
 - **晚报时基行**：20:00 总结正文之后、自检行之前出一行；回读权威时间用正常行，未回读沿用上下文时间用违规行（偏差超 5 分钟才亮 ⚠️ 并写偏差量）。早报与跟进不出该行，但同样必须先 `rtc.py now` 留痕。
+
+### 5c.2 统一信封与结构校验（#203）
+
+三条只追加流（`audit` / `time-read` / `delivery`）共用 v1 信封，字段语义对齐 OpenTelemetry 日志模型但不引入 OTel SDK 或第三方依赖：
+
+- **信封**：`schemaVersion` / `id` / `timestamp`（RFC 3339 偏移 + RFC 9557 IANA 注解）/ `severityText` / `severityNumber` / `body` / `component` / `attributes`；域字段落 `attributes`，旧顶层键为读取投影。
+- **时间戳**：单向渲染复用 `rtc_jscalendar.format_rfc9557`；读取端剥掉 `[IANA]` 注解后按 RFC 3339 解析，旧裸 ISO 时间戳兼容。
+- **兼容读取**：旧格式行不重写、不删除；读取侧容错坏行 / 半行 / 非对象，不崩；新写入一律 v1。
+- **校验入口**：`rtc.py logs verify [--stream audit|time-read|delivery]`（只读）；校验 BOM / 编码、半行、信封字段、时间戳、重复 id、顺序倒挂；无缺陷退出 0，有缺陷退出 1。
+- **轮转 / 保留**：本批暂未实现，口径见 [logging-contract.md](logging-contract.md) §7。
 
 ## 5d. 意图 vs 账本核对（issue #83）
 
