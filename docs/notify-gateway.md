@@ -7,15 +7,29 @@ gateway，把「一条消息 + 目标渠道列表」交给渠道 adapter，汇�
 优先级 / 动作按钮 / 附件），但**当前实现不接任何真实外部服务**：内置 adapter 只有
 dry-run 与本地文件。渠道优先级、ntfy topic / Heimdallr 凭据等由用户决定后再接。
 
-## 1. 三态口径
+## 1. 四态口径（单一权威定义）
 
-与技能 §6.2.1 / `docs/troubleshooting.md` §2.2 一致：**回执是「用户真的收到了」的唯一证据**。
+本节是「送达 / 确认」相关术语的**唯一权威定义**；`skills/alarm-clock` §6.3、`docs/troubleshooting.md` §2.2 等处只引用本节，不再各自定义。早期讨论 `#130` / `#139` / `#149` 的措辞已并入本节，作为历史来源保留编号。
 
-| 状态 | 含义 | 证据 | 落 `delivery.log` 的 `result` |
+**回执是「用户真的收到了」的唯一证据。**
+
+| 状态 | 含义 | 可观测证据 | 落 `state/delivery.log` 的 `result` |
 |---|---|---|---|
-| `sent` | 已发出：宿主/渠道接受，但没有回执 | adapter 返回 accepted | `fail`，error 标注 `no receipt` |
-| `delivered` | 已送达 | 回执 `ok` | `ok` |
-| `undelivered` | 未送达 | adapter 失败，或回执 `fail` | `fail` |
+| `sent` | 已发出：交给通道（宿主/渠道接受），但没有回执 | adapter 返回 accepted | `fail`，error 标注 `no receipt` |
+| `delivered` | 已送达：通道确认到达设备 | 回执 `ok`（`delivery-record --result ok` / 宿主回执） | `ok` |
+| `undelivered` | 未送达：明确失败 | adapter 失败，或回执 `fail` | `fail` |
+| `acked` | 用户确认（人），由 `ack` 写账 | 用户回复确认词 / `ack` 命令写账 | 不进 `delivery.log`（写 `alarms` / 账本） |
+
+**不可推导关系**（边界不得混用）：
+
+| 关系 | 结论 | 说明 |
+|---|---|---|
+| `sent` → `delivered` | **不成立** | 交给通道 ≠ 到达设备；没有回执就只能是 `sent` / 账本 `fail`（`no receipt`） |
+| `delivered` → `sent` | 成立 | 送达必先经过通道；`sent` 是 `delivered` 的前置，不互为等价 |
+| `acked` ↔ `delivered` | **相互独立** | `acked` 只说明用户确认了，不代表哪条消息已送达；`delivered` 只说明通道有凭证，不代表用户确认 |
+| `sent` ↔ `undelivered` | 互斥 | 同一次投递不会既「已发出待回执」又「明确失败」 |
+
+`delivery.log` 本身是二值账本（`result: ok | fail`）：`delivered` → `ok`；`sent` / `undelivered` → `fail`（`sent` 的 `error` 标注 `no receipt`）。`acked` 不属于投递账本，不写入 `delivery.log`。
 
 关键：**gateway 不把「发出去」写成「已送达」**。dry-run / file adapter 接受消息只说明
 宿主收下了，没有回执就在账上记未送达——`delivery` / `status` 不会把它算成成功。三态在
