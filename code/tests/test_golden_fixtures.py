@@ -45,6 +45,8 @@ REQUIRED_CATEGORIES = frozenset(
         "duration-p1d",
         "duration-pt24h",
         "render-stable",
+        "local-wall-clock",
+        "non-hour-offset",
     }
 )
 
@@ -83,6 +85,24 @@ class GoldenFixturesSourceTest(unittest.TestCase):
         covered = {case["category"] for case in CASES}
         missing = REQUIRED_CATEGORIES - covered
         self.assertFalse(missing, f"缺少 #220 要求的类别：{sorted(missing)}")
+
+    def test_non_hour_offset_case_present(self) -> None:
+        # #220 评审要求：有效的非整小时偏移本地时间（Asia/Kathmandu +05:45）。
+        kathmandu = [case for case in CASES if case["category"] == "non-hour-offset"]
+        self.assertTrue(kathmandu, "缺少 non-hour-offset 样本（Asia/Kathmandu +05:45）")
+        rendered = [case for case in kathmandu if case["expected"]["outcome"] == "render"]
+        self.assertTrue(rendered, "non-hour-offset 类别必须包含一个成功渲染样本")
+        self.assertIn("+05:45[Asia/Kathmandu]", rendered[0]["expected"]["rfc9557"])
+
+    def test_duration_cases_declare_independent_expected_results(self) -> None:
+        # #220 评审要求：P1D 与 PT24H 分别断言，且期望结果保持原样、不互相归一化。
+        by_category = {case["category"]: case for case in CASES}
+        for category, duration in (("duration-p1d", "P1D"), ("duration-pt24h", "PT24H")):
+            self.assertIn(category, by_category)
+            case = by_category[category]
+            self.assertEqual(case["expected"]["outcome"], "render")
+            self.assertEqual(case["expected"]["jscalendar"]["duration"], duration)
+            self.assertEqual(case["expected"]["rfc9557"], "2026-12-07T09:00:00+08:00[Asia/Shanghai]")
 
     def test_tzdb_version_reported_separately(self) -> None:
         # 建议项：版本不一致只打印出来，不作为样本失败（见 #220 评审评论）。
