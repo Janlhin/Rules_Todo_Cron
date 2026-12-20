@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
+import sqlite3
 import sys
 from datetime import datetime, tzinfo
 from pathlib import Path
@@ -28,6 +28,7 @@ from typing import Any
 
 import rtc_clock
 import rtc_core as core
+import rtc_db as state_db
 
 TIME_READ_NAME = "time-read.jsonl"
 
@@ -54,23 +55,15 @@ def log_path() -> Path:
 
 
 def _append_line(payload: dict[str, Any]) -> None:
-    """把一条记录原子追加到日志：持 sidecar 互斥锁后一次 O_APPEND 写完整行 + 换行。"""
+    """把一条记录追加到统一库（DB 为真相，旧 JSONL 为兼容镜像）。
+
+    仍走核心同一套 sidecar + OS 锁协议串行化写入者；临界区内交给
+    ``rtc_db.append_time_read`` 落库，再同步旧镜像。
+    """
     p = log_path()
     p.parent.mkdir(parents=True, exist_ok=True)
-    data = (json.dumps(payload, ensure_ascii=False, default=str) + "\n").encode("utf-8")
     with core._exclusive_file_lock(p):
-        fd = os.open(
-            str(p),
-            os.O_CREAT | os.O_WRONLY | os.O_APPEND | getattr(os, "O_BINARY", 0),
-            0o600,
-        )
-        try:
-            written = os.write(fd, data)
-            if written != len(data):
-                raise OSError(f"time-read 日志短写：{written}/{len(data)} 字节")
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        state_db.append_time_read(core.WORKSPACE, payload, lock_path=p)
 
 
 def record(
@@ -95,7 +88,13 @@ def record(
         "stale_ms": stale_ms,
         "caller": caller,
     }
-    _append_line(payload)
+    try:
+        _append_line(payload)
+    except (OSError, ValueError, TypeError, sqlite3.Error, core.Conflict) as e:
+        print(
+            f"time-read: 写入失败（{type(e).__name__}: {e}），本轮时基记录可能少一条",
+            file=sys.stderr,
+        )
     return payload
 
 
@@ -132,9 +131,20 @@ def _as_datetime(raw: Any) -> datetime | None:
         return None
 
 
+def _is_workspace_time_read_path(p: Path) -> bool:
+    """该路径是否就是当前工作区的 ``state/time-read.jsonl``；其它临时文件照旧读盘。"""
+    try:
+        return p.resolve() == log_path().resolve()
+    except OSError:
+        return False
+
+
 def _read_rows() -> list[dict[str, Any]]:
     """容错读回全部记录：坏行 / 半截行跳过，绝不抛栈。"""
     p = log_path()
+    if _is_workspace_time_read_path(p):
+        rows = state_db.read_time_read(core.WORKSPACE)
+        return rows if isinstance(rows, list) else []
     if not p.exists():
         return []
     out: list[dict[str, Any]] = []

@@ -24,7 +24,7 @@
 from __future__ import annotations
 
 import json
-import os
+import sqlite3
 import sys
 from collections.abc import Iterator
 from copy import deepcopy
@@ -34,6 +34,7 @@ from typing import Any
 
 import rtc_clock
 import rtc_core as core
+import rtc_db as state_db
 
 __all__ = [
     "AUDIT_NAME",
@@ -70,29 +71,16 @@ def _normalize_actor(actor: str) -> str:
 
 
 def _append_line(payload: dict[str, Any]) -> None:
-    """把一条记录原子追加到日志：持 sidecar 互斥锁后，一次 O_APPEND 写完整行 + 换行。
+    """把一条记录追加到统一库（DB 为真相，旧 JSONL 为兼容镜像）。
 
-    单行负载很小（几十到几百字节）。Windows 上 ``O_APPEND`` 跨进程不保证原子
-    追加，因此先走核心同一套 sidecar + OS 锁协议把写入者串行化；临界区内单次
-    ``os.write`` 写完整行，再 ``fsync``。既有行不会被打开后重写——本函数只以
-    追加方式打开，模块也不提供任何重写 / 删除接口。
+    仍走核心同一套 sidecar + OS 锁协议把写入者串行化；临界区内交给
+    ``rtc_db.append_audit`` 落库，再同步旧镜像。既有行不会被重写——
+    镜像已存在时只以追加方式补一行，本模块也不提供任何重写 / 删除接口。
     """
     p = audit_path()
     p.parent.mkdir(parents=True, exist_ok=True)
-    data = (json.dumps(payload, ensure_ascii=False, default=str) + "\n").encode("utf-8")
     with core._exclusive_file_lock(p):
-        fd = os.open(
-            str(p),
-            os.O_CREAT | os.O_WRONLY | os.O_APPEND | getattr(os, "O_BINARY", 0),
-            0o600,
-        )
-        try:
-            n = os.write(fd, data)
-            if n != len(data):
-                raise OSError(f"审计日志短写：{n}/{len(data)} 字节")
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        state_db.append_audit(core.WORKSPACE, payload, lock_path=p)
 
 
 def record(
@@ -129,17 +117,30 @@ def record(
             "reason": reason,
         }
         _append_line(payload)
-    except (OSError, ValueError, TypeError, core.Conflict) as e:
+    except (OSError, ValueError, TypeError, sqlite3.Error, core.Conflict) as e:
         print(f"audit: 写入失败（{type(e).__name__}: {e}），本轮审计可能少一条", file=sys.stderr)
+
+
+def _is_workspace_audit_path(p: Path) -> bool:
+    """该路径是否就是当前工作区的 ``state/audit.jsonl``；其它临时文件照旧读盘。"""
+    try:
+        return p.resolve() == audit_path().resolve()
+    except OSError:
+        return False
 
 
 def read_events(path: Path | None = None) -> list[dict[str, Any]]:
     """读回全部审计记录，按落盘顺序返回。空文件 / 不存在返回空列表。
 
+    只有传入的是当前工作区审计日志，才路由到统一库；其它路径（临时文件、
+    测试夹具）照旧直接读文件。
+
     坏行（半截行 / 非法 JSON）抛 ``ValueError``——回放前应先确认日志完整；
     调用方需要容错扫描时自行逐行解析。
     """
     p = path or audit_path()
+    if _is_workspace_audit_path(p):
+        return state_db.read_audit(core.WORKSPACE)
     if not p.exists():
         return []
     out: list[dict[str, Any]] = []

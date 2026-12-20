@@ -57,6 +57,8 @@ BACKUP_FILES = (
     "state/metrics.sql",
     "state/metrics.db",
     "state/audit.jsonl",
+    "state/time-read.jsonl",
+    "state/delivery.log",
     "state/events.json",
     "state/jscalendar.json",
     "AGENTS.md",
@@ -64,9 +66,9 @@ BACKUP_FILES = (
 )
 
 # history.db / tasks.db 跑在 WAL 模式，不能直接 `zip.write(主文件)`：已提交但还没
-# checkpoint 的事务留在 `*-wal` 里，只收主文件会悄悄丢掉最近一段。用 SQLite backup
-# API 先做一致性快照，见 `_snapshot_sqlite()`。
-SQLITE_ARCHIVE = ("state/history.db", "state/tasks.db")
+# checkpoint 的事务留在 `*-wal` 里，只收主文件会悄悄丢掉最近一段。rtc.db 用
+# DELETE journal，同样走 SQLite backup API 做一致性快照，见 `_snapshot_sqlite()`。
+SQLITE_ARCHIVE = ("state/history.db", "state/tasks.db", "state/rtc.db")
 
 # state/backups 只认程序自己写的三类；模型/人随手 cp 的 routines.<时间>.json 不进归档
 BACKUP_ROUTINE_PATTERNS = (

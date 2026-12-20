@@ -38,6 +38,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import rtc_calindex as calindex  # noqa: E402
 import rtc_clock  # noqa: E402
+import rtc_db as state_db  # noqa: E402
 import rtc_events as events  # noqa: E402
 import rtc_ics as ics  # noqa: E402
 
@@ -89,7 +90,7 @@ def plan_migration(workspace: Path, *, as_of: date | None = None) -> dict[str, A
     """投影计划：只读旧文件，算出将新增 / 已存在跳过 / 账本孤儿清单，不写盘。"""
     ref_day = _routine_ref_day(workspace, as_of)
     routine = _read_json(workspace / ROUTINE_REL)
-    state = _read_json(workspace / STATE_REL)
+    state = state_db.read_alarm_state(workspace, "current")
     envelope = events.load_events(workspace)
     ledger = _ledger_index(state)
     tz_offset = str((routine or {}).get("tzOffset") or events.DEFAULT_OFFSET)
@@ -170,7 +171,7 @@ def apply_migration(workspace: Path, backup_dir: Path, *, as_of: date | None = N
     backup = _backup(workspace, backup_dir)
 
     routine = _read_json(workspace / ROUTINE_REL)
-    state = _read_json(workspace / STATE_REL)
+    state = state_db.read_alarm_state(workspace, "current")
     envelope = events.load_events(workspace)
     ledger = _ledger_index(state)
     tz_offset = str((routine or {}).get("tzOffset") or events.DEFAULT_OFFSET)
@@ -294,7 +295,7 @@ def _project_to_ics(workspace: Path, as_of: date | None) -> tuple[list[dict[str,
     已在现有 ``.ics`` 里按别名命中的事件跳过，不重生、不换 uid。
     """
     routine = _read_json(workspace / ROUTINE_REL)
-    state = _read_json(workspace / STATE_REL)
+    state = state_db.read_alarm_state(workspace, "current")
     ledger = _ledger_index(state)
     tz_offset = str((routine or {}).get("tzOffset") or events.DEFAULT_OFFSET)
     tzid = str((routine or {}).get("timezone") or "").strip() or None
@@ -576,6 +577,9 @@ def rollback_ics(workspace: Path, backup_dir: Path) -> dict[str, Any]:
             shutil.rmtree(previous)
     elif cal.exists():
         shutil.rmtree(cal)
+
+    # 回滚先清统一库索引并删兼容镜像；备份里曾有旧索引的再按备份还原镜像。
+    state_db.clear_calendar_index(workspace)
 
     idx = calindex.index_path(workspace)
     idx_bak = backup_dir / "calendar-index.db.bak"
