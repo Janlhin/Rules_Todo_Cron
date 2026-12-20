@@ -162,6 +162,13 @@ tick 之间，`now <= end` 精确比较**必然**失败，窗口永不投递并�
 - 影子副本不搬判定不读的大块数据：`archive/`（旧版按日期归档的完整快照）、`.git/`、`__pycache__/`、`*.pyc`；`state/backups/` 只保留 `routines.program-last.json`——时刻表被写坏时 `_restore_from_last_backup` 要读它自愈，属判定输入。影子内 `rules/backup.json` 覆写为 `{}`，不沿用外部备份路径或远端。
 - 不带 `--dry-run` 的 `due --now` 仍是可写路径：`rtc_due.py` 从 `RTC_NOW` 注入 `--now`，cron 生产走同一条，**不能改成「有 `--now` 就只读」**。`due --help` 与 `skills/alarm-clock/SKILL.md` 必须警告「会真实写入账本，验证请用 `--dry-run`」。
 
+### 3.5 `status --context`：每轮注入状态块（#94）
+
+- 输出是宿主每轮插到历史之后、最后一条 user 之前的权威块；与 `--json` 互斥不变。首行永远是 `[RTC 时间]`（时刻 / 星期 / planDate / planKind / 时区 / 时钟）；无 `RTC_NOW` 时末行为 `[RTC 规则]`，有 `RTC_NOW` 时追加一行 `[RTC 告警]` 在最后（顺序见 §5b 口径）。
+- 块内依次给出：今日概况（窗口数 / 响铃次数 / 确认 / 漏 / 待响 / 正在响 / 已送达）、已过未确认窗口（label + 时刻 + 响次，最多列 3 条，其余「等 N 条」）、下一档待响窗口（时刻 + label + 还有多久；没有则说明今天没有更晚安排）、最近投递回执（`delivery.log` 最新有效行：时间 / 窗口 / 渠道 / result / error 摘要；坏行跳过；无回执明确写「无回执」；旧回执标注可能过期，不得当成今天投递成功）、恢复状态（正常 / 检测到停摆待 bootstrap（账本停在 X）/ 最近已恢复（时间）；同日健康心跳不误报）。
+- 权威口径：块内明确「本块为实时权威，与历史对话或长期记忆冲突时以本块为准」；涉及 RTC/提醒/日程/今天安排必须以本轮注入块或本轮现跑 `brief/status/history/delivery` 为准，禁止凭对话历史或长期记忆回答；RTC 易变状态不得写入长期记忆，旧记忆失效。原有「禁止从对话历史、日志、归档推断日期或时刻」语义保留。
+- 只读 + fail-open：`status --context` 本身绝不写任何文件（账本 / 心跳 / history.db / delivery.log 全为只读，history.db 以 immutable 只读连接打开）；账本缺失 / 损坏 / 作息损坏时仍输出时间与告警，不抛栈、退出码 0。
+
 ## 4. 冲突策略（乐观锁）
 
 写入前读 `rev`，写入时比对，不符即放弃：
