@@ -406,6 +406,8 @@ def _status_compat(out: str) -> str:
     data.pop("timezone_badge", None)
     data.pop("tzdata", None)
     data.pop("clock", None)
+    # #208 新增的当日时基违规计数字段，不参与旧基线逐字节比对。
+    data.pop("time_read_violations_today", None)
     return json.dumps(data, ensure_ascii=False, sort_keys=True, indent=2)
 
 
