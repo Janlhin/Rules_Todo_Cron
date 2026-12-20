@@ -269,6 +269,17 @@ python {{CODE_DIR}}/rtc_once.py 15:00 "用户说的事" --workspace {{WORKSPACE_
 > ⚠️ 不要自己建定时任务，不要写 `rules/routines.json`，不要往 `state/*.json` 里塞窗口。
 > 三种「一次性提醒」的 JSON 写法属于代码，不属于你；你只需要会用上面那条命令。
 
+## §3.1 事件 `create`：自然语言时间只走 `--when`
+
+给事件账本建一条带时间的事件（`rtc.py create`）时：
+
+- **用户给的是自然语言时间**（「今天 17:50 出门」「明天下午三点」）→ 一律
+  `python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} create --title "<事>" --when "<时间短语>"`。
+  解析交 `rtc_nlu` 本地确定性完成（用注入的权威 now + IANA 时区）——**不要自己把「今天 17:50」心算成 ISO 8601 / epoch 再传 `--start` / `--end`**。
+- **结构化 `--start` / `--end` 只给已验证或机器生成的精确值**，必须是带偏移的 ISO 8601（如 `2026-12-21T17:50:00+08:00`）；无偏移会被退出码 `3` 拒绝。
+- 成功后 **stdout 会回显 `uid` 与 RFC 9557 时间**（如 `2026-12-21T17:50:00+08:00[Asia/Shanghai]`）；先核对回显和用户原话一致，再回话。
+- 结构化时间若已过去 / 偏移与工作区时区不一致 / 距当前超过 10 年，stderr 会有 `⚠️` 警告（命令仍退出 `0`）：照实转述给用户，别当没看见。
+
 ## §4 响的时候说什么
 
 文案由 `rtc.py` 生成，格式固定：
@@ -444,6 +455,7 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} delivery-record --windo
 
 - ❌ 自己判断「现在该不该响」
 - ❌ 手改 `rules/routines.json` 里的日期（推迟用 `postpone` 命令）
+- ❌ 绕过 `create --when` 自己把自然语言时间心算成 ISO 8601 / epoch 再传 `--start` / `--end`（§3.1）
 - ❌ 手改 `rules/routines.json` 里的 `disabled`（停用用 `disable` 命令）
 - ❌ 新建、删除、修改定时任务（已装好的 `rtc-plan` / `rtc-due` / `rtc-report` 不许动；
   启用了可选汇报 job 时，`rtc-report-evening` / `rtc-followup` 同样不许动——
