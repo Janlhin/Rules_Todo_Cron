@@ -11,6 +11,7 @@
 | `task.schema.json` | 任务：ID、状态、截止日、分区 |
 | `event.schema.json` | L2 事件一等公民：title、稳定 uid、kind、起止、RRULE、owner、deadline、status、reminderPolicy（preRemind / ddlLadder / snooze）、旧 id 别名（影子账本；#116 旧 `.ics` 设计层，#182 P3/P4 未落地） |
 | `jscalendar.schema.json` | JSCalendar（RFC 8984）Event 子集：`start` 只收本地时间或 UTC 形式、`timeZone` 必填（UTC 可省但要显式）、允许 `x-rtc:*` 与未知属性（#182 模型层，见 `../docs/time-model.md`） |
+| `log.schema.json` | 只追加日志信封 v1：audit / time-read / delivery 三流共用，OTel 风格字段命名，域字段落 `attributes`（见 `../docs/logging-contract.md`） |
 | `golden/fixtures.jsonl` | M1-1（#220）共享黄金样本：固定输入 → 固定输出，逐字节比对；render 用例钉 canonical 对象 + 精确 RFC 9557 串，reject 用例钉稳定拒绝码；tzdb 版本记在头部 JSON 元数据，检查器单独报告版本偏差 |
 | `examples/*.json` | 可直接校验的示例实例 |
 | `../types/jscalendar.ts` | 由 `jscalendar.schema.json` 生成的 TypeScript 类型镜像（#197） |

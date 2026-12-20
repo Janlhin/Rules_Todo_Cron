@@ -147,13 +147,15 @@ class DeliveryRecordAtCase(_Workspace):
             "delivery-record", "--target", "wx", "--result", "ok", "--at", "2026-12-05T07:00"
         )
         self.assertEqual(rc, 0, err)
-        self.assertEqual(self.log_rows()[0]["at"], "2026-12-05T07:00:00-05:00", "12 月按 EST")
+        expected = "2026-12-05T07:00:00-05:00[America/New_York]"
+        self.assertEqual(self.log_rows()[0]["at"], expected, "12 月按 EST")
 
         rc, out, err = self.cli(
             "delivery-record", "--target", "wx", "--result", "ok", "--at", "2026-07-05T07:00"
         )
         self.assertEqual(rc, 0, err)
-        self.assertEqual(self.log_rows()[1]["at"], "2026-07-05T07:00:00-04:00", "7 月按 EDT，不是固定偏移")
+        expected = "2026-07-05T07:00:00-04:00[America/New_York]"
+        self.assertEqual(self.log_rows()[1]["at"], expected, "7 月按 EDT，不是固定偏移")
 
     def test_at_with_offset_is_preserved(self):
         rc, out, err = self.cli(
@@ -279,7 +281,7 @@ class ShanghaiByteIdenticalCase(_Workspace):
             "delivery-record", "--target", "wx", "--result", "ok", "--at", "2026-11-17T07:00"
         )
         self.assertEqual(rc, 0, err)
-        self.assertEqual(self.log_rows()[-1]["at"], "2026-11-17T07:00:00+08:00")
+        self.assertEqual(self.log_rows()[-1]["at"], "2026-11-17T07:00:00+08:00[Asia/Shanghai]")
 
 
 class LegacyFixedOffsetCase(_Workspace):

@@ -8,6 +8,7 @@
 
 ### Added
 
+- 2026-12-21：三条只追加流（`state/audit.jsonl` / `state/time-read.jsonl` / `state/delivery.log`）统一 v1 信封：`schemaVersion` / `id` / RFC 3339/9557 时间戳 / OTel 风格 `severityText`·`severityNumber` / `body` / `component` / `attributes`；新增 `contract/log.schema.json` 与 `docs/logging-contract.md`；`rtc.py logs verify` 结构校验入口；读取侧兼容旧格式与坏行 / 半行，旧行不重写不删除（#203）。
 - 2026-12-20：#182 P4 L2 事件定义账本切到 JSCalendar 对象真相：新增 `state/jscalendar.json` 账本（`rtc_jscalendar_store.py`，逐条过契约校验）与迁移工具 `rtc_jscalendar_migrate.py`（dry-run、幂等、归档非破坏到 `state/legacy/`、manifest 留哈希）；`rtc_events` / `rtc_ics_sync` 读写路径改走 JSC 账本，迁移后不再双写旧 `events.json` / `.ics` 真相文件；备份清单纳入 `jscalendar.json`。执行态账本 `alarms.json` 仍按运行账本 / 审计保留（time-model §9）。
 - 2026-12-20：#182 P3 JSCalendar ↔ ICS 双向转换薄层（`code/rtc_jscalendar_ics.py`）：`to_ics` / `from_ics` 覆盖事件字段、`x-rtc:` 扩展、`TZID`/`VTIMEZONE`/折行/`UID`/`STATUS`，周期规则与标准例外对象往返不丢；复用既有 `rtc_ics` 折行/转义/VTIMEZONE 原语，现有导出契约不动（issue #182 P3）。
 - 2026-12-19：`due --dry-run` 只读预演契约补档：在临时影子副本上跑完整判定（开火 / 过期 / missed / 回执豁免 / 推迟），真实 `alarms.json`、`history.db`、`audit.jsonl`、心跳与简报块一字节不写，stdout 用 `[dry-run]` 说明「本来会写什么」；`due --help` 与 alarm-clock 技能文档明确警告不带 `--dry-run` 的 `due --now` 会真实写账本（issue #170）。
