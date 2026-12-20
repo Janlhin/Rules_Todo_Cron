@@ -56,8 +56,9 @@
 `status --context` 本身只读、fail-open：账本 / 作息损坏或缺失时仍输出时间与告警，不写任何文件。
 脚本另做一条 Hermes 专属投递旁路（fail-open 只读）：读 `$HERMES_HOME/cron/jobs.json`（默认
 `%LOCALAPPDATA%/hermes`，`HERMES_HOME` 可覆盖）里 `name=rtc-due` 任务的 `last_delivery_error` /
-`last_error`，非空就在 context 末尾追加一行紧凑失败摘要；读不到、坏 JSON、任务缺失一律静默忽略，
-不改变 wire shape。`delivery.log` 可能停在旧回执，不能把旧 `ok` 当成今天投递成功。
+`last_error`，非空就在 context 末尾追加紧凑失败摘要；并用只读 `immutable` 连接查
+`$HERMES_HOME/cron/executions.db` 里该任务最近一条非 `suppressed` 执行，追加最近投递成功/失败与时刻。
+读不到、坏 JSON/SQLite、任务缺失一律静默忽略，不改变 wire shape。`delivery.log` 可能停在旧回执，不能把旧 `ok` 当成今天投递成功。
 
 `%LOCALAPPDATA%\hermes\config.yaml`（或 `$HERMES_HOME/config.yaml`）示例：
 

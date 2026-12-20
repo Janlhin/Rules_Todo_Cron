@@ -199,4 +199,4 @@ HERMES_HOME="$TEMP/hermes-hook-probe/home" hermes hooks test pre_llm_call
 
 - 包装脚本转发的不再只是「时间两行」：`rtc.py status --context` 现在输出完整实时状态块——时间、今日概况（响铃/确认/漏/待响/正在响/已送达）、已过未确认窗口、下一档、最近投递回执、恢复状态，以及权威口径（本块为实时权威；RTC/提醒/日程/今天安排以本轮注入或现跑命令为准，禁止凭对话历史或长期记忆回答；RTC 易变状态不得写入长期记忆，旧记忆失效）。块内保留原有「禁止从对话历史、日志、归档推断日期或时刻」语义。
 - 只读 + fail-open 不变：`status --context` 本身不写任何文件；账本/作息损坏或缺失时仍输出时间与告警。包装脚本 `platform/hermes-pre-llm-call.py` 只做转发，wire shape 仍是 `{"context": "..."}`，不新增字段、不 `block`。
-- Hermes 专属投递旁路（fail-open 只读）：`delivery.log` 可能停在旧回执（宿主没写回 `delivery-record`），不能把旧 `ok` 当成今天投递成功。钩子额外读 `$HERMES_HOME/cron/jobs.json`（默认 `%LOCALAPPDATA%/hermes`，`HERMES_HOME` 可覆盖）里 `name=rtc-due` 任务的 `last_delivery_error` / `last_error`，非空就在 context 末尾追加一行紧凑失败摘要；读不到、坏 JSON、任务缺失一律静默忽略，不阻塞会话。
+- Hermes 专属投递旁路（fail-open 只读）：`delivery.log` 可能停在旧回执（宿主没写回 `delivery-record`），不能把旧 `ok` 当成今天投递成功。钩子额外读 `$HERMES_HOME/cron/jobs.json`（默认 `%LOCALAPPDATA%/hermes`，`HERMES_HOME` 可覆盖）里 `name=rtc-due` 任务的 `last_delivery_error` / `last_error`，非空就在 context 末尾追加紧凑失败摘要；并用 `mode=ro&immutable=1` 只读查询 `$HERMES_HOME/cron/executions.db` 里该任务最近一条非 `suppressed` 执行，追加 `最近投递：成功/失败（started_at）`。读不到、坏 JSON/SQLite、任务缺失一律静默忽略，不阻塞会话。
