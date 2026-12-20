@@ -33,6 +33,9 @@ description: 例行播报。被 cron 在每个整点唤醒时，按"星期×小�
 | 汇报 | `tasks.md` 的 Today（今天）+ `tasks-completed.md` 最近一天（昨天） |
 | 跟进 | `tasks.md` 的 Today，只看未完成 |
 | 总结 | `tasks.md` 的 Today（做完/没做）+ 明日预告（`待安排（有日期）` 里明天到期的、以及明天是周六/周日的专项） |
+| 时基 | `rtc.py now`（必须先取） |
+
+**取时基在最前面**：动手读任何状态文件之前，先跑一次 `rtc.py now --caller <early-report / follow-up / evening-report>`，用它返回的时刻判断"今天 / 过期 / 待响"。上下文里的历史时间不算数，不许跨轮复用。早报、跟进、晚报都要先取时基并写日志；只有晚报在播报末尾出时基自检行，早报与跟进不占播报版面。
 
 **只读这两个文件 + `{{STATE_DIR}}/alarms.json`（仅 20:00 用）。** 不要去翻 `memory/`、`errors.md`，除非用户问。
 
@@ -61,11 +64,25 @@ node {{CODE_DIR}}/metrics.mjs sync --state {{STATE_DIR}}
 
 **第二件：自检行**
 
-读 `state/alarms.json`，在总结末尾加一行——
+读 `state/alarms.json`，在总结末尾加一行——时基自检行排在正文之后、这行之前：
 
 ```
 今日闹钟：{{WINDOW_COUNT}} 个窗口，响 18 次，确认 3 / 漏 1 / 未到 0
 ```
+
+时基自检行只有晚报出：
+
+```
+🕐 时基：rtc now = YYYY-MM-DD HH:MM（本次已回读）｜当日违规 N 次
+```
+
+本轮没回读权威时间、沿用了上下文时间时，换成违规行（偏差超 5 分钟才亮 ⚠️ 并写偏差量）：
+
+```
+🕐 时基：⚠️ 本次未回读权威时间，沿用上下文时间 YYYY-MM-DD HH:MM（偏差 +12h33m）｜当日违规 N 次
+```
+
+违规数取自 `state/time-read.jsonl` 当日 `source=context_inferred` 条数。早报与跟进不出这一行，但同样必须先跑 `rtc.py now` 留痕。
 
 算法：
 

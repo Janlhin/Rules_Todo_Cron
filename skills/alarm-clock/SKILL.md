@@ -75,6 +75,17 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} now
 
 - 日期、星期、时区**只认它的输出**。上下文里最后出现过的日期、某条提醒文案里的日期，
   都不等于「今天」；会话闲置几天后被唤醒，历史里的日期尤其不能当现在。
+- 每次 `rtc now` 都会往 `state/time-read.jsonl` 留痕一条；播报场景用 `--caller` 标注
+  `early-report` / `follow-up` / `evening-report` / `ad-hoc`，便于事后核对每档有没有回读权威时间。
+- 没回读权威时间、沿用了上下文里的历史时间（违规）时，用 `time-read` 命令登记，不许自己改日志：
+
+  ```bash
+  python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} time-read \
+    --source context_inferred --value "<上下文里的 ISO 时间>" --caller evening-report --self-check
+  ```
+
+  `context_inferred` 必须带非零偏差（`--self-check` 按权威 now 自动算，或 `--stale-ms` 给非零值）；
+  `rtc.py status` 会统计当日 `context_inferred` 违规次数。
 - 时区标注只认 `now` / `status` 的统一输出（如「北京时间 UTC+08:00」），不要自己按偏移拼。
 - 安装时若被问到「你在哪个时区」：系统探测值只是建议，用户选择优先；探测不到 IANA 名时
   必须让用户确认，不要默认当成北京时间。`--yes` 只用于 CI / 宿主非交互安装。

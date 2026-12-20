@@ -40,6 +40,8 @@
   `json.dumps({"context": out}, ensure_ascii=False)`；失败或空输出就什么都不打印。
   绝不用 `action: block` 或非零退出码当报警——那会把整轮对话毙掉。
 
+**时基留痕（issue #208）**：模型每轮判断时间前先跑 `rtc.py now`（播报场景带 `--caller early-report / follow-up / evening-report / ad-hoc`），每次回读往 `state/time-read.jsonl` 追加一条；没回读而沿用上下文时间记 `source=context_inferred` 违规，用 `rtc.py time-read --source context_inferred --value <ISO 时间> --self-check` 登记。`rtc.py status` 输出当日违规次数；只有晚报播报末尾出时基自检行，早报与跟进只写日志不出行。
+
 实测报告见 PR #192（分支 `docs/issue-183-host-probe` 的 `docs/host-hermes-hooks.md`）：
 `on_session_prompt` 是观察者钩子（返回值丢弃），不可用于注入；`pre_llm_call` 每轮一次、0.5s 量级，可用。
 
