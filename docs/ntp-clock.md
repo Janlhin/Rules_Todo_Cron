@@ -197,6 +197,7 @@ clock --all
 | `quorum 不足` | 看 `health` 里 `backoff` / `fail` 计数；单区全挂属正常，别区凑齐即可；退避到点会自动重试 |
 | 缓存一直 stale | 查是否被误判重启（monotonic / bootTime 跳变）；可删除 `state/ntp-cache.json` 强制重查 |
 | 某域名时通时不通 | 同域多 IP 个别超时属正常，模块会换 IP；连续失败才进退避 |
+| `rtc.py due` exit 3：外部 NTP 不可用 | 看 `state/clock-failures.json` 的 `pending/count/failures` 与 `state/ntp-health.json`；这是时钟故障，不是宿主停摆，下一成功 tick 只补计划、不报「刚恢复」、不唤醒模型。真实例：2026-12-20 20:10:45 失败，20:05/20:15 正常；2026-12-19 00:00:33 失败后 00:05:34 曾被旧逻辑误判停摆。经 `rtc_due.py` cron 入口时该错误会静默退出 0（stdout 空，不投微信），仅本地 stderr 留诊断；其他错误仍非 0 |
 
 ## 11. 残余风险：UDP SNTP 没有 NTS
 
@@ -214,5 +215,55 @@ clock --all
 | `rules/ntp.json` | 80 源清单、批次与超时 / 退避参数、源地址策略 |
 | `state/ntp-cache.json` | 运行时锚点缓存（工作区内生成，不入库） |
 | `state/ntp-health.json` | 运行时健康台账（工作区内生成，不入库） |
+| `state/clock-failures.json` | due 因 `ClockUnavailable` 退 3 的时钟故障证据（无墙钟时间戳；下一成功 tick 清 `pending` 并写可信 `resolvedAt`） |
 
 模块只依赖 Python 标准库，不引入第三方 NTP 客户端。
+
+## 13. 瞬时失败治理与低成本配置评估（策略未改，待确认）
+
+### 现场证据
+
+- 当前 `rtc.py clock --refresh --json` 正常：`ok=true`、`quorum=13`、覆盖 7 个 region
+  （本次展示样本列出 6 个 region）、`offset≈0.525s`、`sourceIp=192.168.124.2`、
+  `rtt 0.05–0.22s`。
+- 宿主 `rules/ntp.json` 与仓库一致：80 个源、7 个 region；`probeBatchSize=16`、
+  `maxBatches=3`、`perSourceTimeoutSec=2.0`、`perSourceRetries=2`、
+  `perSourceBudgetSec=4.0`、`totalBudgetSec=8.0`、`cacheTtlSec=60`、`maxStaleSec=300`、
+  `minQuorum=3`、`minRegions=3`。
+- 宿主 `state/ntp-health.json` 检查时 79 个服务器 `failCount=0`，`state/ntp-cache.json`
+  `syncedAt=2026-12-20T15:56:33Z`（本地 23:56:33）、`offset≈0.5247s`、`quorum=13`。
+- 真实瞬时失败证据：`rtc-due` 2026-12-20 20:05:36 成功（缓存锚点刷新），20:10:45
+  退出 3「拒绝使用本机时间：外部 NTP 不可用」，20:15:47 恢复 completed/silent；
+  20:10:45 的 cron incident 已 resolved。20:05:36 → 20:10:45 间隔 **309 秒**，刚好
+  超过 `maxStaleSec=300s`：上一轮缓存还在 5 分钟边缘，下一 tick 探测失败就无缓存可退。
+- 2026-12-19 00:00:33 同类 exit 3 后，00:05:34 因跨日旧 `planDate` + 旧心跳被旧逻辑
+  误判为 `host_outage`（已由本次 `clock-failures.json` 治理修复）。
+
+### 低成本选项（建议排序，均未改 `rules/ntp.json`）
+
+1. **`maxStaleSec` 300 → 360–420s（最直接、成本最低，建议 360s 起步）**：cron 周期是
+   300s，而 `maxStaleSec` 也是 300s，等于不给任何 tick 抖动留余量（本次 309s 即失守）。
+   放宽到 360s 可容忍 1 个失败 tick（下一次 300s 后恢复），可信时间最多多用约 60s 的
+   旧锚点，远小于当前 0.525s 校准误差量级；仍坚持失败关闭，不碰本机墙钟。是否放宽
+   属于策略变更，**先汇报等用户同意**，本 PR 不改默认配置。
+2. **源清单保持 80 个不动**：7 region / 80 域名、健康台账 79/79 fail=0，现场 quorum=13
+   已远超 `minQuorum=3,minRegions=3`；瞬时失败更像单轮探测/网络抖动，继续堆源收益低。
+3. **健康台账保持现有退避阶梯**：30s → 60s → … → 3600s 且成功即清零，现有现场几乎全
+   健康；在没拿到 20:10 失败那轮具体失败源之前，不建议改退避或永久拉黑。
+4. **不建议先调超时/重试**：实测 RTT 0.05–0.22s，`perSourceTimeoutSec=2.0` 已很宽松；
+   冷探测本来就要 9–16s（受总预算影响），继续加时/加批只会拉长 tick，可能靠近下一
+   tick，且不解决缓存边界问题。
+5. **不建议放宽可信时钟**：不引入本机墙钟兜底、不跳过 quorum/region 门禁；时钟故障只
+   留证据并按「非停摆」处理，不用不可信时间改账本。
+
+### 失败不推微信（入口静默，不改 Hermes job）
+
+- 现场 `hermes cron jobs.json`：`rtc-due` 的 `deliver=weixin`、`failure_deliver=weixin`；
+  所以直接退 3 会在 20:10:45 把真实失败文案推到微信。
+- 处理放在 `rtc_due.py`：捕获 `rtc.main(argv)` 输出，仅当 `rc==3` 且 stderr 精确含
+  `拒绝使用本机时间：外部 NTP 不可用` 时，本地 stderr 写诊断并以 **0 退出**、stdout
+  保持空——Hermes 把该 tick 记成 silent/ok，不触发 `failure_deliver`；`clock-failures.json`
+  证据仍保留（`pending=true`、`count` 递增），下一成功 tick 仍走「时钟故障不算停摆」，
+  不会被静默绕过。其他 rc!=0（如账本损坏的校验失败）原样返回失败。
+- 取舍说明：若把 `rtc-due` 的 `failure_deliver` 改为 `local` 或关闭，会连带静默
+  账本损坏、配置错误等真实故障；因此不改该 job 配置，也不动其他 cron。

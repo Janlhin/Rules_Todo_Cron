@@ -37,6 +37,9 @@ import rtc_recovery as recovery  # noqa: E402
 
 ERRORS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}")
 MARKER_NAME = ".wake-material.json"
+# bootstrap 接力只认刚发生的 recovery 事件：超过这个窗口的旧事件不是本次唤醒依据，
+# 避免删掉 marker 后把几天前的旧停摆重新喂给模型（费用护栏：只有新停摆才唤醒）。
+RECOVERY_EVENT_HANDOFF_MAX_SEC = 3600
 
 
 def _read_errors_open(workspace: Path) -> list[str]:
@@ -105,16 +108,42 @@ def _outage_identity(now: datetime, attempt_at: datetime | None, ledger_stale: b
       1. 直连判定：心跳陈旧 + 账本滞后（wake 没跟在 bootstrap 后面跑时）；
       2. bootstrap 接力：``due --bootstrap`` 已归档并在 events 表记了 recovery
          事件，账本被补建后已是今天，直连判定会看不见停摆，这里按同一身份接回。
+         只接最近一小时内的事件；更旧的是历史遗留，不能再次触发模型。
+    上一 tick 因外部 NTP 不可用留下 ``clock-failures.json`` 待处理证据时，
+    这不是宿主停摆：直连和接力都不算，不喂素材、不唤醒。
     """
-    direct = recovery.detect_outage(now, attempt_at, bootstrap=True, ledger_stale=ledger_stale)
+    clock_fault = core.clock_failure_pending()
+    direct = recovery.detect_outage(
+        now,
+        attempt_at,
+        bootstrap=True,
+        ledger_stale=ledger_stale,
+        clock_fault=clock_fault,
+    )
     if direct:
         return recovery.outage_identity(attempt_at)
+    if clock_fault:
+        return None
     try:
         recovery_events = [e for e in hist.events() if e.get("kind") == "recovery"]
     except (OSError, sqlite3.Error):
         return None
-    if recovery_events:
-        return str(recovery_events[-1].get("note") or "") or None
+    for event in reversed(recovery_events):
+        note = str(event.get("note") or "")
+        if not note:
+            continue
+        raw_ts = event.get("ts")
+        if not raw_ts:
+            continue
+        try:
+            ev_dt = datetime.fromisoformat(str(raw_ts))
+        except ValueError:
+            continue
+        if ev_dt.tzinfo is None:
+            ev_dt = ev_dt.replace(tzinfo=now.tzinfo)
+        age = (now - ev_dt).total_seconds()
+        if 0 <= age <= RECOVERY_EVENT_HANDOFF_MAX_SEC:
+            return note
     return None
 
 

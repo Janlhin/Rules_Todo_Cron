@@ -31,7 +31,7 @@
 | 排查指南 | 故障排查、备份与恢复 | [troubleshooting.md](troubleshooting.md) |
 | 恢复流程 | 备份与还原步骤 | [RESTORE.md](RESTORE.md) |
 | 远端私有仓库同步 | GitHub / GitLab / HuggingFace 私有库的第三层备份：配置、token、dry-run、恢复 | [remote-sync.md](remote-sync.md) |
-| 重启唤醒钩子 | 开机/登录钩子生成、wake 素材口径、宿主侧未验证项与边界（issue #104） | [boot-wake.md](boot-wake.md) |
+| 重启唤醒 | 开机/登录钩子生成、wake 素材口径、零系统设置 rtc-due 唤醒 + 费用护栏、NTP 故障不误报/静默（issue #94/#104） | [boot-wake.md](boot-wake.md) |
 
 ## 记录与实测
 

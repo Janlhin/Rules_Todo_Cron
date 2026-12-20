@@ -961,6 +961,89 @@ def read_heartbeat_attempt() -> datetime | None:
         return None
 
 
+CLOCK_FAILURES_NAME = "clock-failures.json"
+
+
+def clock_failures_path() -> Path:
+    """时钟故障证据文件；只供恢复判定区分「NTP 不可用」与「宿主停摆」。"""
+    return WORKSPACE / "state" / CLOCK_FAILURES_NAME
+
+
+def _read_clock_failures() -> dict[str, Any]:
+    p = clock_failures_path()
+    if not p.exists():
+        return {}
+    try:
+        data = load_json(p)
+    except (Validation, ValueError, OSError, TypeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_clock_failures(data: dict[str, Any]) -> None:
+    p = clock_failures_path()
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name(p.name + ".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, p)
+    except OSError as e:
+        print(f"clock-failures: 写入失败 {e}", file=sys.stderr)
+
+
+def record_clock_failure() -> None:
+    """记下一次 due 因外部 NTP 不可用（ClockUnavailable）而退 3 的证据。
+
+    绝不使用本机墙钟：不写时间戳、不碰账本 / 心跳 / 审计。只递增失败计数并
+    附上最后一次可信的 ``heartbeat.attemptAt``，供下一个成功取时的 tick 识别
+    「心跳陈旧是时钟不可用导致的，不是宿主停摆」。写不进去只报 stderr，
+    不能反过来掩盖 due 的退出码 3。
+    """
+    data = _read_clock_failures()
+    try:
+        count = int(data.get("count") or 0) + 1
+    except (TypeError, ValueError):
+        count = 1
+    failures = data.get("failures")
+    events: list[Any] = list(failures) if isinstance(failures, list) else []
+    hb_attempt = read_heartbeat_attempt()
+    hb_ok = read_heartbeat()
+    events.append(
+        {
+            "seq": count,
+            "lastHeartbeatAttemptAt": hb_attempt.isoformat() if hb_attempt else None,
+            "lastHeartbeatOkAt": hb_ok.isoformat() if hb_ok else None,
+        }
+    )
+    data.update(
+        {
+            "pending": True,
+            "count": count,
+            "failures": events[-20:],
+        }
+    )
+    data.pop("resolvedAt", None)
+    _write_clock_failures(data)
+
+
+def clock_failure_pending() -> bool:
+    """上一 tick 是否留下了尚未被成功取时 tick 消化的时钟故障证据。"""
+    return _read_clock_failures().get("pending") is True
+
+
+def clear_clock_failure(now: datetime) -> None:
+    """时钟已恢复且 due 判定走完：保留证据、清除待处理标记。
+
+    ``resolvedAt`` 用本次已校准的可信 ``now``，不是本机墙钟。
+    """
+    data = _read_clock_failures()
+    if not data:
+        return
+    data["pending"] = False
+    data["resolvedAt"] = now.isoformat()
+    _write_clock_failures(data)
+
+
 def self_check(
     state: dict[str, Any],
     now: datetime,
@@ -2808,6 +2891,7 @@ def _cmd_due(args: argparse.Namespace) -> int:
     for line in take_notices():
         print(line)
     tz = resolve_tz(routine)
+    clock_fault_pending = clock_failure_pending()
     if args.now:
         now = parse_iso(args.now, tz)
     elif dry_run:
@@ -2816,7 +2900,12 @@ def _cmd_due(args: argparse.Namespace) -> int:
         if not calibrated:
             print("[dry-run] ⚠ 未校准：外部 NTP 不可用，已降级使用本机时钟")
     else:
-        now = now_for(routine)
+        try:
+            now = now_for(routine)
+        except rtc_clock.ClockUnavailable:
+            # 不用本机墙钟硬算，也不改账本/心跳；只留一份无墙钟时间戳的故障证据。
+            record_clock_failure()
+            raise
     pre_state = deepcopy(load_state()) if dry_run else None
     # 先记下「本次刷新之前」的心跳：自检要看的是上一次到底有没有判完，
     # 不能拿自己刚写的 attemptAt 冒充证据。
@@ -2824,13 +2913,22 @@ def _cmd_due(args: argparse.Namespace) -> int:
     hb_attempt_before = read_heartbeat_attempt()
     touch_heartbeat(now)  # attemptAt：进入即记，失败也留痕
     try:
-        rc = _due_eval(args, routine, tz, now, outage_attempt=hb_attempt_before)
+        rc = _due_eval(
+            args,
+            routine,
+            tz,
+            now,
+            outage_attempt=hb_attempt_before,
+            clock_fault_pending=clock_fault_pending,
+        )
     except _DueConflict:
         # 冲突时判定确实跑完了（只是账本没写成）：按 #67 口径，心跳仍记 ok——
         # 心跳回答的是「调度器还在不在判」，不是「这次写没写成」。
         # 但自检不能借这次机会投递告警：它对账的是旧账本，喊出来的多半是假警报。
         # 对外仍是空 stdout + 退出 0。
         touch_heartbeat(now, ok=True)
+        if clock_fault_pending:
+            clear_clock_failure(now)
         return 0
     if rc == 0:
         # 自检跟着 due 走：plan 一天只跑一次，崩了 due 还活着。
@@ -2845,6 +2943,8 @@ def _cmd_due(args: argparse.Namespace) -> int:
             ):
                 emit_alert_once("self:" + line, line, now)
         touch_heartbeat(now, ok=True)  # lastOkAt：判定完整走完（含静默）
+        if clock_fault_pending:
+            clear_clock_failure(now)
     if dry_run:
         post_state = load_state()
         print(
@@ -2921,6 +3021,7 @@ def _due_eval(
     now: datetime,
     *,
     outage_attempt: datetime | None = None,
+    clock_fault_pending: bool = False,
 ) -> int:
     """due 的判定主体。返回 0 表示「判定完整走完」（含正确判为静默）。"""
     state = load_state()
@@ -2935,6 +3036,7 @@ def _due_eval(
         outage_attempt,
         bootstrap=bool(getattr(args, "bootstrap", False)),
         ledger_stale=ledger_stale,
+        clock_fault=clock_fault_pending,
         errors=errors,
     )
     rebuilt = old is None or old.get("planDate") != today

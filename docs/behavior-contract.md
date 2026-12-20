@@ -240,6 +240,8 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 - 同一停摆以停摆前最后一次 `attemptAt` 为身份，`events` 记一条 `kind=recovery`；重复核对不二次归档、不重复投递。
 - 恢复提示只有一条，走 `due` stdout；归档写入冲突时不投递、下一 tick 重试（冲突时账本尚未推进，沿用 due 静默口径）；归档已写成后提示即时投递，后续 fire 写入冲突不吞掉这条已落盘的提示。
 - `due --bootstrap` 是宿主重启钩子的显式核对入口，不新增子命令；心跳新鲜或账本是今天时不伪造停摆。
+- **时钟不可用不算宿主停摆**：`due` 因 `rtc_clock.ClockUnavailable` 退出 3 的 tick 必须在 `state/clock-failures.json` 留证据（`pending=true`、`count`、`failures[].lastHeartbeatAttemptAt/lastHeartbeatOkAt`）；**不得使用本机墙钟时间戳**，也不得改动账本/心跳/审计。下一个成功取时的 tick 带 `clock_fault=True` 进入恢复判定：照常补建当天计划，但 `detect_outage` 返回 false，不归档 `host_outage`、不输出「刚恢复」、不记 `recovery` 事件、不触发 `rtc_wake` / 模型唤醒；判定走完后清 `pending`，用可信 `now` 写 `resolvedAt` 保留证据。`rtc_wake` / `rtc_due_wake` 也必须在时钟故障待处理时跳过；bootstrap 接力只认最近 1 小时内的 `recovery` 事件，旧事件不得再次唤醒。`rtc_due.py` 入口对「`rc==3` 且 stderr 精确含 `拒绝使用本机时间：外部 NTP 不可用`」改判为静默成功退出 0（stdout 空、本地 stderr 留诊断、保留 `clock-failures.json` 证据与 `pending`），避免 `failure_deliver=weixin` 把瞬时 NTP 故障推到微信；其他真实脚本错误仍保持非 0 与失败通知，不改任何 Hermes job 的 `failure_deliver`。
+- **零系统设置唤醒**：扩展现有 `rtc-due`（不装登录任务、不加 cron/常驻进程、不改系统设置）；只有本次 due 新产生 `recovery` 事件才走 `rtc_wake.py` → Hermes 非交互入口。费用护栏：健康 tick 0 次模型调用；同一停摆 identity 只调用 1 次（成功或失败都记 `model_call`，不重试）；新停摆才允许再次调用；空素材绝不启模型；默认单日上限 3 次（`RTC_WAKE_DAILY_CAP`，0 关闭）；`state/wake-calls.jsonl` 只记元数据不记 prompt/素材/回复；子进程隐藏（Windows `CREATE_NO_WINDOW`）、带超时、fail-open 不影响 due stdout/退出码；锁防重叠。
 
 ## 5c. 审计日志契约（`state/audit.jsonl`）
 
