@@ -36,7 +36,6 @@ import rtc_core as core  # noqa: E402
 import rtc_event_cmd as event_cmd  # noqa: E402
 import rtc_events as events  # noqa: E402
 import rtc_history as hist  # noqa: E402
-import rtc_ics as ics  # noqa: E402
 
 RTC = REPO / "code" / "rtc.py"
 REPORT = REPO / "code" / "rtc_report.py"
@@ -364,7 +363,7 @@ class TestEventCreateFromPhrase(_WorkspaceCase):
                 self.assertEqual(rc, 2, err)
                 self.assertEqual(self.load()["events"], [])
 
-    def test_create_writes_source_calendar_and_plan_sees_once_event(self):
+    def test_create_once_event_lands_in_ledger_and_plan_sees_it(self):
         self.write_routine()
         rc, _, err = self.cli(
             "create",
@@ -378,7 +377,9 @@ class TestEventCreateFromPhrase(_WorkspaceCase):
             FIXTURE_NOW,
         )
         self.assertEqual(rc, 0, err)
-        self.assertEqual(len(ics.load_all_events(self.ws)), 1, "create 必须并入 .ics 源真相")
+        catalog = events.all_events(events.load_events(self.ws))
+        self.assertEqual(len(catalog), 1, "create 必须落事件账本（JSC 真相 / 未迁移回退影子）")
+        self.assertEqual(catalog[0].get("title") or catalog[0].get("summary"), "交材料")
         rc, _, err = self.cli("plan", "--now", FIXTURE_NOW)
         self.assertEqual(rc, 0, err)
         state = json.loads((self.ws / "state" / "alarms.json").read_text(encoding="utf-8"))
