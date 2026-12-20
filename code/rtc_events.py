@@ -164,9 +164,9 @@ def rrule_for_window(
 ) -> str | None:
     """旧窗口 → RFC 5545 RRULE 字符串；一次性窗口返回 ``None``。
 
-    只覆盖旧模型能表达的 DAILY / WEEKLY + BYDAY；YEARLY / MONTHLY / INTERVAL /
-    BYSETPOS 等由后续 phase 接入。``validUntil`` 收敛为 ``UNTIL``，且按事件时区
-    产出 date-time（当日 23:59:59 + 偏移），不用 date-only。
+    覆盖旧模型能表达的 DAILY / WEEKLY + BYDAY / MONTHLY + BYMONTHDAY（``byMonthDay``）；
+    YEARLY / INTERVAL / BYSETPOS 等由后续 phase 接入。``validUntil`` 收敛为 ``UNTIL``，
+    且按事件时区产出 date-time（当日 23:59:59 + 偏移），不用 date-only。
     """
     if w.get("oneOff"):
         return None
@@ -174,15 +174,22 @@ def rrule_for_window(
     byday: list[str] = []
     for dt in w.get("dateTypes") or []:
         byday.extend(_DATE_TYPE_DAYS.get(str(dt), []))
+    seen: list[str] = []
+    for day_code in byday:
+        if day_code not in seen:
+            seen.append(day_code)
+    month_days = sorted({int(d) for d in (w.get("byMonthDay") or [])})
 
     parts: list[str]
-    if not byday or set(byday) >= _ALL_WEEK:
+    if month_days:
+        # 每月固定日（#185）：FREQ=MONTHLY;BYMONTHDAY=n[,m...]。
+        # dateTypes 仍生效时按 RFC 5545 叠加 BYDAY 过滤（两个 BYxxx 是交集语义）。
+        parts = ["FREQ=MONTHLY", f"BYMONTHDAY={','.join(str(d) for d in month_days)}"]
+        if seen and set(seen) < _ALL_WEEK:
+            parts.append(f"BYDAY={','.join(seen)}")
+    elif not seen or set(seen) >= _ALL_WEEK:
         parts = ["FREQ=DAILY"]
     else:
-        seen: list[str] = []
-        for day_code in byday:
-            if day_code not in seen:
-                seen.append(day_code)
         parts = ["FREQ=WEEKLY", f"BYDAY={','.join(seen)}"]
 
     until = w.get("validUntil")
