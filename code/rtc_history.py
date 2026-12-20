@@ -284,6 +284,31 @@ def events(
         con.close()
 
 
+def events_readonly() -> list[dict[str, Any]]:
+    """只读打开 history.db 查 events；库不存在 / 读不动时返回空列表。
+
+    与 ``events()`` 不同：这条路径**绝不**建库、不跑 DDL、不写 WAL——供
+    ``status --context`` 这类每轮只读入口使用，避免把空工作区戳出一个 history.db。
+    """
+    path = history_db()
+    if not path.exists():
+        return []
+    try:
+        # immutable=1：只读巡检，不做 WAL 恢复、不创建/改动 -shm/-wal sidecar。
+        con = sqlite3.connect(f"file:{path.as_posix()}?mode=ro&immutable=1", uri=True)
+        try:
+            cur = con.execute(
+                "SELECT ts, date, window_id, item_id, kind, from_date, to_date, note, actor, source "
+                "FROM events ORDER BY id"
+            )
+            cols = [c[0] for c in cur.description]
+            return [dict(zip(cols, r, strict=False)) for r in cur.fetchall()]
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return []
+
+
 def has_day(day: str) -> bool:
     return bool(rows_for_day(day))
 

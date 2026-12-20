@@ -23,7 +23,7 @@
 
 | # | 决定 | 落地形态 |
 |---|---|---|
-| ① | 每轮注入权威时间 | `pre_llm_call` 钩子 → 包装脚本跑 `rtc.py status --context`，stdout 必须是 `{"context": "..."}`；内容落在**本轮 user 消息末尾**，每轮一次 |
+| ① | 每轮注入 RTC 实时状态 | `pre_llm_call` 钩子 → 包装脚本跑 `rtc.py status --context`，stdout 必须是 `{"context": "..."}`；块内含时间、今日概况、欠账、下一档、最近投递、恢复状态与权威口径；内容落在**本轮 user 消息末尾**，每轮一次 |
 | ② | 不新增 cron | 保持 `rtc-plan` / `rtc-due` / `rtc-report` 三条；晚报（#137）与催办模板暂不启用（先解 #180 文案冲突） |
 | ③ | 不装开机唤醒 | #159 的 boot hook 代码保留但**不启用**；宿主已随登录自启，#104 不按完成关闭 |
 | ④ | `RTC_NOW` 生产清空 | 宿主侧 cron 环境与启动脚本各清一处；`rtc.py status` 检测到它就多打一行「调试开关，生产不得开启」（不改判定、不改退出码，本地回放照旧可用） |
@@ -36,7 +36,7 @@
 - **落点是 user 消息末尾，不是 system 消息**。`AGENTS.md` 的契约写的是「system 消息插在历史之后、
   最后一条 user 之前」；shell hook 做不到。真要插成 system 消息，得用宿主插件的
   `select_context()`（`agent/context_engine.py`），属宿主插件开发，**超出 #183 范围**。
-- **钩子输出必须是 JSON**：`rtc.py status --context` 的三行纯文本会被静默丢弃。包装脚本要
+- **钩子输出必须是 JSON**：`rtc.py status --context` 的多行纯文本会被静默丢弃。包装脚本要
   `json.dumps({"context": out}, ensure_ascii=False)`；失败或空输出就什么都不打印。
   绝不用 `action: block` 或非零退出码当报警——那会把整轮对话毙掉。
 
@@ -52,6 +52,12 @@
 也可用 `RTC_HOOK_SCRIPTS_DIR` / `RTC_HOOK_WORKSPACE` 覆盖。脚本在 Windows 上显式传
 `--workspace` 并设置子进程 cwd，避免「cwd 不是工作区」陷阱；成功输出
 `{"context": "..."}`，失败或空输出静默退出 0，绝不输出 `action: block`。
+
+`status --context` 本身只读、fail-open：账本 / 作息损坏或缺失时仍输出时间与告警，不写任何文件。
+脚本另做一条 Hermes 专属投递旁路（fail-open 只读）：读 `$HERMES_HOME/cron/jobs.json`（默认
+`%LOCALAPPDATA%/hermes`，`HERMES_HOME` 可覆盖）里 `name=rtc-due` 任务的 `last_delivery_error` /
+`last_error`，非空就在 context 末尾追加一行紧凑失败摘要；读不到、坏 JSON、任务缺失一律静默忽略，
+不改变 wire shape。`delivery.log` 可能停在旧回执，不能把旧 `ok` 当成今天投递成功。
 
 `%LOCALAPPDATA%\hermes\config.yaml`（或 `$HERMES_HOME/config.yaml`）示例：
 

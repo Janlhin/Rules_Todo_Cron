@@ -14,6 +14,7 @@ from typing import Any
 import rtc_clock
 import rtc_core as core
 import rtc_history as history
+import rtc_recovery as recovery
 import rtc_timeread as timeread
 
 # ---------------------------------------------------------------- 历史日程查询
@@ -576,8 +577,124 @@ def rtc_now_warning() -> str | None:
     return f"{_RTC_NOW_MESSAGE}（当前值 {raw}）" if raw else _RTC_NOW_MESSAGE
 
 
+def _clock_pair(entry: dict[str, Any]) -> tuple[str | None, str | None]:
+    """窗口起止的 HH:MM；字段缺或时刻非法时对应位置给 None。"""
+    try:
+        start = datetime.fromisoformat(str(entry["start"]))
+        end = datetime.fromisoformat(str(entry["end"]))
+        return start.strftime("%H:%M"), end.strftime("%H:%M")
+    except (KeyError, ValueError, TypeError):
+        return None, None
+
+
+def _profile(state: dict[str, Any] | None) -> dict[str, int]:
+    """汇总今日窗口的状态计数；读不到账本时全零。"""
+    tally = {
+        "total": 0,
+        "fires": 0,
+        "acked": 0,
+        "missed": 0,
+        "pending": 0,
+        "ringing": 0,
+        "delivered": 0,
+    }
+    if not state:
+        return tally
+    for w in state.get("windows") or []:
+        if not isinstance(w, dict):
+            continue
+        tally["total"] += 1
+        tally["fires"] += int(w.get("fireCount") or 0)
+        st = str(w.get("state") or "")
+        if st in tally:
+            tally[st] += 1
+    return tally
+
+
+def _owing_windows(
+    state: dict[str, Any], now: datetime
+) -> list[tuple[dict[str, Any], str | None, str | None]]:
+    """已过还没确认的窗口，与 brief 的「欠着的 / 未确认」同口径。
+
+    - 正在响的窗口；
+    - 要求确认（ack_policy=required）且已过期未确认的 missed / never_fired，
+      以及已到点的 pending；
+    - 可选确认（optional）响过但没回话的 delivered（无 ackedAt）。
+
+    显式禁用 / 已取消的窗口不算欠账。
+    """
+    owing: list[tuple[dict[str, Any], str | None, str | None]] = []
+    for w in state.get("windows") or []:
+        if not isinstance(w, dict):
+            continue
+        if w.get("disabled") or w.get("cancelledAt"):
+            continue
+        st = str(w.get("state") or "")
+        start_s, end_s = _clock_pair(w)
+        policy = str(core.ack_policy(w) or "")
+        start_iso = str(w.get("start") or "")
+        is_owing = (
+            st == "ringing"
+            or (policy == "required" and st in {"missed", "never_fired"})
+            or (policy == "required" and st == "pending" and start_iso and start_iso <= now.isoformat())
+            or (policy == "optional" and st == "delivered" and not w.get("ackedAt"))
+        )
+        if is_owing:
+            owing.append((w, start_s, end_s))
+    owing.sort(key=lambda item: str(item[0].get("start") or ""))
+    return owing
+
+
+def _label(w: dict[str, Any]) -> str:
+    return str(w.get("label") or w.get("id") or "?")
+
+
+def _clip(text: str, n: int) -> str:
+    return text if len(text) <= n else text[: n - 1] + "…"
+
+
+def _latest_delivery() -> dict[str, Any] | None:
+    """读 delivery.log 最新一条有效回执；坏行已在 read_delivery 内跳过。"""
+    try:
+        rows = core.read_delivery(None)
+    except (OSError, ValueError, TypeError):
+        return None
+    return rows[-1] if rows else None
+
+
+def _recovery_line(state: dict[str, Any] | None, now: datetime) -> str:
+    """停摆 / 恢复状态判定（只读）：账本滞后 + 心跳陈旧才报待 bootstrap。
+
+    账本是今天时只看 history.db 最近一条 recovery 事件；同日健康心跳不误报。
+    任何读不动的情况都按「正常 / 不臆测」兜底，不抛栈。
+    """
+    plan_date = str((state or {}).get("planDate") or "")
+    ledger_stale = bool(plan_date) and plan_date != now.date().isoformat()
+    attempt_at = core.read_heartbeat_attempt()
+    if ledger_stale:
+        if attempt_at is None:
+            return f"[RTC 恢复] ⚠ 检测到停摆待 bootstrap：账本停在 {plan_date}，无心跳记录"
+        if recovery.detect_outage(now, attempt_at, bootstrap=False, ledger_stale=ledger_stale):
+            return f"[RTC 恢复] ⚠ 检测到停摆待 bootstrap：账本停在 {plan_date}，心跳停于 {attempt_at:%H:%M}"
+        return "[RTC 恢复] 账本滞后但心跳新鲜（同日稀疏 tick / 有意静默），不算停摆"
+    try:
+        recent = [ev for ev in history.events_readonly() if str(ev.get("kind") or "") == "recovery"]
+        last = recent[-1] if recent else None
+    except Exception:
+        last = None
+    if last is not None:
+        ts = str(last.get("ts") or "")
+        if ts[:10] == now.date().isoformat():
+            return f"[RTC 恢复] 最近已恢复（{ts}）"
+    if attempt_at is None:
+        return "[RTC 恢复] 正常：账本已是今天，无心跳记录"
+    if now - attempt_at > timedelta(minutes=recovery.RECOVERY_STALE_MIN):
+        return "[RTC 恢复] 正常：账本已是今天（心跳较旧，同日稀疏 tick 不算停摆）"
+    return "[RTC 恢复] 正常：心跳新鲜，无停摆记录"
+
+
 def now_context(args: argparse.Namespace) -> int:
-    """打印「每轮注入模型上下文」的权威时间块（只读，账本坏了也要答得出时间）。
+    """打印「每轮注入模型上下文」的权威状态块（只读，账本坏了也要答得出时间）。
 
     宿主约定：**每一轮** user 消息之前，把本函数的 stdout 作为 system 消息插在
     历史之后、最后一条 user 之前（issue #143）。放在会话开头注一次不算数——
@@ -585,9 +702,10 @@ def now_context(args: argparse.Namespace) -> int:
 
     这里**只排版**：时刻、时区、降级告警全部来自 ``core.effective_now``——与
     ``rtc now`` 同一个核（issue #178）。本函数不自己取时钟、不自己兜时区，
-    否则同一故障下两个入口会各说各话。
+    否则同一故障下两个入口会各说各话。状态概况、欠账、下一档、最近投递与恢复
+    状态全部只读账本 / 心跳 / history.db / delivery.log；本命令绝不写任何文件。
     """
-    routine, _tz, now, warnings = core.effective_now(args.now)
+    routine, tz, now, warnings = core.effective_now(args.now)
     try:
         state = core.load_state()
     except core.Validation as e:
@@ -609,15 +727,69 @@ def now_context(args: argparse.Namespace) -> int:
         if clock_info.get("offset") is not None:
             clock_seg += f" offset {clock_info['offset']}"
         head_parts.append(clock_seg)
-    head = " · ".join(head_parts)
-    print(head)
+    print(" · ".join(head_parts))
     if stale:
         print(
             f"[RTC 跨日] 上次会话 planDate={plan_date}，今天已是 {today}："
             "先跑 rtc plan（或 rtc due --bootstrap）再答日程"
         )
-    for w in warnings:
-        print(f"[RTC 告警] {w}")
+    for warn in warnings:
+        print(f"[RTC 告警] {warn}")
+
+    tally = _profile(state)
+    if state is None:
+        print("[RTC 概况] 无账本（尚未 plan），今日提醒状态不可用")
+    else:
+        print(
+            f"[RTC 概况] 今天 {tally['total']} 个窗口：响铃 {tally['fires']} 次，"
+            f"确认 {tally['acked']}，漏 {tally['missed']}，待响 {tally['pending']}，"
+            f"正在响 {tally['ringing']}，已送达 {tally['delivered']}"
+        )
+
+    owing = _owing_windows(state or {}, now)
+    if owing:
+        shown: list[str] = []
+        for entry in owing[:3]:
+            win: dict[str, Any] = entry[0]
+            start_s: str | None = entry[1]
+            fires = int(win.get("fireCount") or 0)
+            shown.append(f"{start_s or '?'} {_label(win)}（响 {fires} 次）")
+        tail = f"…等 {len(owing)} 条" if len(owing) > 3 else ""
+        print(f"[RTC 欠账] {len(owing)} 条未确认：{'、'.join(shown)}{tail}")
+    elif state is not None:
+        print("[RTC 欠账] 无已过未确认窗口")
+
+    nxt = _next_pending(state, now, tz)
+    if nxt is None:
+        print("[RTC 下一档] 今天没有更晚安排")
+    else:
+        mins = int(nxt.get("minutesUntil") or 0)
+        nxt_label = str(nxt.get("label") or nxt.get("id") or "?")
+        print(f"[RTC 下一档] {str(nxt['at'])[11:16]} {nxt_label}（还有 {mins} 分钟）")
+
+    latest = _latest_delivery()
+    if latest is None:
+        print("[RTC 投递] 无回执（宿主尚未写 delivery-record；不能据此判断今天投递成功）")
+    else:
+        at = str(latest.get("at") or "?")
+        window = str(latest.get("window") or "-")
+        target = str(latest.get("target") or "-")
+        result = str(latest.get("result") or "?")
+        error = str(latest.get("error") or "").strip()
+        err_tag = f"：{_clip(error, 50)}" if error else "（无错误摘要）"
+        print(
+            f"[RTC 投递] 最近回执 {at}：窗口 {window} → {target}，result={result}{err_tag}；"
+            "回执可能过期，宿主未写回执时不代表今天投递成功"
+        )
+
+    print(_recovery_line(state, now))
+
+    print("[RTC 权威] 本块为实时权威，与历史对话或长期记忆冲突时以本块为准。")
+    print(
+        "[RTC 权威] 涉及 RTC/提醒/日程/今天安排的问题，必须以本轮注入状态或本轮现跑 "
+        "rtc.py brief/status/history/delivery 为准；禁止凭对话历史或长期记忆回答。"
+        "RTC 易变状态不得写入长期记忆，旧记忆失效。"
+    )
     print(f"[RTC 规则] {_CONTEXT_RULE}")
     rtc_now = rtc_now_warning()
     if rtc_now:
