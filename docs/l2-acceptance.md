@@ -93,7 +93,7 @@ P7 分支已 rebase 到当前 main（`438f7c5`）。叠栈内容对应 #117–#1
 
 ### 3.1 CI 双平台结果
 
-PR #125 触发的 GitHub Actions run `50560648978`（head `69ac82c`）：
+PR #125 触发的 GitHub Actions run `50562586729`（head `3a8c38c`）：
 
 | Job | 结果 | 测试数 |
 |---|---|---|
