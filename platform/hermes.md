@@ -45,7 +45,29 @@
 实测报告见 PR #192（分支 `docs/issue-183-host-probe` 的 `docs/host-hermes-hooks.md`）：
 `on_session_prompt` 是观察者钩子（返回值丢弃），不可用于注入；`pre_llm_call` 每轮一次、0.5s 量级，可用。
 
-本文只记录决定，**不改 `~/.hermes/config.yaml`**：钩子与 cron 的增删由用户按上表手动执行。
+### 宿主钩子配置（2026-12-20 已落地）
+
+包装脚本模板见本目录 `hermes-pre-llm-call.py`：把 `{{CODE_DIR}}`（`scripts/`）与 `{{WORKSPACE_DIR}}`
+替换成宿主绝对路径后放到宿主可读位置（例如 `%LOCALAPPDATA%\hermes\hooks\rtc_pre_llm_call.py`），
+也可用 `RTC_HOOK_SCRIPTS_DIR` / `RTC_HOOK_WORKSPACE` 覆盖。脚本在 Windows 上显式传
+`--workspace` 并设置子进程 cwd，避免「cwd 不是工作区」陷阱；成功输出
+`{"context": "..."}`，失败或空输出静默退出 0，绝不输出 `action: block`。
+
+`%LOCALAPPDATA%\hermes\config.yaml`（或 `$HERMES_HOME/config.yaml`）示例：
+
+```yaml
+hooks:
+  pre_llm_call:
+    - command: "<python> <absolute path to rtc_pre_llm_call.py>"
+      timeout: 30
+hooks_auto_accept: true
+```
+
+- 先在隔离 `HERMES_HOME` 下跑 `hermes hooks test pre_llm_call`，再配置真实宿主。
+- 真实宿主若 `hermes hooks doctor` 仍报 `not allowlisted`：doctor 只检查
+  `shell-hooks-allowlist.json`；网关运行时按源码读取 `hooks_auto_accept: true` 放行。
+  未做真实网关会话端到端验证前，保留该观察项，不绕过桌面应用重建产物。
+- 钩子与 cron 的增删仍应显式执行并记录；本文件只提供仓库侧模板与配置口径。
 
 ## 三条触发器
 
