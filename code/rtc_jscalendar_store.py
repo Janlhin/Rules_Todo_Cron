@@ -97,6 +97,9 @@ def load_store(workspace: Path) -> dict[str, Any]:
     raw.setdefault("aliases", {})
     cleaned: list[dict[str, Any]] = []
     for ev in raw["events"]:
+        if isinstance(ev, dict) and ev.get("x-rtc:unknown") == []:
+            # 旧 ICS 往返留下的空列表：schema 要求 object|null（#243），读时归一成 null
+            ev["x-rtc:unknown"] = None
         try:
             jsc.validate_event(ev)
             cleaned.append(ev)
@@ -112,6 +115,9 @@ def save_store(workspace: Path, envelope: dict[str, Any]) -> None:
     信封 ``generatedAt`` 刷新；原子性由 ``rtc_db.write_jsc_store`` 保证
     （库内事务 + 临时文件 fsync + ``os.replace``）。
     """
+    for ev in envelope.get("events") or []:
+        if isinstance(ev, dict) and ev.get("x-rtc:unknown") == []:
+            ev["x-rtc:unknown"] = None
     envelope["generatedAt"] = rtc_clock.now().astimezone().isoformat()
     state_db.write_jsc_store(workspace, envelope)
 

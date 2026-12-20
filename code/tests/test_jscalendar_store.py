@@ -71,6 +71,18 @@ class StoreRoundtripCase(unittest.TestCase):
         path.write_text("{not json", encoding="utf-8")
         self.assertEqual(store.all_events(store.load_store(self.ws)), [])
 
+    def test_empty_unknown_list_is_normalized_to_null(self) -> None:
+        # #243：旧 ICS 往返留下的 x-rtc:unknown: [] 违反 event.schema（object|null）。
+        env = store.empty_envelope()
+        jsc_event = store.legacy_to_jsc(_legacy_event(), time_zone="Asia/Shanghai")
+        jsc_event["x-rtc:unknown"] = []
+        store.upsert_event(env, jsc_event)
+        store.save_store(self.ws, env)
+        loaded = store.load_store(self.ws)
+        ev = store.get_event(loaded, UID)
+        self.assertIsNotNone(ev)
+        self.assertIsNone(ev["x-rtc:unknown"])
+
 
 class BridgeRoundtripCase(unittest.TestCase):
     def test_legacy_to_jsc_to_legacy_preserves_fields(self) -> None:
