@@ -8,11 +8,13 @@
 
 边界（P5，不越界到其它 phase）：
 
-- 不写 ``.ics``（P2 接管真相源）；不做 occurrence 展开（P3）；不做 year/range
-  查询与导出（P6）。NLU 短语经 ``--when`` 交 ``rtc_nlu`` 确定性解析（零模型、
-  零第三方），解析器模块按函数内惰性 import 加载，不进 tick 链路依赖图。
+- 落事件账本：已迁移工作区真相是 ``state/jscalendar.json``（JSCalendar 对象，
+  #182 P4），未迁移回退 ``state/events.json`` 影子视图；写后刷新派生日历索引。
+  ``calendar/*.ics`` 只是按需再生成的导出出口，运行时不双写。occurrence 展开
+  仍归 P3。NLU 短语经 ``--when`` 交 ``rtc_nlu`` 确定性解析（零模型、零第三方），
+  解析器模块按函数内惰性 import 加载，不进 tick 链路依赖图。
 - 旧 ``rules/routines.json`` / ``state/alarms.json`` 全程只读；事件命令只碰
-  ``state/events.json`` 影子账本。
+  事件账本（JSC 对象 / 影子视图），不写 ``.ics`` 真相层。
 - 并发：读账本时记内容摘要，写盘前在排他锁内复核摘要，被别人改过就抛
   ``Conflict``（退出 2），绝不静默覆盖。
 - 审计 / history 失败不阻断主流程，沿用 #110 口径：只打 stderr 一行。
@@ -178,11 +180,16 @@ def _save_envelope(ws: Path, envelope: dict[str, Any], digest: str | None) -> No
 
 
 def _sync_ics(ws: Path, envelope: dict[str, Any]) -> None:
-    """影子账本落账后合并进 .ics 真相层；失败不回滚影子账本，下一次写命令自愈。"""
+    """事件账本落账后刷新派生索引；失败不回滚账本，下一次写命令自愈。
+
+    已迁移（#182 P4）工作区：JSC 账本是真相，``.ics`` 只是按需再生成的出口，
+    运行时不再双写 ``.ics``；这里只重建日历索引（派生缓存）。未迁移工作区沿用
+    旧口径：把信封合并进 ``.ics`` 真相层再重建索引。
+    """
     try:
         ics_sync.sync_envelope_to_ics(ws, envelope)
     except (ics.IcsError, ics.IcsConflict, OSError) as e:
-        print(f"event: .ics 同步失败（{type(e).__name__}: {e}），下次写命令自愈", file=sys.stderr)
+        print(f"event: 索引/ICS 同步失败（{type(e).__name__}: {e}），下次写命令自愈", file=sys.stderr)
 
 
 def _audit_record(
@@ -284,6 +291,7 @@ def cmd_event_create(args: argparse.Namespace) -> int:
     event: dict[str, Any] = {
         "uid": uid,
         "title": title,
+        "summary": title,
         "kind": kind,
         "start": start.isoformat(),
         "end": end.isoformat(),

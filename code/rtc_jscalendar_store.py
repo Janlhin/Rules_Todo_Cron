@@ -202,6 +202,22 @@ def _aware_wall_to_iso(wall: str, time_zone: str) -> str:
     return dt.isoformat()
 
 
+def _instant_to_wall_iso(value: str, time_zone: str) -> str:
+    """带偏移的旧瞬时 → 目标时区的朴素墙钟字符串（供 to_jscalendar 落墙钟 + 时区）。
+
+    `.ics` 来源的事件 start/end 是 UTC 瞬时；直接带偏移传给对象层会和时区名
+    撞偏移。先归一到目标时区墙钟，再交给对象层按时区解析，避免「偏移 vs 时区」
+    误判。
+    """
+    from zoneinfo import ZoneInfo
+
+    dt = datetime.fromisoformat(value)
+    if dt.tzinfo is None:
+        return value
+    zone = ZoneInfo(time_zone)
+    return dt.astimezone(zone).replace(tzinfo=None).isoformat()
+
+
 def _legacy_status_to_jsc(status: str | None) -> str:
     return _LEGACY_STATUS_TO_JSC.get(str(status or ""), "confirmed")
 
@@ -216,6 +232,9 @@ def legacy_to_jsc(legacy: dict[str, Any], *, time_zone: str) -> dict[str, Any]:
     start = str(legacy["start"])
     end = legacy.get("end")
     title = legacy.get("title") or legacy.get("summary")
+
+    # `.ics` 来源是 UTC 瞬时；先归一到时刻表时区墙钟，再交给对象层。
+    start_wall = _instant_to_wall_iso(start, time_zone)
 
     extensions: dict[str, Any] = {}
     for ext_key, legacy_key in (
@@ -248,13 +267,13 @@ def legacy_to_jsc(legacy: dict[str, Any], *, time_zone: str) -> dict[str, Any]:
     # end 与 start 同刻视为零时长，不传 end，避免「end 必须晚于 start」误判。
     end_arg: str | None = None
     if end and str(end) != start:
-        end_arg = str(end)
+        end_arg = _instant_to_wall_iso(str(end), time_zone)
 
     event: dict[str, Any] = cast(
         "dict[str, Any]",
         jsc.to_jscalendar(
             uid=uid,
-            start=start,
+            start=start_wall,
             time_zone=time_zone,
             end=end_arg,
             title=str(title) if title else None,

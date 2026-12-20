@@ -89,6 +89,20 @@ class BridgeRoundtripCase(unittest.TestCase):
         self.assertEqual(back["summary"], "起床")
         self.assertEqual(jsc_event["recurrenceRules"], [{"frequency": "daily", "count": 30}])
 
+    def test_utc_instant_ics_source_normalizes_to_zone_wall(self) -> None:
+        # `.ics` 来源的 start/end 是 UTC 瞬时；桥接须归一到时刻表时区墙钟，
+        # 不能让偏移 00:00 与时区名 +08:00 撞偏移（#125 P7 回归）。
+        legacy = _legacy_event(
+            start="2026-12-02T12:00:00+00:00",
+            end="2026-12-02T12:30:00+00:00",
+        )
+        jsc_event = store.legacy_to_jsc(legacy, time_zone="Asia/Shanghai")
+        self.assertEqual(jsc_event["start"], "2026-12-02T20:00:00")
+        self.assertEqual(jsc_event["timeZone"], "Asia/Shanghai")
+        back = store.jsc_to_legacy(jsc_event)
+        self.assertEqual(back["start"], "2026-12-02T20:00:00+08:00")
+        self.assertEqual(back["end"], "2026-12-02T20:30:00+08:00")
+
     def test_unknown_property_preserved(self) -> None:
         legacy = _legacy_event(unknown={"X-OTHER": "42"})
         jsc_event = store.legacy_to_jsc(legacy, time_zone="Asia/Shanghai")

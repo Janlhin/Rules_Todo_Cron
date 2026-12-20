@@ -4,6 +4,19 @@
 
 **一句话原则**：先验证「这份备份是我的」，再验证「这份备份没坏」，最后才盖回去。顺序颠倒等于把别人的作息盖到自己头上。
 
+> **⚠ 演练 / 验收前的强制前置动作**
+>
+> 做任何迁移、恢复、回滚演练之前，**必须先把 `rules/backup.json` 里的 `targets` 改到一个临时目录**（例如仓库外的 `_acceptance/.../bk`），确认不是真实备份盘后再跑。
+>
+> 红线：**不碰 `C:\Users\Janlhin\RTC` 真实工作区，不写 D:/E: 备份盘**。备份配置示例（临时目录，用完即删）：
+>
+> ```json
+> {
+>   "targets": ["C:/Users/Janlhin/DoubaoWork/chats/2026-11-27/new-chat/rtc-work/_acceptance-p7/bk"],
+>   "keep": 30
+> }
+> ```
+
 ---
 
 ## 0. 备份长什么样
@@ -421,3 +434,49 @@ equal=True
 | 快照也没了 | 数据真丢了。重建方式：按 `rules/routines.md` 重写时刻表 → `plan --force`，从今天重新开始记账 |
 | 只有 `rules/routines.json` 坏了 | 不用整份恢复：从任一 zip 里只取这一个文件盖回 `rules/`，再 `plan --force` |
 | 想预防下一次 | 确认 `rules/backup.json` 里的 `git` 段已配置并推到私有远端；Git 根目录每天 commit，比周度 zip 更细 |
+
+---
+
+## 8. L2 事件定义账本迁移（JSCalendar）的备份 / 恢复 / 回滚
+
+#182 P4 后，L2 事件定义真相是 `state/jscalendar.json`（JSCalendar 对象）；旧 `state/events.json` 影子账本与 `calendar/*.ics` 导出层在迁移时归档到 `state/legacy/`。迁移工具自带一套「默认 dry-run → 幂等写入 → 非破坏归档」流程，与第 1–4 节的 zip 备份是两条独立链路。执行态账本 `rules/routines.json` / `state/alarms.json` 不在本次迁移范围，原样保留。
+
+### 8.1 迁移前预演
+
+`rtc_jscalendar_migrate.py` 默认是 dry-run（只打印将迁移 / 归档什么，不写盘）。真跑加 `--apply`：
+
+```powershell
+python code/rtc_jscalendar_migrate.py --workspace <临时工作区>            # dry-run
+python code/rtc_jscalendar_migrate.py --workspace <临时工作区> --apply     # 真跑
+```
+
+- 迁移把旧影子账本 / `.ics` 里的事件定义投影成 JSCalendar 对象落进 `state/jscalendar.json`，逐条过契约校验。
+- 归档目录 `state/legacy/` 保留相对目录布局；`state/legacy/MANIFEST.json` 记录每个来源文件的 SHA256 与归档位置。
+- 迁移**不删旧文件**：只复制不删除，旧 `events.json` / `.ics` 原样留在原位供回滚核对；运行时迁移后不再读、不再双写这些旧真相文件。
+
+### 8.2 迁移产物与可重建性
+
+真跑后工作区里会有：
+
+| 产物 | 作用 |
+|---|---|
+| `state/jscalendar.json` | 事件定义真相（JSCalendar 对象信封，逐条过 RFC 8984 校验） |
+| `state/legacy/` + `MANIFEST.json` | 旧影子账本 / `.ics` 的非破坏归档与哈希清单 |
+| `state/calendar-index.db` | SQLite 只读派生索引，可从 JSC 账本从零重建 |
+| `calendar/<YYYY>.ics` | 导出出口（RFC 5545），由 `export` 按需从 JSC 账本再生成，不是真相 |
+
+索引被删不怕：重建后查询结果与删前逐条一致（见 `docs/l2-acceptance.md` 验收项 2）。
+
+### 8.3 回滚
+
+迁移工具不提供内置 `--rollback`；回滚是非破坏归档的逆操作：
+
+1. 对照 `state/legacy/MANIFEST.json` 找到归档的旧 `events.json` / `.ics`；
+2. 把需要还原的归档副本复制回原相对位置，删除 `state/jscalendar.json` 与 `state/legacy/` 归档清单；
+3. 回滚后旧五条命令（`status --json` / `history <date>` / `schedule <date>` / `due --now` / `report`）退出码与迁移前一致。
+
+> 旧 `rtc_migrate.py --to-ics` 是 #116 旧 `.ics` 设计层的历史迁移脚本，仅作用于未迁移工作区；新工作区以本节的 JSC 迁移为准。
+
+### 8.4 幂等性
+
+同一工作区连续跑两次 `--apply`：第二次从现有 JSC 账本重建，已归档来源不重复拷贝，产物稳定、哈希不变；重复迁移不会把账本越写越偏。

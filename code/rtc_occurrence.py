@@ -7,8 +7,8 @@
 
 边界：
 
-- 只把 ``kind=recurring`` 的事件按 RRULE 展开成**当天半开区间**内的 occurrence
-  窗口；``once`` 事件仍走旧 ``routines.json`` 链路，本模块不投影。
+- 把 ``kind=recurring`` 的事件按 RRULE 展开成**当天半开区间**内的 occurrence
+  窗口；``once`` 事件只在 start 与当天有交集时投影一条窗口。
 - 去重键 = ``(uid, occurrence start)``；同一事件同一天多条实例按起点区分。
 - ``COUNT`` / ``UNTIL`` 是引擎全局预算（从 DTSTART 起数）；本模块只截当天窗口，
   不重新计数。
@@ -44,7 +44,9 @@ def _slug(uid: str, alias: str | None) -> str:
 
 def _label(ev: dict[str, Any], slug: str) -> str:
     aliases = ev.get("aliases") or []
-    return str(aliases[0]) if aliases else slug
+    if aliases:
+        return str(aliases[0])
+    return str(ev.get("summary") or ev.get("title") or slug)
 
 
 def _parse_dt(value: Any, fallback: tzinfo, what: str) -> datetime:
@@ -134,18 +136,26 @@ def occurrence_windows(
     for ev in events.all_events(envelope):
         uid = str(ev.get("uid") or "")
         try:
-            if ev.get("kind") != "recurring":
-                continue
             if ev.get("status") not in _ACTIVE_STATUS:
+                continue
+            dtstart = _parse_dt(ev.get("start"), tz, "事件 start")
+            duration = _duration_minutes(dtstart, ev.get("end"))
+
+            if ev.get("kind") == "once":
+                # 一次性事件只在自己与当天有交集的那一天投影；创建后 plan 必须能看到。
+                end_dt = dtstart + timedelta(minutes=duration)
+                if dtstart < day_end and end_dt > day_start:
+                    out.append(_window_for(ev, uid, dtstart, duration, day.isoformat(), now))
+                continue
+
+            if ev.get("kind") != "recurring":
                 continue
             text = ev.get("rrule")
             if not text:
                 continue
 
-            dtstart = _parse_dt(ev.get("start"), tz, "事件 start")
             parsed = rrule.parse_rrule(str(text))
             occs = rrule.expand_occurrences(dtstart, parsed, day_start, day_end)
-            duration = _duration_minutes(dtstart, ev.get("end"))
 
             for occ in occs:
                 key = (uid, occ.isoformat())

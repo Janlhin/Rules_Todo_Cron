@@ -326,13 +326,13 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 - `.ics` 往返边界（A6）：`createdAt` / `updatedAt` / `source` 是本地投影留痕，**不随 `.ics` 走**；交换格式只带 RFC `DTSTAMP`（修订时间戳）与 `X-RTC-REV`；`source`（`routineId` / `ledgerDate`）属内部溯源，不进 `.ics` 属性。
 - UID 算法取舍（A7）：P1 不收敛新旧两套算法。新层 `uid` 是 UUIDv4 + `@rtc-kit` 的稳定身份；旧 `ocid` / `id` 进 `aliases` 兼容读取；旧导出的 `id-<开始时间>@rtc-kit` 回退算法只作兼容读取，P2 `.ics` 改读新模型后统一使用新 `uid`。
 - 真相边界：P1 旧 `rules/routines.json` + `state/alarms.json` 仍是唯一真相；`events.json` 是派生影子副本，**派生永不反写真相**（沿用 §五 规则 1）。迁移只读旧文件，不回写；影子视图由 `.ics` 重建，同样不反向回写 `.ics` 或旧文件。
-- 迁移四条性质：默认 dry-run；真跑前自动备份（manifest 留源文件哈希）；幂等（别名 / uid 已存在则跳过，不换 uid、不产生第二份）；`--rollback <备份目录>` 可恢复（迁移前无影子账本的，回滚删除本次产物）。P2 `--to-ics` 在写 `.ics`、重建索引后接着从 `.ics` 重建影子视图（见 §3.3）。
+- 迁移四条性质（#182 P4，`rtc_jscalendar_migrate.py`）：默认 dry-run；真跑落 JSC 账本并非破坏归档 `state/legacy/`（manifest 留源文件哈希）；幂等（重跑不重复归档、产物稳定）；回滚是归档的逆操作（按 manifest 把旧副本复制回原位，删 JSC 账本与归档清单）。旧 `rtc_migrate.py --to-ics` 仅作用于未迁移工作区的历史迁移脚本。
 - 热路径边界：`rtc_events` / `rtc_migrate` **不得**被 `plan` / `due` / `ack` tick 路径 import；有静态断言测试守住。
 - 旧命令面零改动：`status` / `history` / `schedule` / `due` / `rtc_report.py`（早报素材脚本，不是 `rtc.py` 子命令） 的 stdout + stderr + 退出码，迁移前后逐字节一致（golden 用例按 SHA256 比对）。P2 另补空工作区（无 `events.json` / 无 `calendar/`）五条命令与 `origin/main` 基线的 SHA256 golden 对照；CI 浅克隆拿不到 main ref 时退化为当前 code 两遍自比。
 
 ## 5d. L2 事件 CRUD 与提醒策略契约（P5）
 
-> 状态：P5 落地事件级写命令；occurrence 粒度完成 / 平移留 P3，`.ics` 真相源留 P2，自然语言短语解析经 P4 `create --when` 接入。本章节命令面在后续 phase 只增不改旧语义。
+> 状态：P5 落地事件级写命令；occurrence 粒度完成 / 平移留 P3；事件定义真相为 JSC 对象（#182 P4），`.ics` 只是按需再生成的导出出口；自然语言短语解析经 P4 `create --when` 接入。本章节命令面在后续 phase 只增不改旧语义。
 
 ### 5d.1 命令面（事件级，结构化参数）
 
@@ -365,23 +365,22 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 
 ### 5d.5 边界与缺口
 
-- 本阶段不写 `.ics`；`events.json` 仍是影子账本，`create` 落库时标注「待 P2 接管」。
-- 不做 occurrence 展开；`recurring` 事件的 `complete` / `cancel` 只改事件级状态，后续 occurrence 不受影响（P3 接线后再分粒度）。
-- NLU 短语经 `create --when` 接入（P4）；事件命令层不做 occurrence 展开，`recurring` 事件的 plan/due 联动待 P3 接线。
-- 不做 year / range 查询与 `.ics` 导出（P6）。
+- `create` / `edit` / `complete` / `cancel` 落事件账本：已迁移工作区真相是 `state/jscalendar.json`（JSCalendar 对象，#182 P4），写后刷新派生日历索引；`calendar/*.ics` 只是按需再生成的导出出口，运行时不再双写。
+- `once` 与 `recurring` 事件均由 occurrence 适配层投影进当天 plan；`complete` / `cancel` 仍是事件级状态，后续 occurrence 分粒度待接线。
+- NLU 短语经 `create --when` 接入（P4）；事件命令层不做 occurrence 展开，`recurring` 事件的 plan/due 联动由 P3 适配层负责。
 
 ## 5d. L2 P6 查询契约（`list` / `show` / `export`）
 
-> 只读视图：不写任何状态文件，不接 plan/due/ack 判定。事件来源是 P1 影子账本，旧窗口来源沿用 `history.db` 既有读路径。
+> 只读视图：不写任何状态文件，不接 plan/due/ack 判定。事件来源是事件账本（已迁移工作区为 JSC 对象 `state/jscalendar.json`，未迁移回退 `state/events.json` 影子视图），旧窗口来源沿用 `history.db` 既有读路径。
 
 - 区间三选一（互斥）：`--date YYYY-MM-DD` / `--year YYYY` / `--from A --to B`；缺区间、给两种区间、日期非法或 `--from` 晚于 `--to` → 退出 `4`，stdout 为空，诊断走 stderr。
 - 筛选（多条件 AND）：`--q <关键词>` 大小写不敏感子串匹配——事件检索 uid / owner / 别名 / 来源 routineId / 前向兼容标题字段，旧窗口检索 window_id / label / missed；中文按原字符、不分词。`--kind once|recurring` 精确匹配；`--owner self|other:<name>` 精确匹配。非法取值 → 退出 `4`。
 - 实例展开规则：`once` 按 `start` 日期落区间，出一条实例；`recurring` 交 P3 `rtc_rrule.expand_occurrences` 按区间半开窗口逐条展开，每条实例带 occurrence 起点、终点与 `ocid`（`<uid>@<YYYY-MM-DD>`）；跨年周期事件在两个年份的查询里各自出现对应实例，不漏不重。`COUNT` / `UNTIL` 沿用引擎全局预算；单条事件解析 / 展开失败只跳过它自己并往 stderr 记一条诊断。
-- 来源列：`source=event`（影子账本事件）/ `source=window`（旧窗口执行行）；同一底层窗口两条来源并列展示、互不覆盖，不做去重。
+- 来源列：`source=event`（账本事件）/ `source=window`（旧窗口执行行）；同一底层窗口两条来源并列展示、互不覆盖，不做去重。
 - 空结果退出 `0`（空数组），不当错误；`--json` 纯 JSON 到 stdout，诊断只走 stderr。
 - `show <uid|旧id>`：先按 uid 命中，未中再查别名表；按**事件定义**返回，不展开 occurrence；找不到退出 `4`、stdout 为空。
 - 性能：筛选在事件定义层做，命中后再展开实例；单次查询实例条数预算 `2000`，超限退出 `4` 并提示收窄范围，不卡死、不静默截断；引擎侧另有 `MAX_OCCURRENCES` / `MAX_SCAN_YEARS` 双硬上限兜底死循环。
-- `export --ics`：序列化 / 折行 / 转义 / 跨年分组全部复用 P2 `rtc_ics.py`，命令层只做路径路由；不给路径整份日历走 stdout，`.ics` 结尾写单文件，其余按目录落 `<YYYY>.ics`；无可导出事件退出 `4`。导出前先与影子账本对账，漂移退出 `3`（见 §3.3.1），`rebuild-ics` 收口。
+- `export --ics`：序列化 / 折行 / 转义 / 跨年分组全部复用 P2 `rtc_ics.py`，命令层只做路径路由；不给路径整份日历走 stdout，`.ics` 结尾写单文件，其余按目录落 `<YYYY>.ics`；无可导出事件退出 `4`。`.ics` 是按需再生成的导出出口，真相在事件账本；旧 `.ics` 合并 / 对账口径随迁移收口（`rebuild-ics` 收口）。
 - 旧命令面零改动：`status` / `history` / `schedule` / `due` / `rtc_report.py` 在无 `events.json` 的工作区上与 P1 基线逐字节一致（SHA256 diff=0）。
 
 ### 5d.1 与 #112 的筛选语义对齐

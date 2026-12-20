@@ -363,6 +363,29 @@ class TestEventCreateFromPhrase(_WorkspaceCase):
                 self.assertEqual(rc, 2, err)
                 self.assertEqual(self.load()["events"], [])
 
+    def test_create_once_event_lands_in_ledger_and_plan_sees_it(self):
+        self.write_routine()
+        rc, _, err = self.cli(
+            "create",
+            "--title",
+            "交材料",
+            "--start",
+            "2026-11-30T09:00:00+08:00",
+            "--end",
+            "2026-11-30T09:04:00+08:00",
+            "--now",
+            FIXTURE_NOW,
+        )
+        self.assertEqual(rc, 0, err)
+        catalog = events.all_events(events.load_events(self.ws))
+        self.assertEqual(len(catalog), 1, "create 必须落事件账本（JSC 真相 / 未迁移回退影子）")
+        self.assertEqual(catalog[0].get("title") or catalog[0].get("summary"), "交材料")
+        rc, _, err = self.cli("plan", "--now", FIXTURE_NOW)
+        self.assertEqual(rc, 0, err)
+        state = json.loads((self.ws / "state" / "alarms.json").read_text(encoding="utf-8"))
+        labels = [w["label"] for w in state["windows"]]
+        self.assertIn("交材料", labels, "新建的一次性事件必须被 plan 调度")
+
 
 class TestEventEditCompleteCancel(_WorkspaceCase):
     def test_edit_partial_update_persists_old_new_audit(self):
