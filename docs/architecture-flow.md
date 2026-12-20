@@ -177,7 +177,7 @@ sequenceDiagram
 | 备份 | `rtc_archive.py`、`rtc_remote_sync.py` | Git 主账本、周度 zip、远端同步 | 代码 |
 | 健康检查 | `rtc_recovery.py` | 心跳、自检、异常告警 | `due` |
 | 自然语言前端 | `rtc_nlu.py` | 解析“明天下午三点”这类短语 | `rtc_once` / 事件写命令 |
-| 任务清单 | `daily-task-manager` 技能 | 维护 `tasks.md`，不建 cron | 模型 |
+| 任务清单 | `rtc_tasks.py` + `daily-task-manager` 技能 | `state/tasks.db` 为唯一真相，`tasks.md` 为导出视图，不建 cron | 模型命令 |
 
 数据层要记住四条：
 

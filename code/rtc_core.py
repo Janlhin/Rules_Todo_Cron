@@ -50,6 +50,7 @@ import rtc_occurrence as occurrence
 import rtc_query as query
 import rtc_recovery as recovery
 import rtc_remote_sync as remote_sync
+import rtc_tasks as tasks
 import rtc_timeread as timeread
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -5226,177 +5227,6 @@ def cmd_enable(args: argparse.Namespace) -> int:
     return 0
 
 
-_TASKS_DAILY_HEADING = "## 每日固定"
-_TASKS_TODAY_HEADING = "## Today"
-_TASKS_DAILY_SUBHEADING = "### 每日固定"
-_TASKS_DAILY_TEMPLATE_RE = re.compile(r"^\s*-\s*\[ \]\s+(td-daily-[a-z0-9-]+)\s+(.+?)\s*$")
-_TASKS_ANY_ID_RE = re.compile(r"\btd-[0-9]{8}(?:-[0-9]{4})?-[a-z0-9-]+\b")
-
-
-def _tasks_section(lines: list[str], heading: str) -> tuple[int, int] | None:
-    """返回某个 `##` 分区的内容范围 [start, end)，找不到返回 None。"""
-    start = next((i for i, line in enumerate(lines) if line.strip() == heading), None)
-    if start is None:
-        return None
-    end = len(lines)
-    for i in range(start + 1, len(lines)):
-        stripped = lines[i].strip()
-        if stripped.startswith("## ") or stripped == "---":
-            end = i
-            break
-    return start + 1, end
-
-
-def _tasks_daily_templates(lines: list[str]) -> list[tuple[str, str]]:
-    """读 `## 每日固定` 里的模板，返回 [(td-daily-slug, 标题)]。
-
-    模板只认 `[ ]`；`[x]` / `[~]` 是人对模板本身的处置，不自动生成当天实例。
-    """
-    span = _tasks_section(lines, _TASKS_DAILY_HEADING)
-    if span is None:
-        return []
-    start, end = span
-    out: list[tuple[str, str]] = []
-    seen: set[str] = set()
-    for line in lines[start:end]:
-        m = _TASKS_DAILY_TEMPLATE_RE.match(line)
-        if not m:
-            continue
-        tid, title = m.group(1), m.group(2).strip()
-        if tid in seen:
-            raise Validation(f"每日固定项 id 重复：{tid}")
-        seen.add(tid)
-        out.append((tid, title))
-    return out
-
-
-def _tasks_existing_ids(*paths: Path) -> set[str]:
-    """扫描 tasks.md / tasks-completed.md，拿到已经出现过的实例 id。"""
-    found: set[str] = set()
-    for path in paths:
-        if not path.is_file():
-            continue
-        found.update(_TASKS_ANY_ID_RE.findall(path.read_text(encoding="utf-8")))
-    return found
-
-
-def _insert_daily_instances(lines: list[str], block: list[str]) -> list[str]:
-    """把当天实例插进 Today 的 `### 每日固定` 子区；没有就新建。"""
-    span = _tasks_section(lines, _TASKS_TODAY_HEADING)
-    if span is None:
-        raise Validation("tasks.md 没有 ## Today，无法放入每日固定项")
-    start, end = span
-    sub = next(
-        (i for i in range(start, end) if lines[i].strip() == _TASKS_DAILY_SUBHEADING),
-        None,
-    )
-    if sub is None:
-        # Today 顶部建一个稳定的子区，避免混进 principal/assistant 分组。
-        insert_at = start
-        lead = ["\n", _TASKS_DAILY_SUBHEADING + "\n", "\n"]
-        trail = ["\n"]
-        return lines[:insert_at] + lead + block + trail + lines[insert_at:]
-    # 已有子区：插在它结束前（下一个 ### 或 Today 结束）。
-    sub_end = end
-    for i in range(sub + 1, end):
-        if lines[i].strip().startswith("### "):
-            sub_end = i
-            break
-    insert_at = sub_end
-    lead = []
-    trail = []
-    if insert_at > 0 and lines[insert_at - 1].strip():
-        lead = ["\n"]
-    if insert_at < len(lines) and lines[insert_at].strip():
-        trail = ["\n"]
-    return lines[:insert_at] + lead + block + trail + lines[insert_at:]
-
-
-def cmd_tasks_prep(args: argparse.Namespace) -> int:
-    """把 `## 每日固定` 模板落成当天 `## Today` 实例（#146）。
-
-    口径（B：放入 Today，计入 12 条上限）：
-      - 模板身份 `td-daily-<slug>` 跨日稳定；当天实例 `td-YYYYMMDD-daily-<slug>`；
-      - 只生成当天，不补昨天/漏掉的日子；
-      - 同一天重复跑幂等：tasks.md 或 tasks-completed.md 里已有该实例 id 就跳过；
-      - 当天勾完归档后同一天再跑也不重生，次日才用新 id 生成。
-    """
-    path = WORKSPACE / "tasks.md"
-    if not path.is_file():
-        print("tasks-prep: 没有 tasks.md，跳过", file=sys.stderr)
-        return 0
-    text = path.read_text(encoding="utf-8")
-    lines = text.splitlines(keepends=True)
-    try:
-        templates = _tasks_daily_templates(lines)
-    except Validation as e:
-        print(f"tasks-prep: {e}", file=sys.stderr)
-        return 3
-    if not templates:
-        print("tasks-prep: 没有每日固定项，跳过", file=sys.stderr)
-        return 0
-
-    if args.date:
-        try:
-            day = date.fromisoformat(args.date)
-        except ValueError:
-            print(f"tasks-prep: 日期看不懂：{args.date}（要 YYYY-MM-DD）", file=sys.stderr)
-            return 3
-    else:
-        day = _today_for_tasks()
-    day_compact = day.strftime("%Y%m%d")
-    existing = _tasks_existing_ids(path, WORKSPACE / "tasks-completed.md")
-    additions: list[str] = []
-    for tid, title in templates:
-        slug = tid.removeprefix("td-daily-")
-        instance = f"td-{day_compact}-daily-{slug}"
-        if instance in existing:
-            continue
-        additions.append(f"- [ ] {instance} {title}\n")
-    if not additions:
-        print(f"tasks-prep: {day.isoformat()} 的每日固定项已生成，跳过", file=sys.stderr)
-        return 0
-    if getattr(args, "dry_run", False):
-        print("".join(additions), end="")
-        return 0
-
-    try:
-        new_lines = _insert_daily_instances(lines, additions)
-    except Validation as e:
-        print(f"tasks-prep: {e}", file=sys.stderr)
-        return 3
-    backup = archive.snapshot_tasks()
-    tmp = path.with_name(path.name + ".tmp")
-    try:
-        tmp.write_text("".join(new_lines), encoding="utf-8")
-        os.replace(tmp, path)
-    finally:
-        if tmp.exists():
-            tmp.unlink(missing_ok=True)
-    print(
-        f"tasks-prep: 已生成 {len(additions)} 条每日固定项" + (f"（底稿 {backup.name}）" if backup else ""),
-        file=sys.stderr,
-    )
-    today_span = _tasks_section(new_lines, _TASKS_TODAY_HEADING)
-    if today_span:
-        count = sum(
-            1
-            for line in new_lines[today_span[0] : today_span[1]]
-            if line.strip().startswith(("- [ ]", "* [ ]"))
-        )
-        if count > 12:
-            print(f"tasks-prep: Today 已有 {count} 条，超过 12 条建议上限（未截断）", file=sys.stderr)
-    return 0
-
-
-def _today_for_tasks() -> date:
-    """tasks-prep 的默认日期：跟 RTC 的运行时时区走，不跟服务器 UTC。"""
-    try:
-        return now_for(load_routine()).date()
-    except (Validation, OSError, ValueError, TypeError):
-        return rtc_clock.now().astimezone().date()
-
-
 # --now 是测试 / 回溯参数：只读查询与 dry-run 预演放行，写命令默认拒绝。
 # 这样假时刻不会落进用户真实账本（见 #170 的 12:30 SIM 卡事故）；
 # 隔离测试环境用 RTC_TEST=1 显式放行写路径的确定性测试。
@@ -5544,10 +5374,14 @@ def main(argv: list[str] | None = None) -> int:
     stt = sub.add_parser("touch-tasks", help="改 tasks.md 之前先留底稿（内容没变就不写）")
     stt.set_defaults(func=archive.cmd_touch_tasks)
 
-    stp = sub.add_parser("tasks-prep", help="把 tasks.md 的每日固定模板落成当天 Today 实例")
+    stp = sub.add_parser(
+        "tasks-prep", help="（兼容入口）每日固定模板落成当天实例；委托到 rtc_tasks 的 DB 路径"
+    )
     stp.add_argument("--date", help="生成哪一天 YYYY-MM-DD（默认按运行时区取今天）")
     stp.add_argument("--dry-run", action="store_true", help="只打印将插入的行，不落盘")
-    stp.set_defaults(func=cmd_tasks_prep)
+    stp.set_defaults(func=tasks.run_prep)
+
+    tasks.register(sub)
 
     sdl = sub.add_parser("delivery", help="查投递回执：某天到底发出去没有")
     sdl.add_argument("--date", help="YYYY-MM-DD（默认工作区时区的今天）")

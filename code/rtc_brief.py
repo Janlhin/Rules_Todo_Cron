@@ -15,6 +15,7 @@ import rtc_clock
 import rtc_core as core
 import rtc_history as history
 import rtc_recovery as recovery
+import rtc_tasks as tasks
 import rtc_timeread as timeread
 
 # ---------------------------------------------------------------- 历史日程查询
@@ -759,6 +760,16 @@ def now_context(args: argparse.Namespace) -> int:
     elif state is not None:
         print("[RTC 欠账] 无已过未确认窗口")
 
+    todo = tasks.summary()
+    if todo is None:
+        print("[RTC 待办] 任务库未初始化（只读不建库）")
+    else:
+        tail = "、".join(todo["items"])
+        print(
+            f"[RTC 待办] 今天 {todo['today']} 条，遗留 {todo['overdue']} 条，"
+            f"每日固定 {todo['daily']} 条" + (f"：{tail}" if tail else "")
+        )
+
     nxt = _next_pending(state, now, tz)
     if nxt is None:
         print("[RTC 下一档] 今天没有更晚安排")
@@ -1331,26 +1342,16 @@ def cmd_brief(args: argparse.Namespace) -> int:
 # tasks.md 里还欠什么。全是本地确定性数据，所以文案由代码在到点那一刻算，
 # 不需要模型在线，也不会把实时性外包给用户。
 
-_TASKS_SECTION = "## Today"
 
+def _tasks_today(day: date | None = None) -> list[str]:
+    """读 DB 里指定日（默认今天）未完成的条目（tasks.md 只是导出视图）。
 
-def _tasks_today() -> list[str]:
-    """读 tasks.md 的 Today 段里还没打勾的条目。缺失 = 空列表，不算错误。"""
-    path = core.WORKSPACE / "tasks.md"
-    if not path.exists():
-        return []
-    items = []
-    in_today = False
-    for line in path.read_text(encoding="utf-8").splitlines():
-        stripped = line.strip()
-        if stripped.startswith("## "):
-            in_today = stripped == _TASKS_SECTION
-            continue
-        if in_today and stripped.startswith(("- [ ]", "* [ ]")):
-            text = stripped[5:].strip()
-            if text:
-                items.append(text)
-    return items
+    库缺失 / 损坏 = 空列表，不算错误。
+    """
+    target = (day or rtc_clock.now().astimezone().date()).isoformat()
+    return [
+        r["title"] for r in tasks.load_all() if r["status"] == tasks.STATUS_OPEN and r["due_date"] == target
+    ]
 
 
 def _window_tally(state: dict[str, Any]) -> dict[str, Any]:

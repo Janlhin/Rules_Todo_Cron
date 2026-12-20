@@ -44,10 +44,10 @@
 | 要查什么 | 唯一位置 | 谁能写 |
 |---|---|---|
 | 什么时候响 | `rules/routines.*` | 只有人 |
-| 今天要做什么 | `tasks.md` | 主会话 / `daily-task-manager` / `daily-task-prep` |
+| 今天要做什么 | `state/tasks.db`（导出视图 `tasks.md`） | 主会话 / `daily-task-manager` / `daily-task-prep` |
 | 今天确认了没 | `state/alarms.json` | 日切（整份）/ 状态代码（字段级）/ 主会话（ack） |
 | 出过什么错 | `errors.md` | 任何会话，只追加 |
-| 已完成的历史 | `tasks-completed.md` | 日切 / 任务技能 |
+| 已完成的历史 | `state/tasks.db`（`status` 为 `done` / `skipped`） | 日切 / 任务技能 |
 
 **发现两份文件对不上时：停下来，记一条 `errors.md`，说一次。不要顺手修。**
 

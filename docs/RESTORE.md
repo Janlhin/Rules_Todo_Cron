@@ -50,9 +50,10 @@ zip 里是这些文件（缺哪个说明那天那个文件还不存在，不是�
 | `state/schedule/YYYY-MM-DD.json` | 每日永久快照（一天一个） |
 | `calendar/YYYY.ics` | L2 事件台账的 ICS 导出（旧层；#182 下 ICS 仅出口，非内部真相，有 `.ics` 才收） |
 | `state/history.db` | 执行历史 SQLite 一致性快照（含 WAL 里已提交的事务） |
+| `state/tasks.db` | 任务清单 SQLite 一致性快照（任务唯一真相；WAL 已提交事务一并收录） |
 | `state/audit.jsonl` | 只追加的审计流 |
 | `state/events.json` | P1/P2 事件影子账本（存在才收） |
-| `AGENTS.md` / `tasks.md` | 模型读的行程与任务 |
+| `AGENTS.md` / `tasks.md` | 模型读的行程；`tasks.md` 是从 `state/tasks.db` 导出的视图，可重新生成 |
 
 `state/calendar-index.db` 刻意不在 zip 里：它是 `.ics` 的派生只读索引，恢复 `.ics` 后
 重建即可，不能把缓存当真相。
@@ -338,7 +339,7 @@ backup: {{TEMP_DIR}}\rtc-restore-drill-20261127\target\RTC-20261127.zip  8.9 KB�
 **zip 核对（probe_zip.py stdout）**：
 
 ```
-ENTRIES=rules/routines.json,rules/backup.json,state/alarms.json,state/routine-seal.json,state/metrics.sql,state/metrics.db,AGENTS.md,tasks.md,state/schedule/2026-11-27.json,state/backups/routines.program-last.json
+ENTRIES=rules/routines.json,rules/backup.json,state/alarms.json,state/routine-seal.json,state/metrics.sql,state/metrics.db,state/tasks.db,AGENTS.md,tasks.md,state/schedule/2026-11-27.json,state/backups/routines.program-last.json
 planDate=2026-11-27
 rev=1
 windows=4

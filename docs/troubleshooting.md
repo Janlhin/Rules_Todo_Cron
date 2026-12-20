@@ -281,7 +281,7 @@ hermes gateway restart   # 配置生效
 关掉之后它只剩命令可用——要么跑 `rtc.py` / `rtc_once.py`（对），
 要么说"做不到"（也是对的）；两种情况都比"说已创建、其实没写"强。
 
-> 什么时候不该关：你需要它在对话里替你改 `tasks.md`、读 `AGENTS.md` 做摘要时。
+> 什么时候不该关：你需要它在对话里替你改任务库（`state/tasks.db`）、读 `AGENTS.md` 做摘要时。
 > 那时保留 `file`，靠 6.1 / 6.2 的印章和自愈兜底。
 
 ## 7. 档案只有一份：Git 主账本 + 周度 zip 冷备
@@ -311,8 +311,8 @@ D:\RTC-Backup\Hermes_RTC_Backup\     # Git 主账本（根目录每天 commit）
 
 **里面装了什么**：`rules/routines.json`、`state/alarms.json`、`state/routine-seal.json`、
 全部 `state/schedule/*.json`、`state/backups/` 下程序自己写的三类 routines 底稿与
-`tasks.*.md` 底稿、**`state/metrics.db` 与它的文本导出 `state/metrics.sql`**、`AGENTS.md`、`tasks.md`，
-以及 L2 的事件与追溯数据：
+`tasks.*.md` 底稿、**`state/metrics.db` 与它的文本导出 `state/metrics.sql`**、`state/tasks.db`（任务清单一致性快照）、
+`AGENTS.md`、`tasks.md`，以及 L2 的事件与追溯数据：
 
 - `calendar/<YYYY>.ics`：事件台账的 ICS 导出（旧层；#182 下 ICS 仅作出口，不是内部真相，有 `.ics` 才收）。
 - `state/history.db`：执行历史的 SQLite **一致性快照**；WAL 里已提交但还没 checkpoint 的
@@ -530,35 +530,23 @@ python code/rtc.py --workspace <工作区> status
 | 标记坏了 | 当作没暂停，stderr 提示一句，照常响——宁可多响，不因坏文件集体静默 |
 | 想先看一眼 | `simulate --date 2026-11-18` 会显示 0 次，并在「跳过」里写「这段时间已暂停」 |
 
-**注意**：`pause` 只影响提醒，不影响 `tasks.md` 和档案备份。
+**注意**：`pause` 只影响提醒，不影响任务库 `state/tasks.db` 和档案备份。
 
 ---
 
-## 10. tasks.md 被写坏了
+## 10. 任务清单（tasks.db / tasks.md）出问题了
 
-`tasks.md` 是 RTC 里唯一没有程序守护的活文件：`routines.json` 有印章和底稿、
-`alarms.json` 有 rev 校验和原子写、`schedule` 有每日快照，只有它靠编辑器直接改。
+任务真相在 `state/tasks.db`；`tasks.md` 只是从库导出的视图，每次写库后由代码重新生成。
 
-**写入前先留底稿**（技能里已是硬性步骤，手动改也建议先跑）：
-
-```bash
-python code/rtc.py --workspace <工作区> touch-tasks
-```
-
-内容没变时它会说「内容和上一份底稿一样」并且什么都不写，所以不必担心刷出一堆重复文件。
-
-**写坏了怎么回退**：
+**tasks.md 看着乱 / 被手改坏**：不用回退 md，直接从库重新导出：
 
 ```bash
-# 1. 看有哪些底稿
-dir state\backups\tasks.*.md
-
-# 2. 先把你现在的坏件另存一份（别覆盖）
-copy tasks.md tasks.bad.md
-
-# 3. 挑最近一份能用的盖回去
-copy state\backups\tasks.20261117-153829.md tasks.md
+python code/rtc.py --workspace <工作区> tasks export
 ```
+
+手工改的 md 不会回写库，下次导出就被覆盖——增删改一律走 `rtc tasks` 命令。
+
+**tasks.db 损坏 / 丢了**：库在每日 zip 与 git 归档里以 SQLite WAL 一致性快照收录（不只收主文件）。从最近一份备份恢复 `state/tasks.db` 即可；旧 `tasks.md` 底稿（`state/backups/tasks.*.md`）是切换到 DB 真相前的历史留痕，`touch-tasks` 兼容入口仍可留底稿，但不再是防丢主防线。
 
 底稿份数按 `rules/backup.json` 的 `keep` 滚动（默认 14），最旧的先删；
 它们同时进每日 zip 和 git 归档，所以「上周某天」的版本也能找回来。

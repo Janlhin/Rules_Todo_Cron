@@ -58,7 +58,7 @@ platform/     运行时适配示例 —— 如何把规则接到某个具体平�
 3. 按 `platform/openclaw.md` 建定时任务
 4. 按 `rules/routines.example.md` 填你的时刻表 —— **这是唯一需要你决定的东西**
 
-最小可用版本：一个提醒窗口、一个投递渠道、一个 `tasks.md`。别一次把功能全开。
+最小可用版本：一个提醒窗口、一个投递渠道、一个任务库 `state/tasks.db`（`tasks.md` 是导出视图）。别一次把功能全开。
 
 ---
 
@@ -207,7 +207,7 @@ $env:PYTHON = "C:\path\to\venv\Scripts\python.exe"
 | `templates/TOOLS.example.md` | `TOOLS.md` | 填本机事实 |
 | `templates/SOUL.example.md` | `SOUL.md` | 管家的定位与说话方式（宿主支持人格文件时放置） |
 | `templates/HEARTBEAT.example.md` | `HEARTBEAT.md` | 心跳通道的说明位，正文故意留空 |
-| `templates/tasks.example.md` | `tasks.md` | 之后由你增删任务 |
+| `templates/tasks.example.md` | `tasks.md` | 导出视图的初始模板；任务真相在 `state/tasks.db`，增删走 `rtc tasks` 命令 |
 | `contract/examples/alarms.example.json` | `{{STATE_DIR}}/alarms.json` | 运行时状态，不入库 |
 | — | `{{STATE_DIR}}/audit.jsonl` | 只追加审计流（事件溯源），运行时生成，不入库；追溯/回放用，不是真相源 |
 | — | `{{STATE_DIR}}/time-read.jsonl` | 时基回读留痕流，运行时生成，不入库 |
