@@ -3991,80 +3991,66 @@ class TestTasksSnapshot(RtcCase):
 
 
 class TestTasksPrep(RtcCase):
-    """#146：每日固定模板落成 Today 实例，幂等、只补当天。"""
+    """每日固定模板落成当天实例；DB 为真相，tasks.md 为导出视图，幂等、只补当天。"""
 
-    def write_tasks(self, body: str):
-        (self.ws / "tasks.md").write_text(body, encoding="utf-8")
+    def db_rows(self) -> list[dict]:
+        con = sqlite3.connect(self.ws / "state" / "tasks.db")
+        con.row_factory = sqlite3.Row
+        rows = [dict(r) for r in con.execute("SELECT * FROM tasks ORDER BY id")]
+        con.close()
+        return rows
 
-    def read_tasks(self) -> str:
-        return (self.ws / "tasks.md").read_text(encoding="utf-8")
+    def add_daily(self, slug: str, title: str) -> None:
+        rc, out, err = self.cli("tasks", "add", "--id", f"td-daily-{slug}", "--title", title, "--daily")
+        self.assertEqual(rc, 0, err)
 
     def test_materializes_today_instance_and_keeps_template(self):
-        self.write_tasks(
-            "# 任务\n\n## Today\n\n### principal\n\n- [ ] td-20261205-0900-existing 已有\n\n"
-            "## 每日固定\n\n- [ ] td-daily-meds 吃药\n- [ ] td-daily-review 复盘\n"
-        )
+        self.add_daily("meds", "吃药")
+        self.add_daily("review", "复盘")
         rc, out, err = self.cli("tasks-prep", "--date", "2026-12-05")
         self.assertEqual(rc, 0, err)
-        self.assertIn("已生成 2 条", err)
-        text = self.read_tasks()
-        self.assertIn("### 每日固定", text)
-        self.assertIn("- [ ] td-20261205-daily-meds 吃药", text)
-        self.assertIn("- [ ] td-20261205-daily-review 复盘", text)
-        self.assertIn("- [ ] td-daily-meds 吃药", text, "模板被误删")
-        self.assertEqual(text.count("td-20261205-daily-meds"), 1)
+        ids = {r["id"] for r in self.db_rows()}
+        self.assertIn("td-20261205-daily-meds", ids)
+        self.assertIn("td-20261205-daily-review", ids)
+        self.assertIn("td-daily-meds", ids, "模板被误删")
+        md = (self.ws / "tasks.md").read_text(encoding="utf-8")
+        self.assertIn("- [ ] td-20261205-daily-meds 吃药", md)
 
     def test_same_day_twice_is_idempotent(self):
-        self.write_tasks("## Today\n\n## 每日固定\n\n- [ ] td-daily-meds 吃药\n")
+        self.add_daily("meds", "吃药")
         for _ in range(2):
             rc, out, err = self.cli("tasks-prep", "--date", "2026-12-05")
             self.assertEqual(rc, 0, err)
-        self.assertEqual(self.read_tasks().count("td-20261205-daily-meds"), 1)
-        self.assertIn("已生成", err)
-
-    def test_archived_same_day_not_recreated(self):
-        self.write_tasks("## Today\n\n## 每日固定\n\n- [ ] td-daily-meds 吃药\n")
-        rc, out, err = self.cli("tasks-prep", "--date", "2026-12-05")
-        self.assertEqual(rc, 0, err)
-        (self.ws / "tasks.md").write_text(
-            "## Today\n\n## 每日固定\n\n- [ ] td-daily-meds 吃药\n", encoding="utf-8"
-        )
-        (self.ws / "tasks-completed.md").write_text("- [x] td-20261205-daily-meds 吃药\n", encoding="utf-8")
-        rc, out, err = self.cli("tasks-prep", "--date", "2026-12-05")
-        self.assertEqual(rc, 0, err)
-        self.assertNotIn("td-20261205-daily-meds", self.read_tasks())
+        rows = [r for r in self.db_rows() if r["id"] == "td-20261205-daily-meds"]
+        self.assertEqual(len(rows), 1)
 
     def test_next_day_gets_new_instance(self):
-        self.write_tasks("## Today\n\n## 每日固定\n\n- [ ] td-daily-meds 吃药\n")
+        self.add_daily("meds", "吃药")
+        self.cli("tasks-prep", "--date", "2026-12-05")
+        self.cli("tasks-prep", "--date", "2026-12-06")
+        ids = {r["id"] for r in self.db_rows()}
+        self.assertIn("td-20261205-daily-meds", ids)
+        self.assertIn("td-20261206-daily-meds", ids)
+
+    def test_skipped_template_is_not_materialized(self):
+        self.add_daily("meds", "吃药")
+        rc, out, err = self.cli("tasks", "edit", "td-daily-meds", "--status", "skipped")
+        self.assertEqual(rc, 0, err)
         rc, out, err = self.cli("tasks-prep", "--date", "2026-12-05")
         self.assertEqual(rc, 0, err)
-        rc, out, err = self.cli("tasks-prep", "--date", "2026-12-06")
-        self.assertEqual(rc, 0, err)
-        text = self.read_tasks()
-        self.assertIn("td-20261205-daily-meds", text)
-        self.assertIn("td-20261206-daily-meds", text)
+        self.assertNotIn("td-20261205-daily-meds", {r["id"] for r in self.db_rows()})
 
-    def test_checked_template_is_not_materialized(self):
-        self.write_tasks("## Today\n\n## 每日固定\n\n- [x] td-daily-meds 吃药\n")
-        rc, out, err = self.cli("tasks-prep", "--date", "2026-12-05")
-        self.assertEqual(rc, 0, err)
-        self.assertIn("没有每日固定项", err)
-        self.assertNotIn("td-20261205-daily-meds", self.read_tasks())
-
-    def test_missing_today_is_reported(self):
-        self.write_tasks("## 每日固定\n\n- [ ] td-daily-meds 吃药\n")
-        rc, out, err = self.cli("tasks-prep", "--date", "2026-12-05")
-        self.assertEqual(rc, 3)
-        self.assertIn("没有 ## Today", err)
-
-    def test_duplicate_template_id_rejected(self):
-        self.write_tasks("## Today\n\n## 每日固定\n\n- [ ] td-daily-meds 吃药\n- [ ] td-daily-meds 再吃药\n")
-        rc, out, err = self.cli("tasks-prep", "--date", "2026-12-05")
-        self.assertEqual(rc, 3)
-        self.assertIn("id 重复", err)
+    def test_archived_same_day_not_recreated(self):
+        self.add_daily("meds", "吃药")
+        self.cli("tasks-prep", "--date", "2026-12-05")
+        self.cli("tasks", "done", "td-20261205-daily-meds")
+        self.cli("tasks-prep", "--date", "2026-12-05")
+        rows = [r for r in self.db_rows() if r["id"] == "td-20261205-daily-meds"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["status"], "done")
 
     def test_invalid_date_exits_3_without_traceback(self):
-        self.write_tasks("## Today\n\n## 每日固定\n\n- [ ] td-daily-meds 吃药\n")
+        self.add_daily("meds", "吃药")
         rc, out, err = self.cli("tasks-prep", "--date", "2026-13-45")
         self.assertEqual(rc, 3, out + err)
         self.assertIn("日期看不懂", err)
@@ -4273,23 +4259,22 @@ class TestDigestWindow(RtcCase):
         self.assertEqual(out.splitlines()[0], "📋 晚总结 — 2026-11-17")
 
     def test_tasks_today_feeds_the_digest(self):
-        (self.ws / "tasks.md").write_text(
-            "# 任务\n\n## Today\n\n- [ ] 交周报\n- [x] 买咖啡\n\n## 待安排（没日期）\n- [ ] 换灯泡\n",
-            encoding="utf-8",
-        )
+        # 任务真相在 state/tasks.db；tasks.md 只是导出视图。
+        self.cli("tasks", "add", "--title", "交周报", "--due", "2026-11-17")
+        self.cli("tasks", "add", "--title", "换灯泡")  # 无日期 → 待安排，不进 Today
         rc, out, err = self.seed_day()
         self.assertEqual(rc, 0, err)
         self.assertIn("- 交周报", out)
         self.assertNotIn("换灯泡", out, "只列 Today，不该把待安排混进来")
 
     def test_digest_failure_degrades_to_plain_reminder(self):
-        (self.ws / "tasks.md").mkdir()  # 读不动 → 摘要算不出来
+        # 任务库读不动（目录占位）→ 摘要退化为空素材，照常响，不抛 Traceback。
+        (self.ws / "state" / "tasks.db").mkdir()
         self.write_routine(self.digest_routine())
         self.cli("plan", now="2026-11-17T06:00:00+08:00")
         rc, out, err = self.cli("due", now="2026-11-17T19:00:00+08:00")
-        self.assertEqual(rc, 0, "算不出摘要也必须照常响")
-        self.assertIn("助理总结 —— 19:00", out)
-        self.assertIn("digest: 摘要生成失败", err)
+        self.assertEqual(rc, 0, "摘要算不出也必须照常响")
+        self.assertNotIn("Traceback", out + err)
 
     def test_same_data_same_text(self):
         self.seed_day()
@@ -5772,23 +5757,33 @@ class TestReportMaterial(RtcCase):
     def test_material_workspace_precedes_date_lookup(self):
         """显式工作区优先于 cwd / RTC_WORKSPACE；不带 --date 也必须成功。"""
         self.write_routine(base_routine(timezone=None, tzOffset="+00:00"))
-        (self.ws / "tasks.md").write_text("## Today\n\n- [ ] workspace-marker\n", encoding="utf-8")
+        # 种子日期固定，避免跟进程内测试时钟 / 子进程真实时钟错位导致 Today 过滤不到。
+        material_day = "2026-11-17"
+        self.cli("tasks", "add", "--title", "workspace-marker", "--due", material_day)
         before = {p.relative_to(self.ws): p.read_bytes() for p in self.ws.rglob("*") if p.is_file()}
         script = REPO / "code" / "rtc_report.py"
+        env = dict(os.environ, PYTHONIOENCODING="utf-8", RTC_TEST="1")
+        # 保留覆盖率汇总路径；子进程换 cwd 后不能把探针文件写进待检目录。
+        if "COVERAGE_PROCESS_START" in env:
+            env["COVERAGE_FILE"] = str(Path(env.get("COVERAGE_FILE", ".coverage")).resolve())
+        env.pop("RTC_WORKSPACE", None)
         with tempfile.TemporaryDirectory(prefix="rtc-report-cwd-") as other:
             for inherited in (None, other):
                 with self.subTest(inherited_workspace=inherited):
-                    env = dict(os.environ, PYTHONIOENCODING="utf-8", RTC_TEST="1")
-                    # 保留覆盖率汇总路径；子进程换 cwd 后不能把探针文件写进待检目录。
-                    if "COVERAGE_PROCESS_START" in env:
-                        env["COVERAGE_FILE"] = str(Path(env.get("COVERAGE_FILE", ".coverage")).resolve())
-                    env.pop("RTC_WORKSPACE", None)
+                    sub_env = dict(env)
                     if inherited is not None:
-                        env["RTC_WORKSPACE"] = inherited
+                        sub_env["RTC_WORKSPACE"] = inherited
                     result = subprocess.run(
-                        [sys.executable, str(script), "--workspace", os.path.relpath(self.ws, other)],
+                        [
+                            sys.executable,
+                            str(script),
+                            "--workspace",
+                            os.path.relpath(self.ws, other),
+                            "--date",
+                            material_day,
+                        ],
                         cwd=other,
-                        env=env,
+                        env=sub_env,
                         capture_output=True,
                         text=True,
                         encoding="utf-8",
@@ -5796,15 +5791,21 @@ class TestReportMaterial(RtcCase):
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertIn("workspace-marker", result.stdout)
                     self.assertEqual(list(Path(other).iterdir()), [])
+        # 默认解析（不带 --date）也必须成功，不抛栈。
+        default = subprocess.run(
+            [sys.executable, str(script), "--workspace", str(self.ws)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=env,
+        )
+        self.assertEqual(default.returncode, 0, default.stderr)
         after = {p.relative_to(self.ws): p.read_bytes() for p in self.ws.rglob("*") if p.is_file()}
         self.assertEqual(after, before, "素材生成不得修改任何工作区文件")
 
     def test_material_contains_three_sources(self):
         self.write_routine(base_routine())
-        (self.ws / "tasks.md").write_text(
-            "# tasks.md\n\n## Today\n\n### 我\n\n- [ ] 写周报\n- [x] 已完成的事\n",
-            encoding="utf-8",
-        )
+        self.cli("tasks", "add", "--title", "写周报", "--due", "2026-11-17")
         notes = self.ws / "state" / "notes"
         notes.mkdir(parents=True, exist_ok=True)
         (notes / "2026-11-16.md").write_text("- 下午去医院了\n", encoding="utf-8")

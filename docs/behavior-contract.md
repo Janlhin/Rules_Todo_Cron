@@ -413,12 +413,17 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 
 `list` 的筛选语义与 #112（`history` / `schedule` / `stats` 的 `--q` / `--kind`）对齐：关键词大小写不敏感子串、多条件 AND；两边实现待 #112 收敛后合并到同一匹配函数。P6 事件侧 `--kind` 取值为事件枚举 `once` / `recurring`；旧窗口行由 `type` 映射（`oneoff` / `appointment` → `once`，其余 → `recurring`）。
 
-## 5h. tasks.md 每日固定契约（#146）
+## 5h. 任务清单：`state/tasks.db` 为唯一真相，`tasks.md` 为导出视图（#146）
 
-- **放置（B 方案）**：模板只写在 `## 每日固定`；日切由 `tasks-prep` 生成为 `## Today` 下的 `### 每日固定` 子区，**计入 Today 的 12 条建议上限**，超了只告警不截断。不选“只回 Today 顶部但不占上限”（A），也不选“另开顶层 `## 每日固定` 执行区”（C）。
+- **真相在库**：任务身份、标题、日期、时刻、分类、状态、完成时间全部落在 SQLite 表 `tasks`（沿用宿主既有字段与约束）；`tasks.md` 由代码每次写库后从库重新生成，人可读、**不要手改**——手改不回写库，下次导出即被覆盖。
+- **状态枚举**：`open` / `done` / `skipped`。`done` 写 `done_ts`；`undo` 恢复 `open` 并清 `done_ts`。`done` / `skipped` 保留在库，不进导出视图。
+- **放置（B 方案）**：模板只写在每日固定区；日切由 `rtc tasks prep`（兼容旧名 `tasks-prep`）生成为当天实例，**计入 Today 的 12 条建议上限**，超了只告警不截断。
 - **身份**：模板 `td-daily-<slug>` 跨日稳定；当天实例 `td-YYYYMMDD-daily-<slug>`。模板不带日期、不直接执行；`contract/task.schema.json` 的任务 ID 正则同时接受两种形态。
-- **同日重试幂等**：`tasks-prep` 在 `tasks.md` 与 `tasks-completed.md` 里查实例 ID；已存在（含当天已勾完归档）就不再生成。`[x]` / `[~]` 的模板视为人对模板本身的处置，不生成当天实例。
-- **漏日**：只生成“当天”实例，不补昨天或更早；`tasks-prep --date` 只用于显式补当天/测试，不批量回填。
+- **同日重试幂等**：`prep` 在库里查实例 ID；已存在（含当天已勾完归档）就不再生成。`done` / `skipped` 的模板视为对模板本身的处置，不生成当天实例。
+- **漏日**：只生成“当天”实例，不补昨天或更早；`prep --date` 只用于显式补当天/测试，不批量回填。
+- **写入原子与审计**：一次写操作一个 `BEGIN IMMEDIATE` 事务，失败整体回滚；审计走 `state/audit.jsonl` 只追加流（按既有契约审计失败只打 stderr，不阻断主操作）。原子边界是 DB 事务提交：先提交库，再补审计。
+- **迁移导入**：`rtc tasks migrate [--dry-run]` 把旧 `tasks.md` 里缺失的条目幂等导入 DB；同 id 保留 DB 行（尤其已完成项不被覆盖），重复执行不重复插入，不删除任何既有宿主数据。
+- **删除**：`delete` 硬删除（不保留墓碑）；想留痕就用 `skipped`，别抹掉已有的进展记录。
 - **不是提醒**：每日固定项只进任务清单，不建 `routines.json` 窗口；需要固定时刻响铃的，仍走 `add-window`。
 
 ## 6. 三条硬规矩（跨类型）
@@ -480,6 +485,7 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 | `.ics` 双写 / SUMMARY 取 title / TZID / 周期语义 / 对账 / rebuild-ics / 索引一致 | `test_ics_write_path.py` `TestEventDoubleWrite`、`TestSummaryOrder`、`TestTimezoneWrite`、`TestRecurringSemantics`、`TestReconcileAndRebuild`、`TestCalindexConsistency` |
 | 窗口级 `complete` 落账后 `.ics` 同步（一次性窗口投影为 cancelled，UID 不变） | `test_ics_write_path.py` `TestWindowDoubleWrite.test_complete_oneoff_window_reflects_cancelled_and_keeps_uid` |
 | legacy 影子无 title：export 不误报漂移、rebuild-ics 回填标题 | `TestLegacyShadowTitles` |
+| 任务库 DB 真相：schema / 迁移 18 行对齐 / 命令面 / 幂等 / 审计 / 导出视图 / 容错 / prep 幂等 / 注入摘要 | `test_tasks_db.py` 各用例 |
 
 ## 7.1 RRULE 周期规则语义（`code/rtc_rrule.py`）
 

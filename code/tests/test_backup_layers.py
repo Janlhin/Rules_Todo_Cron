@@ -152,6 +152,35 @@ class BackupLayerCase(unittest.TestCase):
         con.commit()
         self.assertTrue(Path(str(history) + "-wal").exists(), "测试前提：WAL 里必须还有未 checkpoint 的数据")
 
+        tasks = self.ws / "state" / "tasks.db"
+        tcon = sqlite3.connect(tasks)
+        self.addCleanup(tcon.close)
+        tcon.execute("PRAGMA journal_mode=WAL")
+        tcon.execute("PRAGMA wal_autocheckpoint=0")
+        tcon.execute(
+            """CREATE TABLE tasks (
+                 id TEXT PRIMARY KEY, title TEXT NOT NULL, due_date TEXT,
+                 start_time TEXT, end_time TEXT, category TEXT NOT NULL DEFAULT '',
+                 status TEXT NOT NULL CHECK (status IN ('open','done','skipped')),
+                 done_ts TEXT, source TEXT NOT NULL DEFAULT 'tasks.md',
+                 created_ts TEXT NOT NULL, updated_ts TEXT NOT NULL)"""
+        )
+        tcon.execute(
+            "INSERT INTO tasks (id,title,status,source,created_ts,updated_ts) VALUES (?,?,?,?,?,?)",
+            (
+                "td-wal-only",
+                "WAL 里的任务",
+                "open",
+                "tasks.md",
+                "2026-12-05T00:00:00+08:00",
+                "2026-12-05T00:00:00+08:00",
+            ),
+        )
+        tcon.commit()
+        self.assertTrue(
+            Path(str(tasks) + "-wal").exists(), "测试前提：tasks.db WAL 里必须还有未 checkpoint 的数据"
+        )
+
         target = Path(tempfile.mkdtemp(prefix="rtc-bk-"))
         self.addCleanup(shutil.rmtree, target, True)
         written, existing, errors = archive.backup_now([target], 30, "2026-12-05")
@@ -164,12 +193,15 @@ class BackupLayerCase(unittest.TestCase):
             for rel in (
                 "calendar/2026.ics",
                 "state/history.db",
+                "state/tasks.db",
                 "state/audit.jsonl",
                 "state/events.json",
             ):
                 self.assertIn(rel, names, f"{rel} 不在备份里")
             snapshot = target / "history.snapshot.db"
             snapshot.write_bytes(z.read("state/history.db"))
+            tsnapshot = target / "tasks.snapshot.db"
+            tsnapshot.write_bytes(z.read("state/tasks.db"))
 
         # 不是只把主文件塞进去：WAL 里那条也要在快照里读得到。
         restored = sqlite3.connect(snapshot)
@@ -178,6 +210,12 @@ class BackupLayerCase(unittest.TestCase):
         finally:
             restored.close()
         self.assertEqual(value, "wal-only")
+        trestored = sqlite3.connect(tsnapshot)
+        try:
+            tid = trestored.execute("SELECT id FROM tasks WHERE title = 'WAL 里的任务'").fetchone()[0]
+        finally:
+            trestored.close()
+        self.assertEqual(tid, "td-wal-only")
 
 
 if __name__ == "__main__":

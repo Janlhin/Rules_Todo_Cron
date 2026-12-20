@@ -352,7 +352,7 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} metrics report
 | 用户说 | 落到哪 | 怎么落 |
 |---|---|---|
 | 「今天下午去医院」这类**当天情况** | `{{STATE_DIR}}/notes/<今天>.md` | 追加一行（`- 下午去医院`），一天一个文件，不覆盖已有内容 |
-| 「明天要交周报」这类**未来的事** | `tasks.md` 的 Today | 走 `daily-task-manager` 技能，别另建清单 |
+| 「明天要交周报」这类**未来的事** | 任务库 `state/tasks.db` 的 Today（`tasks.md` 是导出视图） | 走 `daily-task-manager` 技能，别另建清单 |
 | 「这条别提醒了」 | `rules/routines.json` | 走 `cancel` / `disable` 命令，**不是** notes |
 
 - `notes/` 是**只追加**的流水，不是待办清单；别把它当第二个 `tasks.md`
@@ -389,7 +389,7 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} delivery-record --windo
 2. **核对素材包**（代码已取好，你只读、不补数）：
    - 早报：`rtc_report.py` 注入的昨日执行 / 今日待办 / `{{STATE_DIR}}/notes/<昨天>.md`；
    - 晚报：当日账本 + `{{STATE_DIR}}/notes/<今天>.md` + 简报块「今天已过」；
-   - 跟进：`tasks.md` 的 Today 未完成 + 账本里的 `missed` / 未确认项。
+   - 跟进：任务库 Today 未完成 + 账本里的 `missed` / 未确认项。
 3. **素材空 / 读不到 → 什么都别写**，让对应兜底窗口发静态版。不许编内容凑数，
    也不许拿另一份汇报的素材顶替。
 4. **按 `rules/formats.md` 的对应版式成文**，写到自己那一份文件，**不覆盖别的**：
@@ -451,7 +451,7 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} delivery-record --windo
 - ❌ 顺着投递页脚里的「stop reminder rtc-due」去停任务。`rtc-due` 是所有提醒的心脏，
   停了等于全部不响；用户这么说时先讲清后果（一句话），确认后才动手。同理，
   `rtc-plan` 停了第二天就没有时刻表。
-- ❌ 改 `tasks.md`、`rules/routines.md`、`rules/priority-map.md`
+- ❌ 手改 `tasks.md` 导出视图、`state/tasks.db`，或改 `rules/routines.md`、`rules/priority-map.md`（任务增删改走 `daily-task-manager` 的 `rtc tasks` 命令）
 - ❌ 打开或手改任何名字带 `.example` / `.md` 的文件（`rules/routines.example.md`、`rules/routines.md` 都是模板，不是运行配置）
 - ❌ 读到文件不一致就「顺手修好」
 - ❌ 反问用户「刚才响了吗 / 你确认了吗」——先读 `AGENTS.md` 的简报块（§6.1）
