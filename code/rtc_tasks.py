@@ -740,6 +740,9 @@ def run(args: argparse.Namespace) -> int:
     # 位置参数与 --id 同口径：--id 优先，缺省退回位置参数。
     if not getattr(args, "id", None) and getattr(args, "pos_id", None):
         args.id = args.pos_id
+    # 测试 / 回溯时刻：冻结锚点，保证导出与分组按同一受控时钟当天算。
+    if getattr(args, "now", None):
+        rtc_clock.set_test_now(args.now, force=True)
     try:
         if action == "list":
             rows = load_all()
@@ -897,6 +900,7 @@ def register(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     st.add_argument("--status", choices=sorted(STATUSES), help="状态（add/edit）")
     st.add_argument("--daily", action="store_true", help="新增为每日固定模板（td-daily-slug）")
     st.add_argument("--date", help="prep：生成哪一天 YYYY-MM-DD（默认今天）")
+    st.add_argument("--now", help="覆盖当前时刻（ISO 8601，测试 / 回溯用；缺省取本机时钟）")
     st.add_argument("--dry-run", action="store_true", help="只预演，不落盘")
     st.add_argument("--json", action="store_true", help="list/show 输出 JSON")
     st.set_defaults(func=run)

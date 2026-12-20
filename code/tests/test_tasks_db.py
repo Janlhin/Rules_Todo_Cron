@@ -16,13 +16,14 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from datetime import timedelta
+from datetime import date, timedelta
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "code"))
 
-import rtc_tasks  # noqa: E402  (sys.path 在模块级插入后才能导入本仓代码)
+# 受控锚点：日期相关用例全部按这个固定时刻分组，不读本机时钟 / 时区，避免跨日时间炸弹。
+NOW = "2026-11-17T12:00:00+08:00"
 
 RTC = REPO / "code" / "rtc.py"
 ENV = dict(os.environ, PYTHONIOENCODING="utf-8", RTC_TEST="1")
@@ -380,16 +381,27 @@ class TestAudit(TasksCase):
 
 class TestExportView(TasksCase):
     def test_sections_render_and_done_skipped_omitted(self):
-        # 日期全部相对受控时钟当天推导，避免 runner 时区 / 跨日导致时间炸弹。
-        today = rtc_tasks.resolve_today()
+        # 日期全部按受控锚点 NOW 推导，不读本机时钟 / 时区。
+        today = date(2026, 11, 17)
         legacy = (today - timedelta(days=14)).isoformat()
         future = (today + timedelta(days=4)).isoformat()
-        self.cli("tasks", "add", "--id", "td-today", "--title", "今天要动", "--due", today.isoformat())
-        self.cli("tasks", "add", "--id", "td-legacy", "--title", "遗留一条", "--due", legacy)
-        self.cli("tasks", "add", "--id", "td-future", "--title", "未来安排", "--due", future)
-        self.cli("tasks", "add", "--id", "td-backlog", "--title", "没日期")
-        self.cli("tasks", "add", "--id", "td-daily-demo", "--title", "每日示范", "--daily")
-        self.cli("tasks", "done", "td-today")
+        self.cli(
+            "tasks",
+            "add",
+            "--id",
+            "td-today",
+            "--title",
+            "今天要动",
+            "--due",
+            today.isoformat(),
+            "--now",
+            NOW,
+        )
+        self.cli("tasks", "add", "--id", "td-legacy", "--title", "遗留一条", "--due", legacy, "--now", NOW)
+        self.cli("tasks", "add", "--id", "td-future", "--title", "未来安排", "--due", future, "--now", NOW)
+        self.cli("tasks", "add", "--id", "td-backlog", "--title", "没日期", "--now", NOW)
+        self.cli("tasks", "add", "--id", "td-daily-demo", "--title", "每日示范", "--daily", "--now", NOW)
+        self.cli("tasks", "done", "td-today", "--now", NOW)
 
         md = (self.ws / "tasks.md").read_text(encoding="utf-8")
         self.assertIn(f"## Today（{today.isoformat()}）", md)
@@ -440,12 +452,23 @@ class TestPrep(TasksCase):
 
 class TestContextSummary(TasksCase):
     def test_status_context_reports_todo_counts(self):
-        today = rtc_tasks.resolve_today()
+        today = date(2026, 11, 17)
         legacy = (today - timedelta(days=14)).isoformat()
-        self.cli("tasks", "add", "--id", "td-today-c1", "--title", "待办一", "--due", today.isoformat())
-        self.cli("tasks", "add", "--id", "td-legacy-c2", "--title", "遗留二", "--due", legacy)
-        self.cli("tasks", "add", "--id", "td-daily-c3", "--title", "每日三", "--daily")
-        rc, out, err = self.cli("status", "--context")
+        self.cli(
+            "tasks",
+            "add",
+            "--id",
+            "td-today-c1",
+            "--title",
+            "待办一",
+            "--due",
+            today.isoformat(),
+            "--now",
+            NOW,
+        )
+        self.cli("tasks", "add", "--id", "td-legacy-c2", "--title", "遗留二", "--due", legacy, "--now", NOW)
+        self.cli("tasks", "add", "--id", "td-daily-c3", "--title", "每日三", "--daily", "--now", NOW)
+        rc, out, err = self.cli("status", "--context", "--now", NOW)
         self.assertEqual(rc, 0, err)
         self.assertIn("[RTC 待办]", out)
         self.assertIn("今天 1 条", out)
