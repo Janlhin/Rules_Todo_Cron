@@ -198,7 +198,13 @@ def sync_envelope_to_ics(workspace: Path, envelope: dict[str, Any]) -> int:
 def _project_routine(workspace: Path, ref_day: date) -> tuple[list[dict[str, Any]], ics.CalendarSnapshot]:
     """把当前 routine 窗口投影合并进现有 ``.ics``；返回 (待写事件列表, 读取时快照)。"""
     routine = _read_json(workspace / ROUTINE_REL)
-    state = _read_json(workspace / STATE_REL)
+    try:
+        import rtc_db as state_db
+
+        raw_state = state_db.read_alarm_state(workspace, "current")
+        state = raw_state if isinstance(raw_state, dict) else None
+    except (OSError, ValueError, UnicodeDecodeError):
+        state = None
     ledger = _ledger_index(state)
     tz_offset = str((routine or {}).get("tzOffset") or events.DEFAULT_OFFSET)
     tzid_raw = str((routine or {}).get("timezone") or "").strip() or None

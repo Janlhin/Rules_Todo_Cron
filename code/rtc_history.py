@@ -1,4 +1,4 @@
-"""执行历史的唯一真相源：state/history.db。
+"""执行历史的唯一真相源：统一账本 ``state/rtc.db``，旧 ``state/history.db`` 为兼容镜像。
 
 现在的历史靠两层：`state/alarms.json` 里 14 天的摘要 + `state/schedule/*.json` 快照。
 删了 schedule 目录，这些天就查不到了；快照还只是「文件在就一定在」的运气。
@@ -23,6 +23,7 @@ from typing import Any
 
 import rtc_clock
 import rtc_core as core
+import rtc_db as state_db
 
 # 窗口类型集合，与 contract/alarm-state.schema.json 的 window.type enum 一一对应；
 # 不新造类型名（cancelled 是覆盖在类型之上的粘性状态，不是类型）。
@@ -35,82 +36,27 @@ def escape_like(value: str) -> str:
 
 
 def history_db() -> Path:
+    """旧兼容镜像路径（旧测试 / 外部脚本直接只读它）。"""
     return core.WORKSPACE / "state" / "history.db"
 
 
+def _read() -> tuple[sqlite3.Connection | None, bool]:
+    """只读连接：返回 (连接, 是否统一库)；两边都没有时连接为 None。"""
+    return state_db.history_read_connection(core.WORKSPACE)
+
+
+def _htab(unified: bool, name: str) -> str:
+    return state_db.history_table(unified, name)
+
+
 def _connect() -> sqlite3.Connection:
-    path = history_db()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(path)
-    con.execute("PRAGMA journal_mode=WAL")
-    _tables(con)
-    return con
+    """统一库可写连接；旧 history.db 被外部直接改过会先收编进来。"""
+    return state_db.history_write_connection(core.WORKSPACE)
 
 
-def _tables(con: sqlite3.Connection) -> None:
-    con.execute(
-        """CREATE TABLE IF NOT EXISTS windows (
-             window_id TEXT PRIMARY KEY,
-             routine_id TEXT NOT NULL,
-             label TEXT NOT NULL,
-             start TEXT NOT NULL,
-             end TEXT NOT NULL,
-             interval_min INTEGER NOT NULL,
-             one_off INTEGER NOT NULL DEFAULT 0,
-             valid_from TEXT,
-             valid_until TEXT,
-             first_seen TEXT NOT NULL,
-             last_seen TEXT NOT NULL)"""
-    )
-    con.execute(
-        """CREATE TABLE IF NOT EXISTS daily (
-             date TEXT NOT NULL,
-             window_id TEXT NOT NULL,
-             label TEXT NOT NULL,
-             type TEXT,
-             expect INTEGER NOT NULL,
-             fired INTEGER NOT NULL DEFAULT 0,
-             acked_at TEXT,
-             missed TEXT,
-             state TEXT NOT NULL,
-             PRIMARY KEY (date, window_id))"""
-    )
-    # 老库没有 type 列：补上，历史照样读（issue #9 §10 让类型显式化）
-    cols = {r[1] for r in con.execute("PRAGMA table_info(daily)").fetchall()}
-    if "type" not in cols:
-        con.execute("ALTER TABLE daily ADD COLUMN type TEXT")
-    con.execute(
-        """CREATE TABLE IF NOT EXISTS checklist (
-             date TEXT NOT NULL,
-             window_id TEXT NOT NULL,
-             item_id TEXT NOT NULL,
-             item_label TEXT NOT NULL,
-             ordinal INTEGER NOT NULL,
-             checked_at TEXT,
-             PRIMARY KEY (date, window_id, item_id))"""
-    )
-    con.execute(
-        """CREATE TABLE IF NOT EXISTS events (
-             id INTEGER PRIMARY KEY AUTOINCREMENT,
-             ts TEXT NOT NULL,
-             date TEXT,
-             window_id TEXT NOT NULL,
-             item_id TEXT,
-             kind TEXT NOT NULL,
-             from_date TEXT,
-             to_date TEXT,
-             note TEXT)"""
-    )
-    # 跨代归档：补 actor/source 两列（谁改的、从哪来）。老 db 没有这两列，
-    # 用 PRAGMA 检查后 ALTER，幂等——重复建表不会报错。
-    cols = {row[1] for row in con.execute("PRAGMA table_info(events)")}
-    if "actor" not in cols:
-        con.execute("ALTER TABLE events ADD COLUMN actor TEXT NOT NULL DEFAULT 'system'")
-    if "source" not in cols:
-        con.execute("ALTER TABLE events ADD COLUMN source TEXT NOT NULL DEFAULT 'cli'")
-    con.execute("CREATE INDEX IF NOT EXISTS idx_events_window ON events(window_id, date)")
-    con.execute("CREATE INDEX IF NOT EXISTS idx_daily_date ON daily(date)")
-    con.execute("CREATE INDEX IF NOT EXISTS idx_checklist_item ON checklist(item_id, date)")
+def _mirror_history() -> None:
+    """写库提交并关闭后，把统一库同步回旧 history.db 兼容镜像。"""
+    state_db.mirror_history(core.WORKSPACE)
 
 
 def routine_id(routine: dict[str, Any] | None) -> str:
@@ -131,11 +77,14 @@ def sync_state(state: dict[str, Any], routine: dict[str, Any] | None = None) -> 
     if not day:
         return
     rid = routine_id(routine)
+    windows_t = _htab(True, "windows")
+    daily_t = _htab(True, "daily")
+    checklist_t = _htab(True, "checklist")
     con = _connect()
     try:
         for w in state.get("windows") or []:
             con.execute(
-                """INSERT INTO windows (window_id, routine_id, label, start, end,
+                f"""INSERT INTO {windows_t} (window_id, routine_id, label, start, end,
                        interval_min, one_off, valid_from, valid_until, first_seen, last_seen)
                    VALUES (?,?,?,?,?,?,?,?,?,?,?)
                    ON CONFLICT(window_id) DO UPDATE SET
@@ -158,7 +107,8 @@ def sync_state(state: dict[str, Any], routine: dict[str, Any] | None = None) -> 
                 ),
             )
             con.execute(
-                """INSERT INTO daily (date, window_id, label, type, expect, fired, acked_at, missed, state)
+                f"""INSERT INTO {daily_t} (
+                        date, window_id, label, type, expect, fired, acked_at, missed, state)
                    VALUES (?,?,?,?,?,?,?,?,?)
                    ON CONFLICT(date, window_id) DO UPDATE SET
                      label=excluded.label, type=excluded.type, expect=excluded.expect,
@@ -185,16 +135,17 @@ def sync_state(state: dict[str, Any], routine: dict[str, Any] | None = None) -> 
                 # 免得换语义那天历史里出现「明明勾了却记成没勾」。
                 hit = item_id in done or str(idx) in done or label in done
                 con.execute(
-                    """INSERT INTO checklist (date, window_id, item_id, item_label, ordinal, checked_at)
+                    f"""INSERT INTO {checklist_t} (date, window_id, item_id, item_label, ordinal, checked_at)
                        VALUES (?,?,?,?,?,?)
                        ON CONFLICT(date, window_id, item_id) DO UPDATE SET
                          item_label=excluded.item_label, ordinal=excluded.ordinal,
-                         checked_at=COALESCE(excluded.checked_at, checklist.checked_at)""",
+                         checked_at=COALESCE(excluded.checked_at, {checklist_t}.checked_at)""",
                     (day, w["id"], item_id, label, idx, day if hit else None),
                 )
         con.commit()
     finally:
         con.close()
+    _mirror_history()
 
 
 def log_event(
@@ -216,25 +167,30 @@ def log_event(
     source: 从哪来——cli / wechat / mcp / cron（默认 cli）
     """
     stamp = (ts or rtc_clock.utcnow()).isoformat()
+    events_t = _htab(True, "events")
     con = _connect()
     try:
         cols_sql = "ts, date, window_id, item_id, kind, from_date, to_date, note, actor, source"
         con.execute(
-            f"""INSERT INTO events ({cols_sql})
+            f"""INSERT INTO {events_t} ({cols_sql})
                VALUES (?,?,?,?,?,?,?,?,?,?)""",
             (stamp, day, window_id, item_id, kind, from_date, to_date, note, actor, source),
         )
         con.commit()
     finally:
         con.close()
+    _mirror_history()
 
 
 def rows_for_day(day: str) -> list[dict[str, Any]]:
-    con = _connect()
+    con, unified = _read()
+    if con is None:
+        return []
     try:
+        daily_t = _htab(unified, "daily")
         cur = con.execute(
-            """SELECT date, window_id, label, type, expect, fired, acked_at, missed, state
-               FROM daily WHERE date=? ORDER BY window_id""",
+            f"""SELECT date, window_id, label, type, expect, fired, acked_at, missed, state
+               FROM {daily_t} WHERE date=? ORDER BY window_id""",
             (day,),
         )
         cols = [c[0] for c in cur.description]
@@ -244,11 +200,14 @@ def rows_for_day(day: str) -> list[dict[str, Any]]:
 
 
 def rows_for_range(start: str, end: str) -> list[dict[str, Any]]:
-    con = _connect()
+    con, unified = _read()
+    if con is None:
+        return []
     try:
+        daily_t = _htab(unified, "daily")
         cur = con.execute(
-            """SELECT date, window_id, label, type, expect, fired, acked_at, missed, state
-               FROM daily WHERE date BETWEEN ? AND ? ORDER BY date, window_id""",
+            f"""SELECT date, window_id, label, type, expect, fired, acked_at, missed, state
+               FROM {daily_t} WHERE date BETWEEN ? AND ? ORDER BY date, window_id""",
             (start, end),
         )
         cols = [c[0] for c in cur.description]
@@ -260,9 +219,13 @@ def rows_for_range(start: str, end: str) -> list[dict[str, Any]]:
 def events(
     window_id: str | None = None, since: str | None = None, until: str | None = None
 ) -> list[dict[str, Any]]:
+    con, unified = _read()
+    if con is None:
+        return []
+    events_t = _htab(unified, "events")
     sql = (
-        "SELECT ts, date, window_id, item_id, kind, from_date, to_date, note, actor, source "
-        "FROM events WHERE 1=1"
+        f"SELECT ts, date, window_id, item_id, kind, from_date, to_date, note, actor, source "
+        f"FROM {events_t} WHERE 1=1"
     )
     params: list[str] = []
     if window_id:
@@ -275,7 +238,6 @@ def events(
         sql += " AND ts<=?"
         params.append(until)
     sql += " ORDER BY id"
-    con = _connect()
     try:
         cur = con.execute(sql, params)
         cols = [c[0] for c in cur.description]
@@ -285,21 +247,20 @@ def events(
 
 
 def events_readonly() -> list[dict[str, Any]]:
-    """只读打开 history.db 查 events；库不存在 / 读不动时返回空列表。
+    """只读打开历史库查 events；库不存在 / 读不动时返回空列表。
 
     与 ``events()`` 不同：这条路径**绝不**建库、不跑 DDL、不写 WAL——供
     ``status --context`` 这类每轮只读入口使用，避免把空工作区戳出一个 history.db。
     """
-    path = history_db()
-    if not path.exists():
-        return []
     try:
-        # immutable=1：只读巡检，不做 WAL 恢复、不创建/改动 -shm/-wal sidecar。
-        con = sqlite3.connect(f"file:{path.as_posix()}?mode=ro&immutable=1", uri=True)
+        con, unified = _read()
+        if con is None:
+            return []
+        events_t = _htab(unified, "events")
         try:
             cur = con.execute(
-                "SELECT ts, date, window_id, item_id, kind, from_date, to_date, note, actor, source "
-                "FROM events ORDER BY id"
+                f"SELECT ts, date, window_id, item_id, kind, from_date, to_date, note, actor, source "
+                f"FROM {events_t} ORDER BY id"
             )
             cols = [c[0] for c in cur.description]
             return [dict(zip(cols, r, strict=False)) for r in cur.fetchall()]
@@ -356,10 +317,13 @@ def results_for_day(day: str, query: str | None = None, kind: str | None = None)
 
 
 def days_in_month(month: str) -> list[str]:
-    con = _connect()
+    con, unified = _read()
+    if con is None:
+        return []
     try:
+        daily_t = _htab(unified, "daily")
         cur = con.execute(
-            "SELECT DISTINCT date FROM daily WHERE substr(date, 1, 7) = ? ORDER BY date",
+            f"SELECT DISTINCT date FROM {daily_t} WHERE substr(date, 1, 7) = ? ORDER BY date",
             (month,),
         )
         return [r[0] for r in cur.fetchall()]
@@ -393,15 +357,18 @@ def stats(
         clauses.append("LOWER(window_id || ' ' || label || COALESCE(missed, '')) LIKE ? ESCAPE '\\'")
         params.append(f"%{escape_like(query.lower())}%")
     where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+    con, unified = _read()
+    if con is None:
+        return []
+    daily_t = _htab(unified, "daily")
     sql = f"""SELECT {key} AS grp,
                      COUNT(*) AS days,
                      SUM(expect) AS expect,
                      SUM(fired) AS fired,
                      SUM(CASE WHEN acked_at IS NOT NULL THEN 1 ELSE 0 END) AS acked,
                      SUM(CASE WHEN missed IS NOT NULL THEN 1 ELSE 0 END) AS missed
-              FROM daily{where}
+              FROM {daily_t}{where}
               GROUP BY grp ORDER BY grp"""
-    con = _connect()
     try:
         cur = con.execute(sql, params)
         cols = [c[0] for c in cur.description]
@@ -415,6 +382,8 @@ def backfill_from_snapshots() -> int:
     if not core.SCHEDULE_DIR.exists():
         return 0
     filled = 0
+    windows_t = _htab(True, "windows")
+    daily_t = _htab(True, "daily")
     con = _connect()
     try:
         for path in sorted(core.SCHEDULE_DIR.glob("*.json")):
@@ -427,7 +396,7 @@ def backfill_from_snapshots() -> int:
             day = str(snap.get("date") or path.stem)
             for w in snap.get("windows") or []:
                 con.execute(
-                    """INSERT INTO windows (window_id, routine_id, label, start, end,
+                    f"""INSERT INTO {windows_t} (window_id, routine_id, label, start, end,
                            interval_min, one_off, valid_from, valid_until, first_seen, last_seen)
                        VALUES (?,?,?,?,?,?,?,?,?,?,?)
                        ON CONFLICT(window_id) DO NOTHING""",
@@ -447,7 +416,7 @@ def backfill_from_snapshots() -> int:
                 )
                 result = (snap.get("results") or {}).get(w["id"]) or {}
                 con.execute(
-                    """INSERT INTO daily (date, window_id, label, expect, fired, acked_at, missed, state)
+                    f"""INSERT INTO {daily_t} (date, window_id, label, expect, fired, acked_at, missed, state)
                        VALUES (?,?,?,?,?,?,?,?)
                        ON CONFLICT(date, window_id) DO NOTHING""",
                     (
@@ -465,6 +434,7 @@ def backfill_from_snapshots() -> int:
         con.commit()
     finally:
         con.close()
+    _mirror_history()
     return filled
 
 
@@ -473,6 +443,8 @@ def import_state_history(state: dict[str, Any], routine: dict[str, Any] | None =
     if not state:
         return
     rid = routine_id(routine)
+    windows_t = _htab(True, "windows")
+    daily_t = _htab(True, "daily")
     con = _connect()
     try:
         for h in state.get("history") or []:
@@ -483,14 +455,14 @@ def import_state_history(state: dict[str, Any], routine: dict[str, Any] | None =
             if not wid:
                 continue
             con.execute(
-                """INSERT INTO windows (window_id, routine_id, label, start, end,
+                f"""INSERT INTO {windows_t} (window_id, routine_id, label, start, end,
                        interval_min, one_off, valid_from, valid_until, first_seen, last_seen)
                    VALUES (?,?,?,?,?,?,0,NULL,NULL,?,?)
                    ON CONFLICT(window_id) DO NOTHING""",
                 (wid, rid, h.get("label") or wid, "", "", 1, day, day),
             )
             con.execute(
-                """INSERT INTO daily (date, window_id, label, expect, fired, acked_at, missed, state)
+                f"""INSERT INTO {daily_t} (date, window_id, label, expect, fired, acked_at, missed, state)
                    VALUES (?,?,?,?,?,?,?,?)
                    ON CONFLICT(date, window_id) DO NOTHING""",
                 (
@@ -507,3 +479,4 @@ def import_state_history(state: dict[str, Any], routine: dict[str, Any] | None =
         con.commit()
     finally:
         con.close()
+    _mirror_history()

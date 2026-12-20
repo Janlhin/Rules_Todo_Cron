@@ -58,7 +58,7 @@ platform/     运行时适配示例 —— 如何把规则接到某个具体平�
 3. 按 `platform/openclaw.md` 建定时任务
 4. 按 `rules/routines.example.md` 填你的时刻表 —— **这是唯一需要你决定的东西**
 
-最小可用版本：一个提醒窗口、一个投递渠道、一个任务库 `state/tasks.db`（`tasks.md` 是导出视图）。别一次把功能全开。
+最小可用版本：一个提醒窗口、一个投递渠道、一个任务清单（状态统一在 `state/rtc.db` 的 `tasks` 表，`state/tasks.db` 是兼容镜像，`tasks.md` 是导出视图）。别一次把功能全开。
 
 ---
 
@@ -187,6 +187,7 @@ $env:PYTHON = "C:\path\to\venv\Scripts\python.exe"
 | `LICENSE` | AGPL-3.0（仅适用于本仓库原创内容） |
 | `docs/architecture.md` | 分层架构、职责边界、为什么这样切、演进路径 |
 | `docs/behavior-contract.md` | 业务契约：plan → due → ack → rollover 的状态转换、输出/退出码、冲突与空日 |
+| `docs/state-rtc-db.md` | 统一状态库 `state/rtc.db`：分表结构、旧镜像兼容策略、各模块接线 |
 | `docs/contributing.md` | 怎么改、怎么填占位符、什么不能提交 |
 | `docs/troubleshooting.md` | 故障处置、备份与恢复 |
 | `docs/attribution.md` | 与上游项目的关系、许可边界 |
@@ -207,7 +208,7 @@ $env:PYTHON = "C:\path\to\venv\Scripts\python.exe"
 | `templates/TOOLS.example.md` | `TOOLS.md` | 填本机事实 |
 | `templates/SOUL.example.md` | `SOUL.md` | 管家的定位与说话方式（宿主支持人格文件时放置） |
 | `templates/HEARTBEAT.example.md` | `HEARTBEAT.md` | 心跳通道的说明位，正文故意留空 |
-| `templates/tasks.example.md` | `tasks.md` | 导出视图的初始模板；任务真相在 `state/tasks.db`，增删走 `rtc tasks` 命令 |
+| `templates/tasks.example.md` | `tasks.md` | 导出视图的初始模板；任务真相在 `state/rtc.db` 的 `tasks` 表（`state/tasks.db` 为兼容镜像），增删走 `rtc tasks` 命令 |
 | `contract/examples/alarms.example.json` | `{{STATE_DIR}}/alarms.json` | 运行时状态，不入库 |
 | — | `{{STATE_DIR}}/audit.jsonl` | 只追加审计流（事件溯源），运行时生成，不入库；追溯/回放用，不是真相源 |
 | `contract/examples/tasks.example.json` | 可选 | 逻辑结构的机器可读示例 |
@@ -226,8 +227,8 @@ $env:PYTHON = "C:\path\to\venv\Scripts\python.exe"
 - `code/metrics.mjs` 是可选旁路统计，**不随主链路维护**；主链路统计走 `rtc.py metrics`。
 - 覆盖率阈值已按实测基线收紧到语句 80% / 分支 70%（2026-11-20 实测 82% / 76%），但局部仍有空洞（`rtc_plan.py` 0%、`rtc_once.py` 62%），见 `TASKS.md` T-003。
 - `mypy` 已全量收紧到 `--strict`（`[tool.mypy]` 顶层开关，2026-11-21），`code/` 与 `install.py` 零错误。
-- 执行历史在 `state/history.db`（`windows` / `daily` / `checklist` / `events` 四表，唯一真相源）；`state/schedule/*.json` 是它的人读副本，删掉整个目录历史照样查得到。查询用 `rtc.py history` / `history --range` / `events` / `stats`；L2 行程本合并视图用 `rtc.py list --date|--year|--from/--to`（`--q` / `--kind` / `--owner`）、`show <uid|旧id>`，`.ics` 导出用 `rtc.py export --ics <目录或文件>`（复用 P2 序列化层）。
-- 变更审计在 `state/audit.jsonl`：只追加、不可变的事件流，记录谁在哪个子命令把哪个窗口从旧值改成新值；用于事后追溯与按时点回放重建，账本仍以 `alarms.json` / `routines.json` 为准。轮转 / 压缩策略暂未做。
+- 运行状态统一收在 `state/rtc.db`（唯一真相，表结构见 `docs/state-rtc-db.md`）；旧 `state/history.db`、`state/metrics.db`、`state/tasks.db`、`state/jscalendar.json`、`state/audit.jsonl` 等保留为兼容镜像。执行历史、统计、审计与任务查询命令保持不变；L2 行程本合并视图用 `rtc.py list --date|--year|--from/--to`（`--q` / `--kind` / `--owner`）、`show <uid|旧id>`，`.ics` 导出用 `rtc.py export --ics <目录或文件>`（复用 P2 序列化层）。
+- 变更审计落在统一库 `audit_events` 并镜像到 `state/audit.jsonl`：只追加、不可变的事件流，记录谁在哪个子命令把哪个窗口从旧值改成新值；用于事后追溯与按时点回放重建。轮转 / 压缩策略暂未做。
 - 时基回读留痕在 `state/time-read.jsonl`：每次 `rtc.py now` 追加一条 `rtc_now` 记录；非 rtc_now 的时间事实（含沿用上下文时间的违规 `context_inferred`）走 `rtc.py time-read` 登记，`rtc.py status` 统计当日违规次数（issue #208）。
 - 每轮注入块 `rtc.py status --context`：除权威时间外，块内带今日概况、欠账、下一档、最近投递回执、恢复状态与权威口径；只读、fail-open，账本/作息损坏仍输出时间与告警。涉及 RTC/提醒/日程/今天安排以本轮注入或现跑命令为准，RTC 易变状态不得写入长期记忆（#94）。
 - 每日档案 `state/schedule/*.json` 永久保留；`rtc-plan` 每天把当前档案提交进本地私有 Git 仓库（根目录 live tree，commit 只记真实变化），完整 zip 默认每 7 天打一份冷备到**其他本地盘**的 `RTC-Backup`（目标盘和间隔由 `rules/backup.json` 指定）。恢复办法见 `docs/troubleshooting.md` §7 / §8。

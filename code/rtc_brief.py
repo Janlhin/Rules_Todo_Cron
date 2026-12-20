@@ -13,6 +13,7 @@ from typing import Any
 
 import rtc_clock
 import rtc_core as core
+import rtc_db as state_db
 import rtc_history as history
 import rtc_recovery as recovery
 import rtc_tasks as tasks
@@ -21,11 +22,21 @@ import rtc_timeread as timeread
 # ---------------------------------------------------------------- 历史日程查询
 
 
+def _snapshot_workspace(path: Path) -> Path | None:
+    if path.parent.name == "schedule" and path.parent.parent.name == "state":
+        return path.parent.parent.parent
+    return None
+
+
 def _read_snapshot(path: Path) -> dict[str, Any] | None:
-    """读每日快照；坏文件返回 None，不让一个坏文件毁掉整月查询。"""
+    """读每日快照（统一库优先）；坏文件返回 None，不让一个坏文件毁掉整月查询。"""
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        ws = _snapshot_workspace(path)
+        if ws is not None:
+            data = state_db.read_schedule_snapshot(ws, path.stem)
+        else:
+            data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
         return None
     if not isinstance(data, dict) or not data.get("date") or not data.get("planKind"):
         return None
@@ -189,14 +200,15 @@ def cmd_schedule(args: argparse.Namespace) -> int:
     active = _filter_active(args)
 
     if args.month:
-        files = sorted(core.SCHEDULE_DIR.glob(f"{args.month}-*.json"))
-        if not files:
+        days = state_db.schedule_dates(core.WORKSPACE, args.month)
+        if not days:
             print(f"schedule: 没有 {args.month} 的快照", file=sys.stderr)
             return 4
         snaps: list[dict[str, Any]] = []
         broken: list[str] = []
         readable = 0
-        for f in files:
+        for day_iso in days:
+            f = core.SCHEDULE_DIR / f"{day_iso}.json"
             s = _read_snapshot(f)
             if s is None:
                 broken.append(f.name)
@@ -234,12 +246,13 @@ def cmd_schedule(args: argparse.Namespace) -> int:
         print("用法：rtc.py schedule <YYYY-MM-DD> | --month YYYY-MM [--json]", file=sys.stderr)
         return 4
     path = core.SCHEDULE_DIR / f"{args.date}.json"
-    s = _read_snapshot(path) if path.exists() else None
+    snap_exists = state_db.schedule_snapshot_exists(core.WORKSPACE, args.date)
+    s = _read_snapshot(path) if snap_exists else None
     routine: dict[str, Any] | None = None
     if s is not None:
         source = "快照"
     else:
-        if path.exists():
+        if snap_exists:
             print(f"schedule: 快照 {path.name} 损坏，改按配置推算", file=sys.stderr)
         # 没有快照：该日期还没到（或那天没跑 plan）。按配置推算。
         errs: list[str] = []
@@ -368,15 +381,16 @@ def cmd_history(args: argparse.Namespace) -> int:
         return 0
 
     if args.month:
-        files = sorted(core.SCHEDULE_DIR.glob(f"{args.month}-*.json"))
+        days = state_db.schedule_dates(core.WORKSPACE, args.month)
         db_days = history.days_in_month(args.month)
-        if not files and not db_days:
+        if not days and not db_days:
             print(f"history: 没有 {args.month} 的快照", file=sys.stderr)
             return 4
         db_set = set(db_days)
         file_days = {}
         broken: list[str] = []
-        for f in files:
+        for day_iso in days:
+            f = core.SCHEDULE_DIR / f"{day_iso}.json"
             s = _read_snapshot(f)
             if s is None:
                 broken.append(f.name)
@@ -433,7 +447,8 @@ def cmd_history(args: argparse.Namespace) -> int:
         return 4
     res = history.results_for_day(args.date, q, k)
     path = core.SCHEDULE_DIR / f"{args.date}.json"
-    if not res and (not active or not history.has_day(args.date)) and path.exists():
+    snap_exists = state_db.schedule_snapshot_exists(core.WORKSPACE, args.date)
+    if not res and (not active or not history.has_day(args.date)) and snap_exists:
         snap = _read_snapshot(path)
         if snap is not None:
             res = _filter_snapshot_results(snap, q, k) if active else (snap.get("results") or {})
@@ -447,7 +462,7 @@ def cmd_history(args: argparse.Namespace) -> int:
         if history.has_day(args.date):
             print(f"history: {args.date} 还没有归档的执行结果")
             return 0
-        if not path.exists():
+        if not snap_exists:
             print(f"history: 没有 {args.date} 的快照", file=sys.stderr)
             return 4
         print(f"history: {args.date} 还没有归档的执行结果（快照只有计划——结果在次日归档时回填）")

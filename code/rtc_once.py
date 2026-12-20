@@ -41,6 +41,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import rtc_clock
 import rtc_core as core
+import rtc_db as state_db
 import rtc_nlu
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -185,11 +186,11 @@ def _main() -> int:
 
     state_path = ws / "state" / "alarms.json"
     before = None
-    if state_path.is_file():
-        try:
-            before = json.loads(state_path.read_bytes().decode("utf-8"))
-        except (OSError, ValueError):
-            before = None
+    try:
+        raw_state = state_db.read_alarm_state(ws, "current")
+        before = raw_state if isinstance(raw_state, dict) else None
+    except (OSError, ValueError, UnicodeDecodeError):
+        before = None
 
     raw = routines.read_bytes()
     data = json.loads(raw.decode("utf-8"))
@@ -264,7 +265,9 @@ def _main() -> int:
         )
         old_by_id = {w.get("id"): w for w in before["windows"]}
         try:
-            current = json.loads(state_path.read_bytes().decode("utf-8"))
+            current = state_db.read_alarm_state(ws, "current")
+            if not isinstance(current, dict):
+                raise ValueError("当前账本不是对象或不存在")
             if before.get("planDate") == current.get("planDate"):
                 old_rev = int(current.get("rev", 0))
                 for w in current.get("windows", []):

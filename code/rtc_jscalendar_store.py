@@ -4,8 +4,9 @@
 三层分工（``docs/time-model.md``）：**JSCalendar 对象是唯一真相**，RFC 9557 只做
 单向展示，ICS(RFC 5545) 只做导出出口。本模块是事件定义在运行时的持久化账本：
 
-- 真相文件：``<workspace>/state/jscalendar.json``，信封里每条都是通过契约校验的
-  RFC 8984 Event 对象；
+- 真相账本：统一库 ``rtc.db`` 的 ``events`` 表（完整对象存 ``raw_json``）；
+  ``<workspace>/state/jscalendar.json`` 只是同步回写的兼容镜像，信封里每条都是
+  通过契约校验的 RFC 8984 Event 对象；
 - 旧影子账本（``state/events.json``）与旧导出层（``calendar/*.ics``）在迁移后归档到
   ``state/legacy/``，运行时不再读、不再双写；
 - 执行态（ack / missed / fireCount / 当天窗口）属运行账本与审计，不进事件定义对象，
@@ -17,14 +18,12 @@ tick 热路径上。
 
 from __future__ import annotations
 
-import json
-import os
-import tempfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
 import rtc_clock
+import rtc_db as state_db
 import rtc_jscalendar as jsc
 
 JSC_REL = Path("state") / "jscalendar.json"
@@ -82,20 +81,20 @@ def empty_envelope(now: datetime | None = None) -> dict[str, Any]:
 
 
 def load_store(workspace: Path) -> dict[str, Any]:
-    """读 JSC 账本；缺失 / 损坏 / 形状不对时返回空信封，绝不抛栈给调用方。"""
-    path = store_path(workspace)
-    if not path.exists():
-        return empty_envelope()
+    """读 JSC 账本：统一库 ``events`` 表为真相，旧 JSON 镜像作兜底/兼容。
+
+    缺失 / 损坏 / 形状不对时返回空信封，绝不抛栈给调用方；只读查询不建库。
+    逐条过契约校验，坏对象丢弃并留空信封，不让脏数据进真相层。
+    """
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
-        return empty_envelope()
+        raw = state_db.read_jsc_store(workspace)
+    except (OSError, ValueError, TypeError, UnicodeDecodeError):
+        raw = None
     if not isinstance(raw, dict):
         return empty_envelope()
     raw.setdefault("version", 1)
     raw.setdefault("events", [])
     raw.setdefault("aliases", {})
-    # 逐条过契约校验；坏对象丢弃并留空信封，不让脏数据进真相层。
     cleaned: list[dict[str, Any]] = []
     for ev in raw["events"]:
         try:
@@ -108,22 +107,13 @@ def load_store(workspace: Path) -> dict[str, Any]:
 
 
 def save_store(workspace: Path, envelope: dict[str, Any]) -> None:
-    """原子落盘：临时文件 + fsync + ``os.replace``。只碰自己的真相文件。"""
+    """落 JSC 账本：统一库 ``events`` 表为真相，同步回写旧 JSON 镜像兼容。
+
+    信封 ``generatedAt`` 刷新；原子性由 ``rtc_db.write_jsc_store`` 保证
+    （库内事务 + 临时文件 fsync + ``os.replace``）。
+    """
     envelope["generatedAt"] = rtc_clock.now().astimezone().isoformat()
-    path = store_path(workspace)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(envelope, ensure_ascii=False, indent=2) + "\n"
-    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".jsc.", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(payload)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
-        raise
+    state_db.write_jsc_store(workspace, envelope)
 
 
 def all_events(envelope: dict[str, Any]) -> list[dict[str, Any]]:
@@ -164,8 +154,10 @@ def upsert_event(envelope: dict[str, Any], event: dict[str, Any]) -> None:
 
 
 def is_migrated(workspace: Path) -> bool:
-    """已迁移：JSC 真相账本存在，且归档 manifest 在位。"""
-    return store_path(workspace).exists() and manifest_path(workspace).exists()
+    """已迁移：归档 manifest 在位，且统一库（或旧 JSON 镜像）里有 JSC 账本。"""
+    if not manifest_path(workspace).exists():
+        return False
+    return state_db.jsc_store_exists(workspace) or store_path(workspace).exists()
 
 
 def load_catalog(workspace: Path) -> list[dict[str, Any]]:
