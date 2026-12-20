@@ -63,10 +63,10 @@ BACKUP_FILES = (
     "tasks.md",
 )
 
-# history.db 跑在 WAL 模式，不能直接 `zip.write(主文件)`：已提交但还没 checkpoint
-# 的事务留在 `history.db-wal` 里，只收主文件会悄悄丢掉最近一段。用 SQLite backup
+# history.db / tasks.db 跑在 WAL 模式，不能直接 `zip.write(主文件)`：已提交但还没
+# checkpoint 的事务留在 `*-wal` 里，只收主文件会悄悄丢掉最近一段。用 SQLite backup
 # API 先做一致性快照，见 `_snapshot_sqlite()`。
-SQLITE_ARCHIVE = ("state/history.db",)
+SQLITE_ARCHIVE = ("state/history.db", "state/tasks.db")
 
 # state/backups 只认程序自己写的三类；模型/人随手 cp 的 routines.<时间>.json 不进归档
 BACKUP_ROUTINE_PATTERNS = (
@@ -206,8 +206,8 @@ def zip_due(targets: list[Path], today: date, every_days: int) -> bool:
 def snapshot_tasks(keep: int | None = None) -> Path | None:
     """给 tasks.md 留一份底稿；内容没变就什么都不做。
 
-    tasks.md 是唯一没有程序守护的活文件：routines 有印章和底稿、alarms 有 rev
-    校验和原子写、schedule 有每日快照，只有它靠编辑器直接改。写坏了就是真丢。
+    tasks.md 是从 `state/tasks.db` 导出的视图；这里留的底稿只是冷备一份导出件，
+    任务真相仍在库。手改 tasks.md 不会回写库，下次导出即被覆盖。
     """
     src = core.WORKSPACE / "tasks.md"
     if not src.is_file():

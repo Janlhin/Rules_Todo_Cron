@@ -1,0 +1,455 @@
+#!/usr/bin/env python3
+"""任务清单 DB 真相回归：schema / 迁移对齐 / 命令面 / 幂等 / 审计 / 导出视图 / 注入摘要。
+
+运行：
+    python -m unittest discover -s code/tests -v
+    python code/tests/test_tasks_db.py
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from datetime import date
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "code"))
+
+RTC = REPO / "code" / "rtc.py"
+ENV = dict(os.environ, PYTHONIOENCODING="utf-8", RTC_TEST="1")
+
+# 宿主既有 14 行：3 条 done + 1 条遗留 open + 10 条每日固定 open。
+_HOST_DONE = [
+    ("td-20261205-broadband", "取消宽带套餐或转移套餐", "2026-12-05", ""),
+    ("td-20261205-edit-resume", "改简历", "2026-12-05", ""),
+    ("td-20261205-phone-billing", "取消电话卡扣费业务", "2026-12-05", ""),
+]
+_HOST_LEGACY = ("td-20261207-1300-hyf", "与 hyf 交谈（13:00–14:00）", "2026-12-07", "13:00", "14:00", "")
+_HOST_DAILY = [
+    ("td-daily-adkm-test", "ADKM 实测与更新", "vibe coding"),
+    ("td-daily-cs2", "CS2", "游戏技术精进"),
+    ("td-daily-diet", "执行长期饮食计划", "生活"),
+    ("td-daily-habit", "执行生活习惯改造计划", "生活"),
+    ("td-daily-hsr", "崩铁", "游戏技术精进"),
+    ("td-daily-job-hunt", "找工作", "生活"),
+    ("td-daily-rtc-test", "RTC 实测与更新", "vibe coding"),
+    ("td-daily-single-player", "单机游戏", "游戏技术精进"),
+    ("td-daily-skills-tidy", "skills 整理", "vibe coding"),
+    ("td-daily-zzz", "绝区零", "游戏技术精进"),
+]
+
+_HOST_MD = """# tasks
+
+> 本文件由 `rtc tasks export` 从 `state/tasks.db` 生成；手工修改不会回写。
+> 打勾请用 `rtc tasks done <id>`（会写库并进审计），不要直接改这里。
+
+## Today（2026-12-18）
+
+- [ ] td-20261217-bpt 处理 Blueprint 全部问题（32 open issue）
+- [ ] td-20261217-gta6-prologue 看 GTA 6 序章剧情回顾
+- [ ] td-20261218-gacha-export 导出抽卡记录
+- [ ] td-20261217-sas 处理 Specs_And_Skills 全部问题（15 open issue）
+
+## 遗留（早于今天，未完成）
+
+- [ ] td-20261207-1300-hyf 与 hyf 交谈（13:00–14:00）（原定 12-07）
+
+## 待安排（有日期）
+
+（无）
+
+## 待安排（没日期）
+
+（无）
+
+## 每日固定
+
+（模板：`td-daily-slug` 跨日稳定，`tasks-prep` 每天生成当天实例）
+
+- [ ] td-daily-adkm-test ADKM 实测与更新
+- [ ] td-daily-cs2 CS2
+- [ ] td-daily-diet 执行长期饮食计划
+- [ ] td-daily-habit 执行生活习惯改造计划
+- [ ] td-daily-hsr 崩铁
+- [ ] td-daily-job-hunt 找工作
+- [ ] td-daily-rtc-test RTC 实测与更新
+- [ ] td-daily-single-player 单机游戏
+- [ ] td-daily-skills-tidy skills 整理
+- [ ] td-daily-zzz 绝区零
+"""
+
+
+class TasksCase(unittest.TestCase):
+    def setUp(self):
+        self.ws = Path(tempfile.mkdtemp(prefix="rtc-tasks-"))
+        (self.ws / "rules").mkdir()
+        (self.ws / "state").mkdir()
+
+    def tearDown(self):
+        shutil.rmtree(self.ws, ignore_errors=True)
+
+    def cli(self, *args: str) -> tuple[int, str, str]:
+        cmd = [sys.executable, str(RTC), "--workspace", str(self.ws)] + list(args)
+        p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", env=ENV)
+        return p.returncode, p.stdout, p.stderr
+
+    def db(self) -> sqlite3.Connection:
+        con = sqlite3.connect(self.ws / "state" / "tasks.db")
+        con.row_factory = sqlite3.Row
+        return con
+
+    def rows(self) -> list[dict]:
+        if not (self.ws / "state" / "tasks.db").exists():
+            return []
+        con = self.db()
+        try:
+            return [dict(r) for r in con.execute("SELECT * FROM tasks ORDER BY id")]
+        except sqlite3.Error:
+            return []
+        finally:
+            con.close()
+
+    def seed_host_db(self) -> None:
+        """直接按宿主既有 14 行落库（3 done + 1 legacy + 10 daily）。"""
+        con = self.db()
+        con.execute(
+            """CREATE TABLE IF NOT EXISTS tasks (
+                 id TEXT PRIMARY KEY, title TEXT NOT NULL, due_date TEXT,
+                 start_time TEXT, end_time TEXT, category TEXT NOT NULL DEFAULT '',
+                 status TEXT NOT NULL CHECK (status IN ('open', 'done', 'skipped')),
+                 done_ts TEXT, source TEXT NOT NULL DEFAULT 'tasks.md',
+                 created_ts TEXT NOT NULL, updated_ts TEXT NOT NULL)"""
+        )
+        con.execute("CREATE INDEX IF NOT EXISTS idx_tasks_due ON tasks(due_date, status)")
+        stamp = "2026-12-11T20:14:19+08:00"
+        for tid, title, due, _cat in _HOST_DONE:
+            con.execute(
+                """INSERT INTO tasks (id,title,due_date,start_time,end_time,category,status,
+                     done_ts,source,created_ts,updated_ts) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                (tid, title, due, None, None, "", "done", stamp, "tasks.md", stamp, stamp),
+            )
+        leg = _HOST_LEGACY
+        con.execute(
+            """INSERT INTO tasks (id,title,due_date,start_time,end_time,category,status,
+                 done_ts,source,created_ts,updated_ts) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            (leg[0], leg[1], leg[2], leg[3], leg[4], leg[5], "open", None, "tasks.md", stamp, stamp),
+        )
+        for tid, title, cat in _HOST_DAILY:
+            con.execute(
+                """INSERT INTO tasks (id,title,due_date,start_time,end_time,category,status,
+                     done_ts,source,created_ts,updated_ts) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                (tid, title, None, None, None, cat, "open", None, "tasks.md", stamp, stamp),
+            )
+        con.commit()
+        con.close()
+
+    def write_host_md(self) -> None:
+        (self.ws / "tasks.md").write_text(_HOST_MD, encoding="utf-8")
+
+
+class TestSchema(TasksCase):
+    def test_fresh_db_matches_host_columns_and_index(self):
+        rc, _, err = self.cli("tasks", "add", "--title", "示例任务", "--due", "2026-12-21")
+        self.assertEqual(rc, 0, err)
+        con = self.db()
+        try:
+            cols = {r[1]: r[2] for r in con.execute("PRAGMA table_info(tasks)")}
+            self.assertEqual(
+                set(cols),
+                {
+                    "id",
+                    "title",
+                    "due_date",
+                    "start_time",
+                    "end_time",
+                    "category",
+                    "status",
+                    "done_ts",
+                    "source",
+                    "created_ts",
+                    "updated_ts",
+                },
+            )
+            indexes = [r[1] for r in con.execute("PRAGMA index_list(tasks)")]
+            self.assertIn("idx_tasks_due", indexes)
+            # 状态约束沿用宿主 CHECK。
+            with self.assertRaises(sqlite3.IntegrityError):
+                con.execute(
+                    "INSERT INTO tasks (id,title,status,source,created_ts,updated_ts) VALUES (?,?,?,?,?,?)",
+                    ("td-bad", "坏状态", "nope", "x", "t", "t"),
+                )
+        finally:
+            con.close()
+
+
+class TestMigrationAlignment(TasksCase):
+    def test_migrate_imports_missing_keeps_existing_no_duplicate(self):
+        self.seed_host_db()
+        self.write_host_md()
+        rc, out, err = self.cli("tasks", "migrate")
+        self.assertEqual(rc, 0, err)
+
+        rows = self.rows()
+        self.assertEqual(len(rows), 18, [r["id"] for r in rows])
+        done = {r["id"]: r for r in rows if r["status"] == "done"}
+        self.assertEqual(set(done), {x[0] for x in _HOST_DONE}, "3 条 done 必须保留")
+        for tid, title, due, _ in _HOST_DONE:
+            self.assertEqual(done[tid]["title"], title)
+            self.assertEqual(done[tid]["due_date"], due)
+        for tid in (
+            "td-20261217-bpt",
+            "td-20261217-gta6-prologue",
+            "td-20261218-gacha-export",
+            "td-20261217-sas",
+        ):
+            self.assertIn(tid, {r["id"] for r in rows}, "缺失的 Today 必须导入")
+        daily = [r for r in rows if r["id"].startswith("td-daily-")]
+        self.assertEqual(len(daily), 10)
+
+        # 再跑一次幂等：不重复插入、不丢行。
+        rc, _, err = self.cli("tasks", "migrate")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(self.rows()), 18)
+
+    def test_migrate_dry_run_writes_nothing(self):
+        self.write_host_md()
+        rc, out, err = self.cli("tasks", "migrate", "--dry-run")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("dry-run", out)
+        self.assertFalse((self.ws / "state" / "tasks.db").exists(), "dry-run 不得建库")
+
+    def test_migrate_missing_md_is_noop(self):
+        rc, _, err = self.cli("tasks", "migrate")
+        self.assertEqual(rc, 0, err)
+        self.assertFalse((self.ws / "state" / "tasks.db").exists())
+
+    def test_migrate_garbage_lines_ignored(self):
+        (self.ws / "tasks.md").write_text(
+            "# tasks\n\n## Today\n\n- [ ] 没有 id 的行\n- [x] td-20261220-ok 已完成项\n\n乱码行\n",
+            encoding="utf-8",
+        )
+        rc, _, err = self.cli("tasks", "migrate")
+        self.assertEqual(rc, 0, err)
+        rows = self.rows()
+        self.assertEqual([r["id"] for r in rows], ["td-20261220-ok"])
+        self.assertEqual(rows[0]["status"], "done")
+
+
+class TestCommandSurface(TasksCase):
+    def test_add_list_show_export_done_undo_edit_delete(self):
+        rc, _, err = self.cli(
+            "tasks", "add", "--title", "交周报", "--due", "2026-12-21", "--category", "vibe coding"
+        )
+        self.assertEqual(rc, 0, err)
+        rows = self.rows()
+        self.assertEqual(len(rows), 1)
+        tid = rows[0]["id"]
+
+        rc, out, _ = self.cli("tasks", "list")
+        self.assertIn("交周报", out)
+        rc, out, _ = self.cli("tasks", "show", tid)
+        self.assertIn("交周报", out)
+
+        rc, _, err = self.cli("tasks", "done", tid)
+        self.assertEqual(rc, 0, err)
+        row = next(r for r in self.rows() if r["id"] == tid)
+        self.assertEqual(row["status"], "done")
+        self.assertTrue(row["done_ts"])
+
+        rc, _, err = self.cli("tasks", "undo", tid)
+        self.assertEqual(rc, 0, err)
+        row = next(r for r in self.rows() if r["id"] == tid)
+        self.assertEqual(row["status"], "open")
+        self.assertIsNone(row["done_ts"])
+
+        rc, _, err = self.cli(
+            "tasks",
+            "edit",
+            tid,
+            "--title",
+            "交终版周报",
+            "--due",
+            "2026-12-22",
+            "--start",
+            "10:00",
+            "--end",
+            "10:30",
+            "--category",
+            "生活",
+        )
+        self.assertEqual(rc, 0, err)
+        row = next(r for r in self.rows() if r["id"] == tid)
+        self.assertEqual(row["title"], "交终版周报")
+        self.assertEqual(row["due_date"], "2026-12-22")
+        self.assertEqual(row["start_time"], "10:00")
+        self.assertEqual(row["end_time"], "10:30")
+        self.assertEqual(row["category"], "生活")
+
+        rc, _, err = self.cli("tasks", "export")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("交终版周报", (self.ws / "tasks.md").read_text(encoding="utf-8"))
+
+        rc, _, err = self.cli("tasks", "delete", tid)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.rows(), [])
+
+    def test_not_found_exits_4(self):
+        rc, _, err = self.cli("tasks", "done", "td-nope")
+        self.assertEqual(rc, 4)
+        rc, _, _ = self.cli("tasks", "undo", "td-nope")
+        self.assertEqual(rc, 4)
+        rc, _, _ = self.cli("tasks", "edit", "td-nope", "--title", "x")
+        self.assertEqual(rc, 4)
+        rc, _, _ = self.cli("tasks", "delete", "td-nope")
+        self.assertEqual(rc, 4)
+
+    def test_validation_exits_3_without_traceback(self):
+        rc, out, err = self.cli("tasks", "add", "--title", "   ")
+        self.assertEqual(rc, 3, out + err)
+        self.assertNotIn("Traceback", out + err)
+        rc, out, err = self.cli("tasks", "add", "--title", "坏日期", "--due", "2026-13-45")
+        self.assertEqual(rc, 3, out + err)
+        self.assertIn("日期看不懂", err)
+        rc, out, err = self.cli("tasks", "add", "--title", "坏时刻", "--start", "25:99")
+        self.assertEqual(rc, 3, out + err)
+        self.assertEqual(self.rows(), [], "校验失败不得留半行")
+
+    def test_edit_unchanged_is_noop(self):
+        self.cli("tasks", "add", "--title", "不变", "--due", "2026-12-21")
+        tid = self.rows()[0]["id"]
+        rc, out, err = self.cli("tasks", "edit", tid, "--title", "不变")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("无变化", out + err)
+
+
+class TestIdempotency(TasksCase):
+    def test_add_same_id_twice_no_duplicate(self):
+        self.cli("tasks", "add", "--id", "td-20261221-again", "--title", "第一次")
+        self.cli("tasks", "add", "--id", "td-20261221-again", "--title", "第二次")
+        rows = self.rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["title"], "第一次", "重复 add 不得覆盖既有行")
+
+    def test_done_twice_keeps_first_done_ts(self):
+        self.cli("tasks", "add", "--id", "td-20261221-d", "--title", "做完")
+        self.cli("tasks", "done", "td-20261221-d")
+        first = next(r for r in self.rows() if r["id"] == "td-20261221-d")["done_ts"]
+        self.cli("tasks", "done", "td-20261221-d")
+        second = next(r for r in self.rows() if r["id"] == "td-20261221-d")["done_ts"]
+        self.assertEqual(first, second)
+
+    def test_undo_twice_is_idempotent(self):
+        self.cli("tasks", "add", "--id", "td-20261221-u", "--title", "撤销")
+        self.cli("tasks", "undo", "td-20261221-u")
+        rc, _, err = self.cli("tasks", "undo", "td-20261221-u")
+        self.assertEqual(rc, 0, err)
+        row = next(r for r in self.rows() if r["id"] == "td-20261221-u")
+        self.assertEqual(row["status"], "open")
+        self.assertIsNone(row["done_ts"])
+
+
+class TestAudit(TasksCase):
+    def _audit(self) -> list[dict]:
+        p = self.ws / "state" / "audit.jsonl"
+        if not p.exists():
+            return []
+        return [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines() if x.strip()]
+
+    def test_writes_audit_records_with_source_tasks(self):
+        self.cli("tasks", "add", "--id", "td-20261221-a", "--title", "审计")
+        self.cli("tasks", "done", "td-20261221-a")
+        self.cli("tasks", "undo", "td-20261221-a")
+        events = self._audit()
+        actions = [e["action"] for e in events]
+        self.assertIn("tasks-add", actions)
+        self.assertIn("tasks-done", actions)
+        self.assertIn("tasks-undo", actions)
+        for e in events:
+            self.assertEqual(e["source"], "tasks")
+            self.assertTrue(e["ts"])
+
+
+class TestExportView(TasksCase):
+    def test_sections_render_and_done_skipped_omitted(self):
+        self.cli("tasks", "add", "--id", "td-20261221-today", "--title", "今天要动", "--due", "2026-12-21")
+        self.cli("tasks", "add", "--id", "td-20261207-old", "--title", "遗留一条", "--due", "2026-12-07")
+        self.cli("tasks", "add", "--id", "td-20261225-future", "--title", "未来安排", "--due", "2026-12-25")
+        self.cli("tasks", "add", "--id", "td-20261221-backlog", "--title", "没日期")
+        self.cli("tasks", "add", "--id", "td-daily-demo", "--title", "每日示范", "--daily")
+        self.cli("tasks", "done", "td-20261221-today")
+
+        md = (self.ws / "tasks.md").read_text(encoding="utf-8")
+        self.assertIn("## Today（2026-12-21）", md)
+        self.assertIn("## 遗留（早于今天，未完成）", md)
+        self.assertIn("## 待安排（有日期）", md)
+        self.assertIn("## 待安排（没日期）", md)
+        self.assertIn("## 每日固定", md)
+        self.assertIn("td-20261207-old", md)
+        self.assertIn("td-20261225-future", md)
+        self.assertIn("td-20261221-backlog", md)
+        self.assertIn("td-daily-demo", md)
+        self.assertNotIn("td-20261221-today", md, "done 项不进导出视图")
+
+    def test_hand_edited_md_is_not_read_back(self):
+        # 库为先：手工在 md 里塞一条库里没有的任务，migrate 之后不会回写库。
+        self.seed_host_db()
+        (self.ws / "tasks.md").write_text(
+            "## Today\n\n- [ ] td-20261219-handedit 手改混进来的\n", encoding="utf-8"
+        )
+        rc, _, err = self.cli("tasks", "migrate")
+        self.assertEqual(rc, 0, err)
+        ids = {r["id"] for r in self.rows()}
+        self.assertIn("td-20261219-handedit", ids, "迁移会把 md 缺失项导入")
+        # 导出视图以库为准：再导出不会保留 md 里的手工措辞以外的副本。
+        self.cli("tasks", "export")
+        self.assertEqual(len([r for r in self.rows() if r["id"] == "td-20261219-handedit"]), 1)
+
+
+class TestPrep(TasksCase):
+    def test_prep_idempotent_same_day_new_instance_next_day(self):
+        self.cli("tasks", "add", "--id", "td-daily-meds", "--title", "吃药", "--daily")
+        self.cli("tasks-prep", "--date", "2026-12-05")
+        self.cli("tasks-prep", "--date", "2026-12-05")
+        ids = [r["id"] for r in self.rows()]
+        self.assertEqual(ids.count("td-20261205-daily-meds"), 1)
+        self.cli("tasks-prep", "--date", "2026-12-06")
+        ids = {r["id"] for r in self.rows()}
+        self.assertIn("td-20261205-daily-meds", ids)
+        self.assertIn("td-20261206-daily-meds", ids)
+
+    def test_prep_skipped_template_not_materialized(self):
+        self.cli("tasks", "add", "--id", "td-daily-meds", "--title", "吃药", "--daily")
+        self.cli("tasks", "edit", "td-daily-meds", "--status", "skipped")
+        rc, _, err = self.cli("tasks-prep", "--date", "2026-12-05")
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("td-20261205-daily-meds", {r["id"] for r in self.rows()})
+
+
+class TestContextSummary(TasksCase):
+    def test_status_context_reports_todo_counts(self):
+        today = date.today().isoformat()
+        self.cli("tasks", "add", "--id", "td-today-c1", "--title", "待办一", "--due", today)
+        self.cli("tasks", "add", "--id", "td-20261207-c2", "--title", "遗留二", "--due", "2026-12-07")
+        self.cli("tasks", "add", "--id", "td-daily-c3", "--title", "每日三", "--daily")
+        rc, out, err = self.cli("status", "--context")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("[RTC 待办]", out)
+        self.assertIn("今天 1 条", out)
+        self.assertIn("遗留 1 条", out)
+        self.assertIn("每日固定 1 条", out)
+
+    def test_context_missing_db_says_uninitialized(self):
+        rc, out, err = self.cli("status", "--context")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("任务库未初始化", out)
+
+
+if __name__ == "__main__":
+    unittest.main()

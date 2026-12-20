@@ -7,6 +7,8 @@ description: 每日 {{CUTOVER_TIME}} 日切。归档昨天完成项、把到期�
 
 每天 {{CUTOVER_TIME}} 跑一次（`isolated` 会话）。**必须早于 {{WAKE_TIME}} 第一次响铃。**
 
+任务清单以 `state/tasks.db` 为唯一真相；`tasks.md` 是命令从库导出的视图，**不要手改**。
+
 ## §0 幂等
 
 先读 `state/alarms.json`。如果 `planDate` 已经是今天，且 `generatedBy` 是 `daily-task-prep`：
@@ -16,9 +18,9 @@ description: 每日 {{CUTOVER_TIME}} 日切。归档昨天完成项、把到期�
 ## §1 步骤（顺序别换）
 
 1. 判今天日期类型（`routines.md` §一）
-2. **归档**：读 `tasks.md`，把 `[x]` 和 `[~]` 的条目**移动到** `tasks-completed.md` 的 `## 今天` 下（新建该日期节，放最上面），`tasks.md` 里删掉这些行
-3. **提升到期**：`待安排（有日期）` 里截止日 ≤ 今天的，移到 `Today` 对应用户段，并从原分区删掉（**同一次编辑内完成，不许留副本**）
-3.5 **每日固定**：跑 `python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} tasks-prep`。它把 `## 每日固定` 里的模板生成为今天 `Today` 的 `### 每日固定` 子区（实例 ID `td-YYYYMMDD-daily-slug`）；同一天重复跑幂等，已有实例不重复建。只生成当天，不补以前漏掉的日子。
+2. **归档**：已完成 / 已跳过的条目保留在库里（状态 `done` / `skipped`），本来就不进 Today 视图；**不要再手工搬 `tasks.md` 行、也不再写 `tasks-completed.md`**。
+3. **提升到期**：库里 `due_date ≤ 今天` 的未完成项会自动出现在 Today / 遗留视图，无需手工移动；同一天重复跑幂等。
+3.5 **每日固定**：跑 `python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} tasks prep`（兼容旧名 `tasks-prep`）。它把 `td-daily-slug` 模板生成为今天实例 `td-YYYYMMDD-daily-slug`；同一天重复跑幂等，已有实例不重复建。只生成当天，不补以前漏掉的日子。
 4. **清理 Today**：`Today` 超过 12 条就保持原样不删（截断是人的决定，不是你的），但在输出里提一句
 5. **生成窗口**：优先调用 `code/rtc.py plan`（确定性、幂等）；没有运行环境时才按 `rules/routines.md` §五 的日切规则手写 {{WINDOW_COUNT}} 个窗口，`planDate` = 今天，`rev + 1`
 6. **校验**：窗口数 = {{WINDOW_COUNT}}、`expectFires` 合计 = {{EXPECTED_FIRES}}、每个 `start/end` 都带 `{{TZ_OFFSET}}`
@@ -28,8 +30,8 @@ description: 每日 {{CUTOVER_TIME}} 日切。归档昨天完成项、把到期�
 
 | 文件 | 写什么 |
 |---|---|
-| `tasks.md` | 删掉已归档行、提升到期项、更新文件头 `最后更新` |
-| `tasks-completed.md` | 添加今天日期节 |
+| `state/tasks.db` | 任务唯一真相；增删改、完成/撤销、每日实例化都走 `rtc tasks` 命令 |
+| `tasks.md` | 导出视图，由命令每次写库后重新生成；**不要手改**，手改不会回写库 |
 | `state/alarms.json` | 整份重写（你是唯一有这个权限的角色） |
 
 写 `{{STATE_DIR}}/alarms.json` 前把旧文件复制成 `alarms.json.bak`（覆盖式，只留一份）。写坏了还能回退。
@@ -70,7 +72,7 @@ prep 异常：窗口数 3（期望 4），未写入 alarms.json，已记 errors
 ## §5 禁止
 
 - ❌ 改 `routines.md`（那是人的宪法，只读）
-- ❌ 改 `tasks.md` 里的任务措辞（除了移动和加时间戳）
-- ❌ 自己判断"这条应该删"（归档 ≠ 删除）
+- ❌ 手改 `tasks.md` 导出视图，或改任务措辞（除了经 `rtc tasks edit` 的字段更新）
+- ❌ 自己判断"这条应该删"（归档 ≠ 删除；硬删除用 `rtc tasks delete`）
 - ❌ 在 {{CUTOVER_TIME}} 发任何提醒消息（这条任务永远 `delivery: none`）
 - ❌ 校验失败还硬写

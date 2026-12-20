@@ -99,7 +99,7 @@ class TestWakeMaterial(RtcCase):
             "# errors.md\n\n2026-11-09 12:30 闹钟没响 → 错过喝水 → 先查调度器\n",
             encoding="utf-8",
         )
-        (self.ws / "tasks.md").write_text("## Today\n\n- [ ] 补交昨天的复盘\n", encoding="utf-8")
+        self.cli("tasks", "add", "--title", "补交昨天的复盘", "--due", "2026-11-11")
 
         rc, out, err = run_wake(self.ws, now="2026-11-11T09:00:00+08:00")
         self.assertEqual(rc, 0, err)
