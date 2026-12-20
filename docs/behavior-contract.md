@@ -395,6 +395,13 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 - `once` 与 `recurring` 事件均由 occurrence 适配层投影进当天 plan；`complete` / `cancel` 仍是事件级状态，后续 occurrence 分粒度待接线。
 - NLU 短语经 `create --when` 接入（P4）；事件命令层不做 occurrence 展开，`recurring` 事件的 plan/due 联动由 P3 适配层负责。
 
+### 5d.6 时间入口守卫：`--when` 首选（#263）
+
+- **入口优先级**：用户给的是自然语言时间（「今天 17:50」「明天下午三点」）时，`create` 一律走 `--when "<中文短语>"`，由 `rtc_nlu` 用注入的权威 `now` + 工作区 IANA 时区确定性解析；模型**不得**自行把「今天 17:50」换算成 ISO 8601 / epoch 再传 `--start` / `--end`。结构化 `--start` / `--end` 只给已验证或机器生成的精确时刻。
+- **结构化格式**：`--start` / `--end` 必须是带偏移的 ISO 8601；无偏移（naive）直接退出 `3` 拒绝，不静默套工作区时区。
+- **回显**：`create` / `edit` 成功后 stdout 立即回显 `uid` 与起止时刻，格式为 RFC 9557 `<本地时间><偏移>[<IANA 时区>]`（例：`2026-12-21T17:50:00+08:00[Asia/Shanghai]`；工作区只有固定偏移、无 IANA 名时只带偏移）；模型与用户按回显当场核对。
+- **防呆警告**（结构化路径，stderr 醒目提示，不阻断、退出码仍为 `0`）：`--start` 早于当前时刻（已过去，不会响）；`--start` / `--end` 的偏移与工作区时区在该时刻的偏移不一致（疑似把 UTC / 别的时区当本地时间）；`--start` 距当前超过 10 年（疑似年份写错）。`--when` 路径由 `rtc_nlu` 确定性解析，不触发这些警告。
+
 ## 5d. L2 P6 查询契约（`list` / `show` / `export`）
 
 > 只读视图：不写任何状态文件，不接 plan/due/ack 判定。事件来源是事件账本（已迁移工作区为 JSC 对象 `state/jscalendar.json`，未迁移回退 `state/events.json` 影子视图），旧窗口来源沿用 `history.db` 既有读路径。
