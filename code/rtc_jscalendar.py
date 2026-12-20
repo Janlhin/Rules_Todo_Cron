@@ -121,8 +121,24 @@ _RECURRENCE_FREQUENCIES = frozenset(
 _ALERT_ACTIONS = frozenset({"display"})
 
 
+#: 稳定拒绝码：宿主 Python 核与 OpenPrism JS 核共用同一套词汇，黄金样本按码钉住，
+#: 不按自然语言消息文本匹配。形状类错误不带码（``code is None``）。
+E_UNKNOWN_ZONE = "E_UNKNOWN_ZONE"
+E_OFFSET_SECONDS = "E_OFFSET_SECONDS"
+E_GAP = "E_GAP"
+E_OVERLAP = "E_OVERLAP"
+E_OFFSET_ZONE_MISMATCH = "E_OFFSET_ZONE_MISMATCH"
+
+
 class JSCalendarError(ValueError):
-    """对象或 RFC 9557 生成被契约拒绝：冲突与歧义必须显式失败，禁止静默兜底。"""
+    """对象或 RFC 9557 生成被契约拒绝：冲突与歧义必须显式失败，禁止静默兜底。
+
+    ``code`` 是稳定拒绝码（见上方常量）；形状类错误为 ``None``。
+    """
+
+    def __init__(self, message: str, code: str | None = None) -> None:
+        super().__init__(message)
+        self.code = code
 
 
 def _zone(name: object) -> ZoneInfo:
@@ -134,7 +150,9 @@ def _zone(name: object) -> ZoneInfo:
     try:
         return ZoneInfo(name)
     except (ZoneInfoNotFoundError, KeyError, ValueError, OSError) as exc:
-        raise JSCalendarError(f"timeZone 无法加载（名字拼错或缺 tzdata）：{name!r}") from exc
+        raise JSCalendarError(
+            f"timeZone 无法加载（名字拼错或缺 tzdata）：{name!r}", code=E_UNKNOWN_ZONE
+        ) from exc
 
 
 def _is_utc_zone(name: str) -> bool:
@@ -157,7 +175,7 @@ def _parse_dt(value: object, *, what: str) -> datetime:
 def _format_offset(offset: timedelta) -> str:
     total = int(offset.total_seconds())
     if total % 60:
-        raise JSCalendarError("偏移含秒，RFC 9557 的 offset 只到分钟，拒绝静默截断")
+        raise JSCalendarError("偏移含秒，RFC 9557 的 offset 只到分钟，拒绝静默截断", code=E_OFFSET_SECONDS)
     sign = "-" if total < 0 else "+"
     total = abs(total)
     return f"{sign}{total // 3600:02d}:{total % 3600 // 60:02d}"
@@ -204,10 +222,12 @@ def _resolve_wall(wall: datetime, zone: ZoneInfo, *, what: str) -> timedelta:
         if early.astimezone(UTC).astimezone(zone).replace(tzinfo=None) == wall:
             raise JSCalendarError(
                 f"{what} 落在 DST 秋切重复段（同一墙钟出现两次）："
-                f"{wall.isoformat()}[{zone.key}]；需显式消歧，本层拒绝按 fold 猜"
+                f"{wall.isoformat()}[{zone.key}]；需显式消歧，本层拒绝按 fold 猜",
+                code=E_OVERLAP,
             )
         raise JSCalendarError(
-            f"{what} 落在 DST 春切空档（该墙钟不存在）：{wall.isoformat()}[{zone.key}]；拒绝向前平移"
+            f"{what} 落在 DST 春切空档（该墙钟不存在）：{wall.isoformat()}[{zone.key}]；拒绝向前平移",
+            code=E_GAP,
         )
     return early_off
 
@@ -217,11 +237,17 @@ def _wall(value: object, zone: ZoneInfo, *, what: str) -> datetime:
     moment = _parse_dt(value, what=what)
     given = None if moment.tzinfo is None else moment.utcoffset()
     wall = moment.replace(tzinfo=None)
+    if given is not None and given.total_seconds() % 60:
+        raise JSCalendarError(
+            f"{what} 偏移含秒：该输入的 offset 带秒，RFC 9557 offset 只到分钟，拒绝静默截断",
+            code=E_OFFSET_SECONDS,
+        )
     offset = _resolve_wall(wall, zone, what=what)
     if given is not None and given != offset:
         raise JSCalendarError(
             f"{what} 的偏移与时区名冲突：{_format_offset(given)}[{zone.key}] 在该墙钟上是 "
-            f"{_format_offset(offset)}；拒绝静默换算，也不取一侧"
+            f"{_format_offset(offset)}；拒绝静默换算，也不取一侧",
+            code=E_OFFSET_ZONE_MISMATCH,
         )
     return wall
 
