@@ -14,6 +14,7 @@ from typing import Any
 import rtc_clock
 import rtc_core as core
 import rtc_history as history
+import rtc_timeread as timeread
 
 # ---------------------------------------------------------------- 历史日程查询
 
@@ -651,11 +652,14 @@ def cmd_status(args: argparse.Namespace) -> int:
     degraded = False
     try:
         now = core.now_for(routine)
+        if getattr(args, "now", None):
+            now = core.parse_iso(args.now, core.resolve_tz(routine))
     except rtc_clock.ClockUnavailable:
         now = rtc_clock.local_now(core.resolve_tz(routine))
         clock_info = {"source": "local-clock", "calibrated": False}
         degraded = True
     badge = core.zone_badge(routine, now)
+    violations_today = timeread.violation_count_today(now)
     if degraded:
         print("  ⚠ 未校准：外部 NTP 不可用，已降级使用本机时钟", file=sys.stderr)
     if not state:
@@ -664,6 +668,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         if rtc_now:
             print(f"  ⚠ {rtc_now}")
         print("  " + _clock_line(clock_info))
+        print(f"  时基违规  当日上下文推断 {violations_today} 次")
         return 0
     rows = []
     for w in state["windows"]:
@@ -709,6 +714,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             "tzdata": core.tzdata_version(),
             "clock": clock_info,
             "windows": rows,
+            "time_read_violations_today": violations_today,
         }
         if rtc_now:
             payload["rtc_now_warning"] = rtc_now
@@ -719,6 +725,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     if rtc_now:
         print(f"  ⚠ {rtc_now}")
     print("  " + _clock_line(clock_info))
+    print(f"  时基违规  当日上下文推断 {violations_today} 次")
     if ledger_stale:
         print(f"  ⚠ 账本是 {ledger_date} 的、不是今天——今天不会响；先跑一次 plan")
     if missing:
@@ -845,6 +852,8 @@ def cmd_now(args: argparse.Namespace) -> int:
     本函数只负责读数之后的判断与排版，``status --context`` 用的是同一个核。
     """
     routine, tz, now, warnings = core.effective_now(args.now)
+    # 每回读一次权威时间就留痕一条（issue #208）：日志只追加，写失败不阻断回答。
+    timeread.record_now(now, getattr(args, "caller", timeread.CALLER_ADHOC))
     day = now.date()
     kind = core.plan_kind(day, routine)
     degraded = any("未校准" in w for w in warnings)
@@ -1376,6 +1385,15 @@ def build_digest(
         else:
             lines.append("tasks.md 今天没有待办")
         lines.append(f"📅 明日预告：{_tomorrow_line(routine, now.date())}")
+        # 晚报时基自检行：正文之后、「今日闹钟」自检行之前（issue #208）。
+        # 代码链路的 now 来自权威时钟，记为本次已回读；违规形态由 timeread 排版函数覆盖。
+        lines.append(
+            timeread.evening_timebase_line(
+                now=now,
+                recalled=True,
+                violation_count=timeread.violation_count_today(now),
+            )
+        )
         lines.append(
             f"今日闹钟：{tally['windows']} 个窗口，响 {tally['fires']} 次，"
             f"确认 {len(tally['acked'])} / 漏 {len(tally['missed'])} / 未到 {len(tally['pending'])}"

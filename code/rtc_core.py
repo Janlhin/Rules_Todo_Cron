@@ -49,6 +49,7 @@ import rtc_occurrence as occurrence
 import rtc_query as query
 import rtc_recovery as recovery
 import rtc_remote_sync as remote_sync
+import rtc_timeread as timeread
 
 if hasattr(sys.stdout, "reconfigure"):
     # 标准库类型里 TextIO 没有 reconfigure；实际解释器上是 TextIOWrapper。
@@ -5272,6 +5273,7 @@ _NOW_READ_ONLY_CMDS = frozenset(
         "export",
         "delivery",
         "brief",
+        "time-read",
     }
 )
 
@@ -5655,7 +5657,39 @@ def main(argv: list[str] | None = None) -> int:
     sno = sub.add_parser("now", help="现在几点 / 今天几号 / 什么时区（回答「今天」只能信这里）")
     sno.add_argument("--now", help="覆盖当前时刻（ISO 8601，测试用）")
     sno.add_argument("--json", action="store_true")
+    sno.add_argument(
+        "--caller",
+        choices=sorted(timeread.CALLERS),
+        default=timeread.CALLER_ADHOC,
+        help="触发场景：早报 / 跟进 / 晚报 / 临时会话，写进时基审计日志",
+    )
     sno.set_defaults(func=brief.cmd_now)
+
+    strd = sub.add_parser(
+        "time-read",
+        help="登记一条非 rtc_now 时间事实（含 context_inferred 违规），写入时基审计日志",
+    )
+    strd.add_argument(
+        "--source",
+        choices=sorted(timeread.SOURCES),
+        required=True,
+        help="system_date / context_inferred（rtc_now 由 now 命令自动留痕）",
+    )
+    strd.add_argument("--value", required=True, help="本次判断依据的时间值（ISO 8601）")
+    strd.add_argument(
+        "--caller",
+        choices=sorted(timeread.CALLERS),
+        default=timeread.CALLER_ADHOC,
+        help="触发场景：早报 / 跟进 / 晚报 / 临时会话",
+    )
+    strd.add_argument("--stale-ms", type=int, help="与权威时刻的偏差（毫秒；context_inferred 必须非零）")
+    strd.add_argument(
+        "--self-check",
+        action="store_true",
+        help="按权威 now 自动计算偏差，替代 --stale-ms",
+    )
+    strd.add_argument("--now", help="覆盖权威时刻（ISO 8601，测试 / 回溯用）")
+    strd.set_defaults(func=timeread.cmd_time_read)
 
     sck = sub.add_parser("clock", help="外部 NTP 时钟状态：来源 / 偏移 / 批次健康统计")
     sck.add_argument("--json", action="store_true")
