@@ -228,6 +228,7 @@ $env:PYTHON = "C:\path\to\venv\Scripts\python.exe"
 - `mypy` 已全量收紧到 `--strict`（`[tool.mypy]` 顶层开关，2026-11-21），`code/` 与 `install.py` 零错误。
 - 执行历史在 `state/history.db`（`windows` / `daily` / `checklist` / `events` 四表，唯一真相源）；`state/schedule/*.json` 是它的人读副本，删掉整个目录历史照样查得到。查询用 `rtc.py history` / `history --range` / `events` / `stats`；L2 行程本合并视图用 `rtc.py list --date|--year|--from/--to`（`--q` / `--kind` / `--owner`）、`show <uid|旧id>`，`.ics` 导出用 `rtc.py export --ics <目录或文件>`（复用 P2 序列化层）。
 - 变更审计在 `state/audit.jsonl`：只追加、不可变的事件流，记录谁在哪个子命令把哪个窗口从旧值改成新值；用于事后追溯与按时点回放重建，账本仍以 `alarms.json` / `routines.json` 为准。轮转 / 压缩策略暂未做。
+- 时基回读留痕在 `state/time-read.jsonl`：每次 `rtc.py now` 追加一条 `rtc_now` 记录；非 rtc_now 的时间事实（含沿用上下文时间的违规 `context_inferred`）走 `rtc.py time-read` 登记，`rtc.py status` 统计当日违规次数（issue #208）。
 - 每日档案 `state/schedule/*.json` 永久保留；`rtc-plan` 每天把当前档案提交进本地私有 Git 仓库（根目录 live tree，commit 只记真实变化），完整 zip 默认每 7 天打一份冷备到**其他本地盘**的 `RTC-Backup`（目标盘和间隔由 `rules/backup.json` 指定）。恢复办法见 `docs/troubleshooting.md` §7 / §8。
 - 上游 `snarktank/clawchief` 没有附带许可证；本仓库不分发其任何原文，详见 `docs/attribution.md`。
 

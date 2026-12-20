@@ -256,6 +256,23 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 - **隐私**：记录不含个人信息、绝对路径、token；`target` 只用逻辑 id。
 - **遗留**：日志轮转 / 压缩策略本批不做；Event 模型迁移另有独立 lane。
 
+## 5c.1 时基回读审计（`state/time-read.jsonl`，issue #208）
+
+- **定位**：JSON Lines、一行一条、**只追加**的时基留痕流，回答「这一轮判断时间依据的是哪个时刻、从哪来、偏差多少、谁触发的」。与 `audit.jsonl` 同源：append-only、原子单行、失败不阻断、读取容错（缺文件 / 坏行跳过，统计与播报不许崩）。
+- **谁写**：`rtc.py now` 每调用一次自动追加一条 `source=rtc_now`；非 rtc_now 的时间事实（含违规）只能走 `rtc.py time-read` 登记，**不允许模型直接写日志文件**。
+- **字段**：
+
+  | 字段 | 含义 |
+  |---|---|
+  | `at` | 记录写入时刻，ISO8601 带偏移 |
+  | `source` | `rtc_now`（回读权威时间）/ `system_date`（宿主系统日期）/ `context_inferred`（沿用上下文历史时间，记一条即违规） |
+  | `value` | 本次判断依据的时间值，ISO8601 |
+  | `stale_ms` | 与权威时刻的偏差毫秒数；`context_inferred` **必须非零**，为 0 直接拒绝 |
+  | `caller` | `early-report` / `follow-up` / `evening-report` / `ad-hoc` |
+
+- **统计**：`rtc.py status` 按工作区时区统计当日 `context_inferred` 条数（人读一行 + `--json` 字段 `time_read_violations_today`）。
+- **晚报时基行**：20:00 总结正文之后、自检行之前出一行；回读权威时间用正常行，未回读沿用上下文时间用违规行（偏差超 5 分钟才亮 ⚠️ 并写偏差量）。早报与跟进不出该行，但同样必须先 `rtc.py now` 留痕。
+
 ## 5d. 意图 vs 账本核对（issue #83）
 
 #78 补的是「账本 vs 计划」对账；本节补另一半：**用户已经说要取消 / 确认，但账本没落地**。旁路文件 `state/intents.json` 的结构、幂等键、TTL 语义与人工确认路径见 [intent-ledger.md](intent-ledger.md)。
