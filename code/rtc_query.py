@@ -463,7 +463,13 @@ def cmd_export(args: argparse.Namespace) -> int:
 
     if not target:
         year = min(_event_year(ev) for ev in evs)
-        sys.stdout.write(ics.render_calendar(evs, year=year))
+        text = ics.render_calendar(evs, year=year)
+        buffer = getattr(sys.stdout, "buffer", None)
+        if buffer is not None:
+            buffer.write(text.encode("utf-8"))
+            buffer.flush()
+        else:
+            sys.stdout.write(text)
         return 0
 
     out = Path(target)
