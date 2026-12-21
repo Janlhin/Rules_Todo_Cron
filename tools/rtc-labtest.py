@@ -757,11 +757,8 @@ def live(lab: Lab, at_min: int, wait_min: int) -> None:
     # cron 侧证据
     def t_cron_ok():
         out = lab.run(["hermes", "cron", "list"], timeout=90).stdout
-        # cron id 每台机器/每次安装都不同，不能写死；先找旧 id（兼容本机），
-        # 找不到就按任务名 rtc-due 定位。
-        idx = out.find("1fba3b9593ba")
-        if idx < 0:
-            idx = out.find("rtc-due")
+        # cron id 每台机器/每次安装都不同，不能写死；按任务名 rtc-due 定位。
+        idx = out.find("rtc-due")
         lab.ok(idx >= 0, "cron list 里找不到 rtc-due")
         last = next((l.strip() for l in out[idx:].splitlines() if "Last run:" in l), "")
         lab.ok(last, f"读不到 rtc-due 的 Last run 行：{out[idx:][:120]!r}")

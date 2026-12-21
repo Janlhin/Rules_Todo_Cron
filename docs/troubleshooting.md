@@ -55,7 +55,7 @@ python rtc.py --workspace <ws> status
 
 | 现象 | 含义 | 修法 |
 |---|---|---|
-| `plan` 的 stderr 有"时刻表里只有一次性提醒" | 同上，只是从计划侧报出来 | 按 `rules/routines.md` 把日常窗口补回去，再 `plan --force` |
+| `plan` 的 stderr 有"时刻表里只有一次性提醒" | 同上，只是从计划侧报出来 | 按 `rules/routines.json` 把日常窗口补回去，再 `plan --force` |
 | `install.py --smoke` 直接判失败并提示"没有日常窗口" | 自检拒绝给假绿灯 | 先补表，再重跑 `--smoke` |
 
 **注意**：这三个入口都只是"报警"，不会替你补表——时刻表是你的作息，脚本不猜。

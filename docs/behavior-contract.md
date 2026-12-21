@@ -546,7 +546,7 @@ P3 下半段把影子事件账本里 `kind=recurring` 的事件实例化进当�
 
 ### 兼容红线
 
-工作区没有 `events.json`（或空信封）时，`plan / due / ack / status / history / schedule / report` 输出与基线逐字节一致；既有测试一条不改全绿。
+工作区没有 `events.json`（或空信封）时，`plan / due / ack / status / history / schedule / rtc_report.py` 输出与基线逐字节一致；既有测试一条不改全绿。
 
 ### 已知缺口
 

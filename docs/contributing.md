@@ -27,7 +27,6 @@
 | `{{SERVICE_USER}}` | 运行服务的系统账户 | 由部署决定 |
 | `{{LOCAL_USER}}` | 操作者账户 | 由部署决定 |
 | `{{MODEL}}` | 模型标识 | 由部署决定 |
-| `{{WEEKDAY_HABIT}}` | 每日附带习惯 | 任意短句 |
 | `{{SATURDAY_CHORE}}` / `{{SUNDAY_CHORE}}` | 周末专项 | 任意短句 |
 | `{{PROJECT_A}}` / `{{PROJECT_B}}` | 项目名 | 任意短句 |
 | `{{DATE}}` / `{{DATE_PREV}}` / `{{DATE_COMPACT}}` / `{{DATE_DUE}}` | 示例日期 | 任意日期 |
@@ -49,6 +48,7 @@
 - 任何 token、密钥、`channel-defaults`、投递目标 ID、chat_id
 - 任何运行时数据库（`*.db` / `*.sqlite`）与 `alarms.json` 的真实内容
 - 任何真实使用记录、日志、任务内容、错误记录
+- 例外（上游文档链接）：`templates/AGENTS.example.md` 中指向本仓库 `docs/` 的链接（`github.com/Janlhin/Rules_Todo_Cron`）属于上游文档入口，不是个人联系方式；其余模板仍用 `{{...}}` 占位符
 
 `.gitignore` 已经挡掉一部分，**但它挡不住你手写进 Markdown 的内容**。提交前跑一遍：
 

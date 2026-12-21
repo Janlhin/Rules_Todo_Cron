@@ -55,7 +55,7 @@ RTC 是「判断 + 写入」与「定时触发」分离的两层：
 - 命令跑不了（没有 python / 路径不对 / 退出码非 0）→ **直说没成功**，
   把报错原话贴出来。**不要退回去手写文件**，那会让整张时刻表失去保护。
 
-`rules/routines.example.md`、`rules/routines.md` 是说明书，不是配置；改了不生效。
+`rules/routines.example.md` 是说明书模板，不是配置；`rules/routines.json` 才是运行配置（只读，改它只走 `rtc.py` 命令，手改不生效）。
 
 **回复前必须先跑、且只能照抄输出。**
 
@@ -176,6 +176,7 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} add-window \
 - 不带 `--update` 时，同 id 已存在会以退出码 `4` 拒绝；要改就加 `--update`（字段级合并，没提到的字段保留）
 - `--dry-run` 只打印将写入的窗口，不落盘
 - `--format report` 与 `--format report-fallback` 不能同时启用（退出码 `3`）
+- `--format none` 是 CLI 清除哨兵：会删掉窗口里已有的 `format` 键，不会把 `none` 写进 `rules/routines.json`；schema 的窗口 `format` 枚举只列 `follow / summary / report / report-fallback`
 - 写入走统一印章，下次 `plan` 生效；当天 `alarms.json` 不动
 
 **改期（挪到别的日子）用 `postpone` 命令，不要手改 JSON：**
@@ -451,8 +452,8 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} delivery-record --windo
 - ❌ 顺着投递页脚里的「stop reminder rtc-due」去停任务。`rtc-due` 是所有提醒的心脏，
   停了等于全部不响；用户这么说时先讲清后果（一句话），确认后才动手。同理，
   `rtc-plan` 停了第二天就没有时刻表。
-- ❌ 手改 `tasks.md` 导出视图、`state/tasks.db`，或改 `rules/routines.md`、`rules/priority-map.md`（任务增删改走 `daily-task-manager` 的 `rtc tasks` 命令）
-- ❌ 打开或手改任何名字带 `.example` / `.md` 的文件（`rules/routines.example.md`、`rules/routines.md` 都是模板，不是运行配置）
+- ❌ 手改 `tasks.md` 导出视图、`state/tasks.db`，或改 `rules/routines.json`、`rules/priority-map.md`（任务增删改走 `daily-task-manager` 的 `rtc tasks` 命令）
+- ❌ 手改任何 `.example` / `.md` 模板文件（如 `rules/routines.example.md`，都是说明书，不是运行配置）
 - ❌ 读到文件不一致就「顺手修好」
 - ❌ 反问用户「刚才响了吗 / 你确认了吗」——先读 `AGENTS.md` 的简报块（§6.1）
 - ❌ 遇事先反问用户、让用户做选择（「要不要我帮你设一个 / 你想怎么安排」）——凡是跑 `rtc now` / 读简报块就能查到的，先配置好行程再直接答；查不到只说「还没配置 / 查不到」，不抛选择题（§0）

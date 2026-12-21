@@ -72,7 +72,7 @@
 |---|---|
 | "什么时候做 X"、"提醒我 X" | `daily-task-manager` 建任务；需要到点响的进时刻表 |
 | "删掉 X"、"清一下 X" | `deletion-gate` |
-| "今天要做什么" | `tasks.md` + `routines.md` |
+| "今天要做什么" | `tasks.md` + `rules/routines.json` |
 | 日常闲聊、问知识 | 正常回答，不建任务、不记 |
 
 ---
