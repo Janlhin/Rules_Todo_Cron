@@ -428,6 +428,7 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 - **删除**：`delete` 硬删除（不保留墓碑）；想留痕就用 `skipped`，别抹掉已有的进展记录。
 - **不是提醒**：每日固定项只进任务清单，不建 `routines.json` 窗口；需要固定时刻响铃的，仍走 `add-window`。
 - **done 增量导出（#246）**：`tasks done` 优先在现有 `tasks.md` 上移除该任务行（分区空了补「（无）」），不重读全表；文件缺失或 Today 标题过期时回退全量 `export_markdown()`；已是完成态不再重写视图。
+- **定期清理（#249）**：`rtc tasks prune --older-than N [--dry-run]` 删除 N 天前完成/跳过的任务（按 `done_ts` / `updated_ts` 日期），**open 一律不动**；`--dry-run` 只列 id 不删；删除行摘要记入审计 `tasks-prune`；`list --status open` / `--json` 用于只看未完成。
 
 ## 6. 三条硬规矩（跨类型）
 

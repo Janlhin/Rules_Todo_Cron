@@ -659,5 +659,45 @@ class TestTaskIdValidation(TasksCase):
         self.assertTrue(any(re.fullmatch(r"td-\d{8}-task-[0-9a-f]{6}", tid) for tid in ids), ids)
 
 
+class TestPrune(TasksCase):
+    def test_prune_removes_old_done_and_skipped_keeps_recent_and_open(self):
+        old = "2026-01-01T10:00:00+08:00"
+        recent = "2026-11-10T10:00:00+08:00"
+        self.cli("tasks", "add", "--id", "td-old-done", "--title", "旧完成", "--now", old)
+        self.cli("tasks", "done", "td-old-done", "--now", old)
+        self.cli("tasks", "add", "--id", "td-recent-done", "--title", "新完成", "--now", recent)
+        self.cli("tasks", "done", "td-recent-done", "--now", recent)
+        self.cli("tasks", "add", "--id", "td-old-open", "--title", "旧未完成", "--now", old)
+        self.cli("tasks", "add", "--id", "td-old-skip", "--title", "旧跳过", "--now", old)
+        self.cli("tasks", "edit", "td-old-skip", "--status", "skipped", "--now", old)
+
+        rc, out, err = self.cli("tasks", "prune", "--older-than", "30", "--dry-run", "--now", NOW)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("td-old-done", out)
+        self.assertIn("td-old-skip", out)
+        self.assertNotIn("td-recent-done", out)
+        self.assertEqual(len(self.rows()), 4, "dry-run 不得删行")
+
+        rc, _, err = self.cli("tasks", "prune", "--older-than", "30", "--now", NOW)
+        self.assertEqual(rc, 0, err)
+        ids = {r["id"] for r in self.rows()}
+        self.assertNotIn("td-old-done", ids)
+        self.assertNotIn("td-old-skip", ids)
+        self.assertIn("td-recent-done", ids)
+        self.assertIn("td-old-open", ids, "open 任务再旧也不能被 prune 删")
+        actions = [
+            json.loads(x)["action"]
+            for x in (self.ws / "state" / "audit.jsonl").read_text(encoding="utf-8").splitlines()
+            if x.strip()
+        ]
+        self.assertIn("tasks-prune", actions)
+
+    def test_prune_requires_positive_older_than(self):
+        rc, _, err = self.cli("tasks", "prune")
+        self.assertEqual(rc, 3, err)
+        rc, _, err = self.cli("tasks", "prune", "--older-than", "0")
+        self.assertEqual(rc, 3, err)
+
+
 if __name__ == "__main__":
     unittest.main()
