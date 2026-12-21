@@ -419,6 +419,7 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 - **状态枚举**：`open` / `done` / `skipped`。`done` 写 `done_ts`；`undo` 恢复 `open` 并清 `done_ts`。`done` / `skipped` 保留在库，不进导出视图。
 - **放置（B 方案）**：模板只写在每日固定区；日切由 `rtc tasks prep`（兼容旧名 `tasks-prep`）生成为当天实例，**计入 Today 的 12 条建议上限**，超了只告警不截断。
 - **身份**：模板 `td-daily-<slug>` 跨日稳定；当天实例 `td-YYYYMMDD-daily-<slug>`。模板不带日期、不直接执行；`contract/task.schema.json` 的任务 ID 正则同时接受两种形态。
+- **ID 规范（#256）**：`td-` 开头，只允许小写字母、数字和单个连字符，slug ≤30、禁中文；`tasks add --id` 不合规退出 `3`，自动生成也按同一规则（超长截断、中文标题回退 `task-<hex>`），旧库迁移不做校验。
 - **同日重试幂等**：`prep` 在库里查实例 ID；已存在（含当天已勾完归档）就不再生成。`done` / `skipped` 的模板视为对模板本身的处置，不生成当天实例。
 - **漏日**：只生成“当天”实例，不补昨天或更早；`prep --date` 只用于显式补当天/测试，不批量回填。
 - **写入原子与审计**：一次写操作一个 `BEGIN IMMEDIATE` 事务，失败整体回滚；审计走 `state/audit.jsonl` 只追加流（按既有契约审计失败只打 stderr，不阻断主操作）。原子边界是 DB 事务提交：先提交库，再补审计。

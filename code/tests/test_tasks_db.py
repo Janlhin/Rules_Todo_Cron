@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -479,6 +480,42 @@ class TestContextSummary(TasksCase):
         rc, out, err = self.cli("status", "--context")
         self.assertEqual(rc, 0, err)
         self.assertIn("任务库未初始化", out)
+
+
+class TestTaskIdValidation(TasksCase):
+    def test_bad_explicit_ids_rejected_exit_3(self):
+        bad_ids = [
+            "TD-20261221-upper",
+            "td-20261221-中文",
+            "td-20261221-under_score",
+            "td-20261221-double--hyphen",
+            "td-20261221-" + "a" * 31,
+            "other-20261221-x",
+        ]
+        for tid in bad_ids:
+            with self.subTest(task_id=tid):
+                rc, _, err = self.cli("tasks", "add", "--id", tid, "--title", "坏 id")
+                self.assertEqual(rc, 3, err)
+                self.assertIn("任务 id", err)
+                self.assertEqual(self.rows(), [], "校验失败不得留半行")
+
+    def test_valid_ids_accepted(self):
+        good_ids = ["td-20261221-ok", "td-20261221-1300-meet", "td-daily-meds", "td-legacy"]
+        for tid in good_ids:
+            with self.subTest(task_id=tid):
+                rc, _, err = self.cli("tasks", "add", "--id", tid, "--title", "合规", "--now", NOW)
+                self.assertEqual(rc, 0, err)
+
+    def test_generated_id_from_slug_is_within_limit_and_fallback_valid(self):
+        rc, _, err = self.cli("tasks", "add", "--title", "A" * 80, "--now", NOW)
+        self.assertEqual(rc, 0, err)
+        rows = self.rows()
+        self.assertEqual(len(rows), 1)
+        self.assertRegex(rows[0]["id"], r"^td-\d{8}-a{30}$")
+        rc, _, err = self.cli("tasks", "add", "--title", "中文标题", "--now", NOW)
+        self.assertEqual(rc, 0, err)
+        ids = [r["id"] for r in self.rows()]
+        self.assertTrue(any(re.fullmatch(r"td-\d{8}-task-[0-9a-f]{6}", tid) for tid in ids), ids)
 
 
 if __name__ == "__main__":
