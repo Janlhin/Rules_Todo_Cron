@@ -2343,34 +2343,35 @@ def _drop_duplicate_event_windows(
     """剔除与旧 routine 窗口同源重复的事件 occurrence。
 
     迁移期旧 ``routines.json`` 窗口与投影事件账本并存，同一事项两边各排一条会被
-    响两次。去重键 =（旧 id / 别名, 归一化起点时刻）：事件窗口的 ``label``
-    （= 事件 ``aliases[0]``）命中旧窗口 ``id`` / ``label``，且起点是同一**绝对时刻**，
-    就认定是同一件事——保留旧窗口，丢弃事件 occurrence。身份对不上或墙钟相同但
-    时区偏移不同的两条窗口都不去重。
+    响两次。去重键 =（旧 id / 别名, 本地日期）：事件窗口的 ``label``
+    （= 事件 ``aliases[0]``）命中旧窗口 ``id`` / ``label``，且两者起点的墙钟日期相同，
+    就认定是同一件事——保留旧窗口，丢弃事件 occurrence。
+
+    不再比绝对时刻：切时区后旧窗口按新偏移重算起点，而事件 occurrence 仍带事件自己的
+    偏移，同一件事的绝对时刻会差几个小时（issue #245）。
     """
 
-    def _instant(value: Any) -> datetime | None:
+    def _local_day(value: Any) -> date | None:
         try:
-            dt = datetime.fromisoformat(str(value or ""))
+            return datetime.fromisoformat(str(value or "")).date()
         except ValueError:
             return None
-        return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
 
-    old_index: list[tuple[str, str, datetime | None]] = []
+    old_index: list[tuple[str, str, date | None]] = []
     for w in old_windows:
         start = str(w.get("start") or "")
-        old_index.append((str(w.get("id") or ""), str(w.get("label") or ""), _instant(start)))
+        old_index.append((str(w.get("id") or ""), str(w.get("label") or ""), _local_day(start)))
 
     kept: list[dict[str, Any]] = []
     for w in event_windows:
         ident = {str(w.get("id") or ""), str(w.get("label") or "")}
-        event_start = _instant(w.get("start"))
+        event_day = _local_day(w.get("start"))
         duplicate = any(
             (oid in ident or olabel in ident)
-            and ostart is not None
-            and event_start is not None
-            and ostart == event_start
-            for oid, olabel, ostart in old_index
+            and oday is not None
+            and event_day is not None
+            and oday == event_day
+            for oid, olabel, oday in old_index
         )
         if not duplicate:
             kept.append(w)
