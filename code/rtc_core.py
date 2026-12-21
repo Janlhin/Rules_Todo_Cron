@@ -5352,6 +5352,7 @@ def main(argv: list[str] | None = None) -> int:
         "tasks-prep", help="（兼容入口）每日固定模板落成当天实例；委托到 rtc_tasks 的 DB 路径"
     )
     stp.add_argument("--date", help="生成哪一天 YYYY-MM-DD（默认按运行时区取今天）")
+    stp.add_argument("--days", type=int, default=1, help="从当天起预生成未来 N 天（默认 1；2 = 含明天）")
     stp.add_argument("--dry-run", action="store_true", help="只打印将插入的行，不落盘")
     stp.set_defaults(func=tasks.run_prep)
 

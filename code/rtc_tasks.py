@@ -29,7 +29,7 @@ import re
 import sqlite3
 import sys
 import uuid
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -850,21 +850,31 @@ def run(args: argparse.Namespace) -> int:
                 except ValueError:
                     print(f"tasks: 日期看不懂：{args.date}（要 YYYY-MM-DD）", file=sys.stderr)
                     return 3
-            created = materialize_daily(day=day, dry_run=args.dry_run)
+            days = int(getattr(args, "days", 1) if getattr(args, "days", None) is not None else 1)
+            if days < 1:
+                print("tasks: --days 必须 ≥ 1", file=sys.stderr)
+                return 3
+            if day is not None and days > 1:
+                print("tasks: --date 与 --days>1 不能同时使用", file=sys.stderr)
+                return 3
+            base_day = day or resolve_today()
+            created: list[str] = []
+            for offset in range(days):
+                created.extend(materialize_daily(day=base_day + timedelta(days=offset), dry_run=args.dry_run))
             if args.dry_run:
                 for tid in created:
                     print(tid)
                 return 0
             export_markdown()
-            today = day or resolve_today()
             open_today = [
-                r for r in load_all() if r["status"] == STATUS_OPEN and r["due_date"] == today.isoformat()
+                r for r in load_all() if r["status"] == STATUS_OPEN and r["due_date"] == base_day.isoformat()
             ]
             if len(open_today) > 12:
                 print(
                     f"tasks: Today 已有 {len(open_today)} 条，超过 12 条建议上限（未截断）", file=sys.stderr
                 )
-            print(f"tasks: 已生成 {len(created)} 条每日固定项", file=sys.stderr)
+            suffix = f"（{days} 天）" if days > 1 else ""
+            print(f"tasks: 已生成 {len(created)} 条每日固定项{suffix}", file=sys.stderr)
             return 0
 
         if action == "migrate":
@@ -915,6 +925,7 @@ def register(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     st.add_argument("--status", choices=sorted(STATUSES), help="状态（add/edit）")
     st.add_argument("--daily", action="store_true", help="新增为每日固定模板（td-daily-slug）")
     st.add_argument("--date", help="prep：生成哪一天 YYYY-MM-DD（默认今天）")
+    st.add_argument("--days", type=int, default=1, help="prep：从当天起预生成未来 N 天（默认 1；2 = 含明天）")
     st.add_argument("--now", help="覆盖当前时刻（ISO 8601，测试 / 回溯用；缺省取本机时钟）")
     st.add_argument("--dry-run", action="store_true", help="只预演，不落盘")
     st.add_argument("--json", action="store_true", help="list/show 输出 JSON")

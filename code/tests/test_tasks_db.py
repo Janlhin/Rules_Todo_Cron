@@ -450,6 +450,32 @@ class TestPrep(TasksCase):
         self.assertEqual(rc, 0, err)
         self.assertNotIn("td-20261205-daily-meds", {r["id"] for r in self.rows()})
 
+    def test_prep_days_pre_generates_today_and_tomorrow(self):
+        self.cli("tasks", "add", "--id", "td-daily-meds", "--title", "吃药", "--daily")
+        rc, _, err = self.cli("tasks", "prep", "--days", "2", "--now", NOW)
+        self.assertEqual(rc, 0, err)
+        ids = {r["id"] for r in self.rows()}
+        self.assertIn("td-20261117-daily-meds", ids)
+        self.assertIn("td-20261118-daily-meds", ids)
+        # 幂等：重复 prep --days 2 不产生重复实例
+        rc, _, err = self.cli("tasks", "prep", "--days", "2", "--now", NOW)
+        self.assertEqual(rc, 0, err)
+        daily_ids = [
+            r["id"] for r in self.rows() if r["id"].startswith("td-2026") and "daily-meds" in r["id"]
+        ]
+        self.assertEqual(len(daily_ids), 2)
+        # 兼容旧入口 tasks-prep 也支持 --days
+        rc, _, err = self.cli("tasks-prep", "--days", "2")
+        self.assertEqual(rc, 0, err)
+
+    def test_prep_days_validation(self):
+        rc, _, err = self.cli("tasks", "prep", "--days", "0", "--now", NOW)
+        self.assertEqual(rc, 3, err)
+        self.assertIn("--days", err)
+        rc, _, err = self.cli("tasks", "prep", "--date", "2026-12-05", "--days", "2")
+        self.assertEqual(rc, 3, err)
+        self.assertIn("--date 与 --days", err)
+
 
 class TestContextSummary(TasksCase):
     def test_status_context_reports_todo_counts(self):
