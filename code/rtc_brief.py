@@ -361,18 +361,23 @@ def cmd_history(args: argparse.Namespace) -> int:
         if not rows and not active:
             print(f"history: {start}..{end} 没有执行结果", file=sys.stderr)
             return 4
-        days = sorted({r["date"] for r in rows})
+        # 一次区间查询已经把每天的 daily 行都取回来了；下面按天分桶直接整理，
+        # 不再对每一天回头调 results_for_day（那会每天新开一次 SQLite 连接 → N+1）。
+        rows_by_day: dict[str, list[dict[str, Any]]] = {}
+        for row in rows:
+            rows_by_day.setdefault(str(row["date"]), []).append(row)
+        days = sorted(rows_by_day)
         if args.json:
             out = []
             for d in days:
-                res = history.results_for_day(d, q, k)
+                res = history.results_from_rows(rows_by_day[d], q, k)
                 if res:
                     out.append({"date": d, "results": res})
             print(json.dumps(out, ensure_ascii=False, indent=2))
             return 0
         any_row = False
         for d in days:
-            res = history.results_for_day(d, q, k)
+            res = history.results_from_rows(rows_by_day[d], q, k)
             if active and not res:
                 continue
             any_row = True
@@ -432,8 +437,8 @@ def cmd_history(args: argparse.Namespace) -> int:
             if not res:
                 continue
             any_row = True
-            d = date.fromisoformat(day_iso)
-            dow = "一二三四五六日"[d.weekday()]
+            day_obj = date.fromisoformat(day_iso)
+            dow = "一二三四五六日"[day_obj.weekday()]
             done = sum(1 for r in res.values() if r.get("state") in {"acked", "delivered"})
             print(f"{day_iso}（周{dow}）{len(res)} 项，完成 {done}，未成 {len(res) - done}")
             for wid, r in res.items():
