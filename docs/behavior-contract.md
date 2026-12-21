@@ -429,6 +429,7 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 - **不是提醒**：每日固定项只进任务清单，不建 `routines.json` 窗口；需要固定时刻响铃的，仍走 `add-window`。
 - **done 增量导出（#246）**：`tasks done` 优先在现有 `tasks.md` 上移除该任务行（分区空了补「（无）」），不重读全表；文件缺失或 Today 标题过期时回退全量 `export_markdown()`；已是完成态不再重写视图。
 - **定期清理（#249）**：`rtc tasks prune --older-than N [--dry-run]` 删除 N 天前完成/跳过的任务（按 `done_ts` / `updated_ts` 日期），**open 一律不动**；`--dry-run` 只列 id 不删；删除行摘要记入审计 `tasks-prune`；`list --status open` / `--json` 用于只看未完成。
+- **VTODO 导出（#275）**：`rtc tasks export --ics [路径]` 只读导出全 `VTODO` 的 `.ics`（带路径写文件，省略路径写 stdout；不带 `--ics` 的 `export` 仍生成 `tasks.md`）。映射：`open→NEEDS-ACTION`、`done→COMPLETED`（带 `COMPLETED` 时间）、`skipped→CANCELLED`；`UID:<id>@rtc-kit`、`DUE;VALUE=DATE`、`CATEGORIES`、`DTSTAMP`；`td-daily-*` 模板输出 `RRULE:FREQ=DAILY`，已有模板的 `td-YYYYMMDD-daily-*` 实例不重复导出。只读派生出口：不写库、不回导、不碰 `calendar/*.ics`。
 
 ## 6. 三条硬规矩（跨类型）
 

@@ -606,5 +606,71 @@ class TestPrune(TasksCase):
         self.assertEqual(rc, 3, err)
 
 
+class TestVtodoExport(TasksCase):
+    def _seed(self):
+        self.cli(
+            "tasks",
+            "add",
+            "--id",
+            "td-meet",
+            "--title",
+            "交周报",
+            "--due",
+            "2026-12-21",
+            "--category",
+            "工作",
+            "--now",
+            NOW,
+        )
+        self.cli("tasks", "add", "--id", "td-done-task", "--title", "已完成", "--now", NOW)
+        self.cli("tasks", "done", "td-done-task", "--now", NOW)
+        self.cli("tasks", "add", "--id", "td-skip-task", "--title", "跳过项", "--now", NOW)
+        self.cli("tasks", "edit", "td-skip-task", "--status", "skipped", "--now", NOW)
+        self.cli("tasks", "add", "--id", "td-daily-meds", "--title", "吃药", "--daily", "--now", NOW)
+        self.cli("tasks", "prep", "--date", "2026-12-21", "--now", NOW)
+
+    def test_export_ics_writes_vtodo_file(self):
+        self._seed()
+        out_path = self.ws / "out-tasks.ics"
+        rc, _, err = self.cli("tasks", "export", "--ics", str(out_path))
+        self.assertEqual(rc, 0, err)
+        raw = out_path.read_bytes()
+        self.assertTrue(raw.endswith(b"\r\n"))
+        text = raw.decode("utf-8")
+        self.assertIn("BEGIN:VCALENDAR\r\n", text)
+        self.assertIn("BEGIN:VTODO\r\n", text)
+        self.assertIn("UID:td-meet@rtc-kit\r\n", text)
+        self.assertIn("SUMMARY:交周报\r\n", text)
+        self.assertIn("STATUS:NEEDS-ACTION\r\n", text)
+        self.assertIn("DUE;VALUE=DATE:20261221\r\n", text)
+        self.assertIn("CATEGORIES:工作\r\n", text)
+        self.assertIn("UID:td-done-task@rtc-kit\r\n", text)
+        self.assertIn("STATUS:COMPLETED\r\n", text)
+        self.assertIn("COMPLETED:20261117T040000Z\r\n", text)
+        self.assertIn("UID:td-skip-task@rtc-kit\r\n", text)
+        self.assertIn("STATUS:CANCELLED\r\n", text)
+        self.assertIn("UID:td-daily-meds@rtc-kit\r\n", text)
+        self.assertIn("RRULE:FREQ=DAILY\r\n", text)
+        self.assertNotIn("td-20261221-daily-meds", text, "已有模板的当天实例不重复导出")
+        for line in text.split("\r\n"):
+            self.assertLessEqual(len(line.encode("utf-8")), 75, "RFC 5545 75 octet 折行")
+
+    def test_export_ics_stdout_when_no_path(self):
+        self._seed()
+        rc, out, err = self.cli("tasks", "export", "--ics")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("BEGIN:VCALENDAR", out)
+        self.assertIn("BEGIN:VTODO", out)
+        self.assertIn("SUMMARY:交周报", out)
+
+    def test_export_without_ics_still_writes_tasks_md(self):
+        self._seed()
+        out_path = self.ws / "out-tasks.ics"
+        rc, _, err = self.cli("tasks", "export")
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(out_path.exists())
+        self.assertIn("交周报", (self.ws / "tasks.md").read_text(encoding="utf-8"))
+
+
 if __name__ == "__main__":
     unittest.main()
