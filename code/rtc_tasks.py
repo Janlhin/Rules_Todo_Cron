@@ -27,7 +27,7 @@ import re
 import sqlite3
 import sys
 import uuid
-from datetime import date
+from datetime import date, datetime, time, tzinfo
 from pathlib import Path
 from typing import Any
 
@@ -123,6 +123,62 @@ class _MissingTasksDB(Exception):
 
 def _now_ts() -> str:
     return rtc_clock.now().astimezone().isoformat(timespec="seconds")
+
+
+def _workspace_tz() -> tzinfo:
+    """工作区时区；作息缺失/损坏时退回 core 的默认固定偏移。"""
+    try:
+        routine = core.load_routine(read_only=True)
+    except core.Validation:
+        routine = {}
+    return core.resolve_tz(routine)
+
+
+def _scheduled_point(task: dict[str, Any], tz: tzinfo) -> datetime | None:
+    """定时定点待办在当天约定时刻；有开始用开始，没开始退回结束。"""
+    due = task.get("due_date")
+    point = task.get("start_time") or task.get("end_time")
+    if not due or not point:
+        return None
+    try:
+        day = date.fromisoformat(str(due))
+        hour, minute = (int(part) for part in str(point).split(":"))
+        return datetime.combine(day, time(hour, minute)).replace(tzinfo=tz)
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_done_at(value: str, *, now: datetime, tz: tzinfo) -> str:
+    """解析用户事后给的准确完成时间，归一成工作区时区 ISO 8601。"""
+    raw = value.strip()
+    if not raw:
+        raise core.Validation("完成时间不能为空")
+    if re.fullmatch(r"\d{2}:\d{2}", raw):
+        point = _validate_hhmm(raw, "完成")
+        assert point is not None
+        hour, minute = (int(part) for part in point.split(":"))
+        dt = datetime.combine(now.date(), time(hour, minute)).replace(tzinfo=tz)
+    else:
+        try:
+            dt = datetime.fromisoformat(raw)
+        except ValueError as exc:
+            raise core.Validation(
+                f"完成时间看不懂：{value!r}（要 HH:MM、YYYY-MM-DD HH:MM 或 ISO 8601）"
+            ) from exc
+        dt = dt.replace(tzinfo=tz) if dt.tzinfo is None else dt.astimezone(tz)
+    if dt > now:
+        raise core.Validation(f"完成时间不能晚于当前时间：{dt.isoformat(timespec='seconds')}")
+    return dt.isoformat(timespec="seconds")
+
+
+def _resolve_done_ts(task: dict[str, Any], *, at: str | None, now: datetime, tz: tzinfo) -> tuple[str, str]:
+    """完成时间口径：显式 --at > 已到的约定时刻 > 当前时刻。返回 (时间戳, 来源)。"""
+    if at is not None:
+        return _parse_done_at(at, now=now, tz=tz), "explicit"
+    point = _scheduled_point(task, tz)
+    if point is not None and point <= now:
+        return point.isoformat(timespec="seconds"), "scheduled"
+    return now.isoformat(timespec="seconds"), "now"
 
 
 def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
@@ -293,7 +349,17 @@ def add_task(
 
 
 def set_done(task_id: str, *, at: str | None = None) -> str:
-    """标记完成；已完成则幂等不动。返回动作结果：done / already-done / not-found。"""
+    """标记完成；重复 done 幂等，带 ``at`` 可更正已完成任务的完成时间。
+
+    返回动作结果：done / updated / already-done / not-found。
+    """
+    result = "done"
+    source = "now"
+    reason: str | None = None
+    tz = _workspace_tz()
+    now_dt = rtc_clock.now(tz)
+    now_ts = now_dt.isoformat(timespec="seconds")
+    stamp = now_ts
     con = _connect()
     try:
         con.execute("BEGIN IMMEDIATE")
@@ -302,22 +368,41 @@ def set_done(task_id: str, *, at: str | None = None) -> str:
             con.commit()
             return "not-found"
         if row["status"] == STATUS_DONE:
+            if at is None:
+                con.commit()
+                return "already-done"
+            stamp, source = _resolve_done_ts(row, at=at, now=now_dt, tz=tz)
+            if row["done_ts"] == stamp:
+                con.commit()
+                return "already-done"
+            con.execute(
+                "UPDATE tasks SET done_ts = ?, updated_ts = ? WHERE id = ?",
+                (stamp, now_ts, task_id),
+            )
             con.commit()
-            return "already-done"
-        stamp = at or _now_ts()
-        con.execute(
-            "UPDATE tasks SET status = ?, done_ts = ?, updated_ts = ? WHERE id = ?",
-            (STATUS_DONE, stamp, stamp, task_id),
-        )
-        con.commit()
+            result = "updated"
+            reason = "更正完成时间"
+        else:
+            stamp, source = _resolve_done_ts(row, at=at, now=now_dt, tz=tz)
+            con.execute(
+                "UPDATE tasks SET status = ?, done_ts = ?, updated_ts = ? WHERE id = ?",
+                (STATUS_DONE, stamp, now_ts, task_id),
+            )
+            con.commit()
     except Exception:
         con.rollback()
         raise
     finally:
         con.close()
 
-    _audit("tasks-done", task_id, row, {"status": STATUS_DONE, "done_ts": stamp})
-    return "done"
+    _audit(
+        "tasks-done",
+        task_id,
+        row,
+        {"status": STATUS_DONE, "done_ts": stamp, "done_ts_source": source},
+        reason=reason,
+    )
+    return result
 
 
 def undo_done(task_id: str) -> str:
@@ -383,7 +468,9 @@ def edit_task(
         if status is not None:
             new["status"] = _validate_status(status)
             if new["status"] == STATUS_DONE and not new["done_ts"]:
-                new["done_ts"] = _now_ts()
+                tz = _workspace_tz()
+                now_dt = rtc_clock.now(tz)
+                new["done_ts"], _source = _resolve_done_ts(new, at=None, now=now_dt, tz=tz)
             if new["status"] != STATUS_DONE:
                 new["done_ts"] = None
         unchanged = all(
@@ -785,10 +872,13 @@ def run(args: argparse.Namespace) -> int:
                 print(f"tasks: 找不到 {args.id}", file=sys.stderr)
                 return 4
             export_markdown()
-            print(
-                f"tasks: {args.id} 已完成" if result == "done" else f"tasks: {args.id} 已是完成态",
-                file=sys.stderr,
-            )
+            if result == "done":
+                msg = f"tasks: {args.id} 已完成"
+            elif result == "updated":
+                msg = f"tasks: {args.id} 完成时间已更正"
+            else:
+                msg = f"tasks: {args.id} 已是完成态"
+            print(msg, file=sys.stderr)
             return 0
 
         if action == "undo":
@@ -898,6 +988,7 @@ def register(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     st.add_argument("--end", help="结束时刻 HH:MM（add/edit）")
     st.add_argument("--category", help="分类（add/edit）")
     st.add_argument("--status", choices=sorted(STATUSES), help="状态（add/edit）")
+    st.add_argument("--at", help="done：事后补/更正准确完成时间（HH:MM、YYYY-MM-DD HH:MM 或 ISO 8601）")
     st.add_argument("--daily", action="store_true", help="新增为每日固定模板（td-daily-slug）")
     st.add_argument("--date", help="prep：生成哪一天 YYYY-MM-DD（默认今天）")
     st.add_argument("--now", help="覆盖当前时刻（ISO 8601，测试 / 回溯用；缺省取本机时钟）")
