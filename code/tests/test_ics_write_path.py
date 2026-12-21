@@ -250,6 +250,28 @@ class TestEventDoubleWrite(_WorkspaceCase):
         self.assertEqual(stored[0]["summary"], "拔牙")
         self.assertIn("2026-12-02", stored[0]["start"])
 
+    def test_move_to_next_year_removes_stale_year_file(self):
+        rc, _, err, uid = self.create_once()
+        self.assertEqual(rc, 0, err)
+        cal = ics.calendar_dir(self.ws)
+        self.assertTrue((cal / "2026.ics").exists())
+
+        rc, _, err = self.cli(
+            "edit",
+            "--uid",
+            uid,
+            "--start",
+            "2027-01-05T09:00:00+08:00",
+            "--end",
+            "2027-01-05T09:30:00+08:00",
+            "--now",
+            NOW,
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertFalse((cal / "2026.ics").exists(), "旧年份不得残留幽灵事件")
+        self.assertTrue((cal / "2027.ics").exists())
+        self.assertEqual(len(self.ics_events()), 1)
+
     def test_complete_reflects_done(self):
         rc, _, err, uid = self.create_once()
         self.assertEqual(rc, 0, err)
