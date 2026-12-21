@@ -17,6 +17,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 from collections.abc import Iterator
 from datetime import date, datetime
@@ -232,7 +233,52 @@ def snapshot_tasks(keep: int | None = None) -> Path | None:
     for old in sorted(backups.glob("tasks.*.md"))[:-keep] if keep > 0 else []:
         with contextlib.suppress(OSError):
             old.unlink()
+    prune_state_backups(keep=keep)
     return path
+
+
+def prune_state_backups(*, keep: int | None = None) -> list[Path]:
+    """按保留份数清理 state/backups 的 handedit/corrupt 底稿（#255）；tasks 底稿由 snapshot_tasks 管。"""
+    if keep is None:
+        _, keep = backup_config()
+    if keep <= 0:
+        return []
+    backups = core.WORKSPACE / "state" / "backups"
+    if not backups.is_dir():
+        return []
+    removed: list[Path] = []
+    for pattern in ("routines.handedit-*.json", "routines.corrupt-*.json"):
+        files = sorted(backups.glob(pattern), key=lambda p: p.name)
+        for old in files[:-keep]:
+            with contextlib.suppress(OSError):
+                old.unlink()
+                removed.append(old)
+    return removed
+
+
+def cleanup_stale_temps(max_age_hours: float = 24.0) -> list[Path]:
+    """清理工作区里超过 24 小时的 *.tmp 残留（#255）；只碰普通文件，不动 .git。"""
+    ws = core.WORKSPACE
+    cutoff = time.time() - max_age_hours * 3600
+    removed: list[Path] = []
+    dirs = [ws, ws / "state", ws / "state" / "schedule", ws / "rules", ws / "calendar"]
+    for base in dirs:
+        if not base.is_dir():
+            continue
+        try:
+            entries = list(base.iterdir())
+        except OSError:
+            continue
+        for p in entries:
+            if not p.name.endswith(".tmp") or not p.is_file():
+                continue
+            try:
+                if p.stat().st_mtime < cutoff:
+                    p.unlink()
+                    removed.append(p)
+            except OSError:
+                continue
+    return removed
 
 
 def cmd_touch_tasks(args: argparse.Namespace) -> int:
@@ -420,8 +466,10 @@ def daily_backup(now: datetime) -> list[str]:
     """每天跑一次（由 plan 调）：Git 主账本每日提交，zip 按间隔做冷备。
 
     Git 负责“每天改了哪几行”，zip 负责“Git 坏了也能解开恢复”；zip 默认 7 天
-    一份，成功静默，失败给一行话。
+    一份，成功静默，失败给一行话。每次进入顺手清过期临时文件与底稿（#255）。
     """
+    cleanup_stale_temps()
+    prune_state_backups()
     today = now.date().isoformat()
     mark = core.WORKSPACE / BACKUP_MARK
     try:
@@ -507,6 +555,8 @@ def cmd_backup(args: argparse.Namespace) -> int:
     if not targets:
         print("backup: 没找到可写的第二块盘；用 --to 指定一个目录", file=sys.stderr)
         return 3
+    cleanup_stale_temps()
+    prune_state_backups(keep=keep)
     written, existing, errors = backup_now(targets, keep, today)
     for w in written:
         size = w.stat().st_size / 1024
