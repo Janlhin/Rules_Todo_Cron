@@ -81,27 +81,43 @@ def empty_envelope(now: datetime | None = None) -> dict[str, Any]:
     }
 
 
-def load_store(workspace: Path) -> dict[str, Any]:
-    """读 JSC 账本；缺失 / 损坏 / 形状不对时返回空信封，绝不抛栈给调用方。"""
+def load_store(workspace: Path, *, strict: bool = False) -> dict[str, Any]:
+    """读 JSC 账本；缺失 / 损坏 / 形状不对时返回空信封，绝不抛栈给调用方。
+
+    ``strict=True`` 供写路径使用：文件存在但 JSON 损坏、形状不对或含非法事件时
+    抛 ``ValueError``，避免把损坏账本当成空账本随后落盘覆盖原文件。
+    """
     path = store_path(workspace)
     if not path.exists():
         return empty_envelope()
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError) as e:
+        if strict:
+            raise ValueError(f"JSCalendar 账本 {path.name} 读取失败：{e}") from e
         return empty_envelope()
     if not isinstance(raw, dict):
+        if strict:
+            raise ValueError(f"JSCalendar 账本 {path.name} 顶层不是对象")
+        return empty_envelope()
+    events_raw = raw.get("events", [])
+    aliases_raw = raw.get("aliases", {})
+    if not isinstance(events_raw, list) or not isinstance(aliases_raw, dict):
+        if strict:
+            raise ValueError(f"JSCalendar 账本 {path.name} 的 events/aliases 形状不对")
         return empty_envelope()
     raw.setdefault("version", 1)
     raw.setdefault("events", [])
     raw.setdefault("aliases", {})
-    # 逐条过契约校验；坏对象丢弃并留空信封，不让脏数据进真相层。
+    # 逐条过契约校验；默认读路径丢弃坏对象，严格写路径直接拒绝，不让脏数据进真相层。
     cleaned: list[dict[str, Any]] = []
-    for ev in raw["events"]:
+    for ev in events_raw:
         try:
             jsc.validate_event(ev)
             cleaned.append(ev)
-        except jsc.JSCalendarError:
+        except (jsc.JSCalendarError, AttributeError, TypeError, ValueError) as e:
+            if strict:
+                raise ValueError(f"JSCalendar 账本 {path.name} 含非法事件：{e}") from e
             continue
     raw["events"] = cleaned
     return raw
@@ -168,13 +184,13 @@ def is_migrated(workspace: Path) -> bool:
     return store_path(workspace).exists() and manifest_path(workspace).exists()
 
 
-def load_catalog(workspace: Path) -> list[dict[str, Any]]:
+def load_catalog(workspace: Path, *, strict: bool = False) -> list[dict[str, Any]]:
     """目录事件统一读入口：已迁移读 JSC 账本（还原旧字典形状），未迁移回退旧目录。
 
     迁移后不再读 ``state/events.json`` 与 ``calendar/*.ics`` 旧真相文件。
     """
     if is_migrated(workspace):
-        env = load_store(workspace)
+        env = load_store(workspace, strict=strict)
         return [jsc_to_legacy(ev) for ev in all_events(env)]
     import rtc_events as events
     import rtc_ics as ics

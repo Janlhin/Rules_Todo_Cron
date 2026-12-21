@@ -71,6 +71,27 @@ class StoreRoundtripCase(unittest.TestCase):
         path.write_text("{not json", encoding="utf-8")
         self.assertEqual(store.all_events(store.load_store(self.ws)), [])
 
+    def test_strict_store_load_rejects_corrupt_and_bad_event(self) -> None:
+        path = store.store_path(self.ws)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{not json", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            store.load_store(self.ws, strict=True)
+
+        env = store.empty_envelope()
+        env["events"] = [{"uid": UID}]
+        path.write_text(json.dumps(env, ensure_ascii=False), encoding="utf-8")
+        with self.assertRaises(ValueError):
+            store.load_store(self.ws, strict=True)
+
+    def test_strict_events_load_rejects_corrupt_legacy_file(self) -> None:
+        path = ev.events_path(self.ws)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{not json", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            ev.load_events(self.ws, strict=True)
+        self.assertEqual(ev.all_events(ev.load_events(self.ws)), [])
+
 
 class BridgeRoundtripCase(unittest.TestCase):
     def test_legacy_to_jsc_to_legacy_preserves_fields(self) -> None:

@@ -300,16 +300,18 @@ def _routine_timezone(workspace: Path) -> str:
     return "Asia/Shanghai"
 
 
-def load_events(workspace: Path) -> dict[str, Any]:
+def load_events(workspace: Path, *, strict: bool = False) -> dict[str, Any]:
     """读影子账本；文件缺失 / 损坏 / 形状不对时返回空信封，绝不抛栈给调用方。
 
     已迁移（#182 P4）工作区改读 JSCalendar 对象账本，旧影子文件归档后不再回读。
+    ``strict=True`` 供写路径使用：文件存在但读不懂 / 形状不对时抛 ``ValueError``，
+    防止把损坏账本当空信封落盘覆盖。
     """
     import rtc_jscalendar_store as store
 
     if store.is_migrated(workspace):
         env = empty_envelope()
-        env["events"] = store.load_catalog(workspace)
+        env["events"] = store.load_catalog(workspace, strict=strict)
         for ev in env["events"]:
             for alias in ev.get("aliases") or []:
                 env["aliases"][str(alias)] = str(ev["uid"])
@@ -320,9 +322,17 @@ def load_events(workspace: Path) -> dict[str, Any]:
         return empty_envelope()
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError) as e:
+        if strict:
+            raise ValueError(f"事件账本 {path.name} 读取失败：{e}") from e
         return empty_envelope()
     if not isinstance(raw, dict):
+        if strict:
+            raise ValueError(f"事件账本 {path.name} 顶层不是对象")
+        return empty_envelope()
+    if not isinstance(raw.get("events", []), list) or not isinstance(raw.get("aliases", {}), dict):
+        if strict:
+            raise ValueError(f"事件账本 {path.name} 的 events/aliases 形状不对")
         return empty_envelope()
     raw.setdefault("version", 1)
     raw.setdefault("events", [])
@@ -379,8 +389,8 @@ def save_events(workspace: Path, envelope: dict[str, Any]) -> None:
         for old in all_events(envelope):
             try:
                 store.upsert_event(jsc_env, store.legacy_to_jsc(old, time_zone=time_zone))
-            except Exception:
-                continue
+            except Exception as e:
+                raise ValueError(f"事件 {old.get('uid')!r} 转 JSCalendar 失败：{e}") from e
         store.save_store(workspace, jsc_env)
         return
 
