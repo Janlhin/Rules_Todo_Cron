@@ -163,6 +163,14 @@ def _truth_path(ws: Path) -> Path:
     return events.events_path(ws)
 
 
+def _load_envelope_for_write(ws: Path) -> dict[str, Any]:
+    """写命令读事件账本：损坏必须 fail-closed，绝不能拿空信封覆盖原文件。"""
+    try:
+        return events.load_events(ws, strict=True)
+    except ValueError as e:
+        raise core.Validation(f"事件账本损坏，已拒绝写入：{e}") from e
+
+
 def _save_envelope(ws: Path, envelope: dict[str, Any], digest: str | None) -> None:
     """排他锁内复核摘要后原子落盘；摘要对不上抛 Conflict，不覆盖别人写入。
 
@@ -176,7 +184,10 @@ def _save_envelope(ws: Path, envelope: dict[str, Any], digest: str | None) -> No
                 raise core.Conflict(f"{path.name} 在读取时不存在，保存前已被并发创建")
         elif not path.exists() or core.file_digest(path) != digest:
             raise core.Conflict(f"{path.name} 在读取之后被改动过")
-        events.save_events(ws, envelope)
+        try:
+            events.save_events(ws, envelope)
+        except ValueError as e:
+            raise core.Validation(f"事件账本写入失败：{e}") from e
 
 
 def _sync_ics(ws: Path, envelope: dict[str, Any]) -> None:
@@ -278,7 +289,7 @@ def cmd_event_create(args: argparse.Namespace) -> int:
     _nonnegative_ladder(getattr(args, "ddl_ladder", None))
 
     ws = core.WORKSPACE
-    envelope = events.load_events(ws)
+    envelope = _load_envelope_for_write(ws)
     digest = core.file_digest(_truth_path(ws))
 
     uid = args.uid or events.new_uid()
@@ -341,7 +352,7 @@ def cmd_event_edit(args: argparse.Namespace) -> int:
     now = _resolve_now(args, tz)
 
     ws = core.WORKSPACE
-    envelope = events.load_events(ws)
+    envelope = _load_envelope_for_write(ws)
     digest = core.file_digest(_truth_path(ws))
 
     ev = _resolve_event(envelope, args.uid, args.alias)
@@ -401,7 +412,7 @@ def cmd_event_complete(args: argparse.Namespace) -> int:
     now = _resolve_now(args, tz)
 
     ws = core.WORKSPACE
-    envelope = events.load_events(ws)
+    envelope = _load_envelope_for_write(ws)
     digest = core.file_digest(_truth_path(ws))
 
     ev = _resolve_event(envelope, args.uid, args.alias)
@@ -439,7 +450,7 @@ def cmd_event_cancel(args: argparse.Namespace) -> int:
     now = _resolve_now(args, tz)
 
     ws = core.WORKSPACE
-    envelope = events.load_events(ws)
+    envelope = _load_envelope_for_write(ws)
     digest = core.file_digest(_truth_path(ws))
 
     ev = _resolve_event(envelope, args.uid, args.alias)
@@ -515,7 +526,7 @@ def _cmd_event_cancel_undo(args: argparse.Namespace) -> int:
     today = now.date().isoformat()
 
     ws = core.WORKSPACE
-    envelope = events.load_events(ws)
+    envelope = _load_envelope_for_write(ws)
     digest = core.file_digest(_truth_path(ws))
 
     ev = _resolve_event(envelope, args.uid, args.alias)

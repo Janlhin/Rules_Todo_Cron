@@ -5240,7 +5240,7 @@ def cmd_rebuild_ics(args: argparse.Namespace) -> int:
     """从影子账本幂等重建 ``calendar/<YYYY>.ics``；对账漂移或陈旧年份文件都用它收口。"""
     try:
         count = ics_sync.rebuild_ics_from_shadow(WORKSPACE)
-    except (ics.IcsError, ics.IcsConflict, OSError) as e:
+    except (ics.IcsError, ics.IcsConflict, OSError, ValueError) as e:
         print(f"rebuild-ics: 重建失败（{type(e).__name__}: {e}）", file=sys.stderr)
         return 3
     print(f"rebuild-ics: 已从影子账本重建 {count} 条事件到 calendar/*.ics")

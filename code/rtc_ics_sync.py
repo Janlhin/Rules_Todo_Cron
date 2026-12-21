@@ -275,7 +275,7 @@ def rebuild_ics_from_shadow(workspace: Path) -> int:
       不留半截 ``.ics``。
     - 重建后刷新索引；连跑两次产出的年份文件字节完全一致。
     """
-    envelope = events.load_events(workspace)
+    envelope = events.load_events(workspace, strict=True)
     existing, snapshot = ics.load_all_events_with_snapshot(workspace)
     by_uid = {str(e["uid"]): e for e in existing}
     backfilled = _backfill_titles(envelope, by_uid)
