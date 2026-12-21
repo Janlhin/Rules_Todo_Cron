@@ -383,7 +383,7 @@ def _unlock_fd(fd: int) -> None:
 
 
 @contextlib.contextmanager
-def _exclusive_file_lock(path: Path) -> Iterator[None]:
+def _exclusive_file_lock(path: Path, *, wait_s: float | None = None) -> Iterator[None]:
     """持久 sidecar + 操作系统持锁：互斥由内核保证，文件本身不按年龄替换或删除。
 
     协议要点：
@@ -392,13 +392,15 @@ def _exclusive_file_lock(path: Path) -> Iterator[None]:
     - 进程活着就持锁，进程一死内核自动释放（不需要「陈旧阈值」这个概念）；
     - 所有写入者必须走本协议；不遵守协议的编辑器 / 其它工具不被覆盖，
       仍需 ``expected_rev`` / ``expected_digest`` 的 CAS 兜底；
+    - ``wait_s=0`` 只尝试一次、拿不到立刻抛 ``Conflict``（供需要非阻塞跳过的调用方）；
     - 仅限本地文件系统。网络盘上的 ``flock`` / ``msvcrt.locking`` 语义未验证。
     """
     import errno
 
     lock = path.with_name(path.name + ".lock")
     lock.parent.mkdir(parents=True, exist_ok=True)
-    deadline = _time.monotonic() + _LOCK_WAIT_S
+    retry_window = _LOCK_WAIT_S if wait_s is None else wait_s
+    deadline = _time.monotonic() + retry_window
     fd = None
     acquired = False
     try:
