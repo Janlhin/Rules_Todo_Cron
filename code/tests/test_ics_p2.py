@@ -78,6 +78,13 @@ class RoundtripCase(unittest.TestCase):
         self.assertEqual(datetime.fromisoformat(back["end"]), datetime.fromisoformat(ev["end"]))
         self.assertEqual(back["reminderPolicy"], ev["reminderPolicy"])
 
+    def test_roundtrip_categories_with_escaped_comma(self):
+        ev = make_event(categories=["工作,生活", "学习"])
+        text = ics.render_calendar([ev], year=2026)
+        self.assertIn("CATEGORIES:工作\\,生活,学习", text)
+        back = _parse_one(text)
+        self.assertEqual(back["categories"], ["工作,生活", "学习"])
+
     def test_status_mapping_to_ics_and_back(self):
         for status, ics_status in [
             ("done", "CONFIRMED"),
