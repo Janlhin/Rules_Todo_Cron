@@ -446,6 +446,31 @@ def unescape_text(value: str) -> str:
     return "".join(out)
 
 
+def split_text_list(value: str) -> list[str]:
+    """按 RFC 5545 TEXT 列表语义拆分：只认未转义逗号，逐项 unescape。"""
+    if not value:
+        return []
+    parts: list[str] = []
+    buf: list[str] = []
+    escaped = False
+    for ch in value:
+        if escaped:
+            buf.append("\\")
+            buf.append(ch)
+            escaped = False
+        elif ch == "\\":
+            escaped = True
+        elif ch == ",":
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    if escaped:
+        buf.append("\\")
+    parts.append("".join(buf))
+    return [unescape_text(part) for part in parts]
+
+
 def unfold(text: str) -> list[str]:
     """折行还原：CRLF 归一为 LF；续行（行首空格 / tab）并入上一行。"""
     norm = text.replace("\r\n", "\n").replace("\r", "\n")
@@ -742,10 +767,10 @@ def event_from_vevent(vevent: dict[str, Any]) -> dict[str, Any]:
         status_raw = _ICS_TO_STATUS.get(_first(props, "STATUS") or "", "scheduled")
 
     aliases_raw = _first(props, "X-RTC-ALIASES")
-    aliases = [unescape_text(a) for a in aliases_raw.split(",")] if aliases_raw else []
+    aliases = split_text_list(aliases_raw) if aliases_raw else []
 
     categories_raw = _first(props, "CATEGORIES")
-    categories = [unescape_text(c) for c in categories_raw.split(",")] if categories_raw else []
+    categories = split_text_list(categories_raw) if categories_raw else []
 
     policy_raw = _first(props, "X-RTC-REMINDERPOLICY")
     policy: Any = None

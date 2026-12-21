@@ -304,14 +304,16 @@ def _collect_x_rtc(props: dict[str, list[tuple[dict[str, str], str]]]) -> dict[s
     # 既有 rtc_ics 用标准 CATEGORIES 属性落地分类；与 X-RTC-CATEGORIES 一并回收。
     categories = props.get("CATEGORIES")
     if categories:
-        extensions["x-rtc:categories"] = [ics.unescape_text(v) for _p, v in categories]
+        extensions["x-rtc:categories"] = [
+            item for _p, value in categories for item in ics.split_text_list(value)
+        ]
 
     for prop, raw in props.items():
         if not prop.startswith("X-RTC-") or prop in (_EXTENSIONS_PROP, _UNKNOWN_PROP):
             continue
         key = _X_RTC_TO_KEY.get(prop, prop[len("X-RTC-") :].lower())
         if key in ("aliases", "categories"):
-            extensions[f"x-rtc:{key}"] = [ics.unescape_text(v) for _p, v in raw]
+            extensions[f"x-rtc:{key}"] = [item for _p, value in raw for item in ics.split_text_list(value)]
         elif key == "reminderPolicy":
             try:
                 extensions["x-rtc:reminderPolicy"] = json.loads(ics.unescape_text(raw[0][1]))
