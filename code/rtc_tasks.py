@@ -446,6 +446,45 @@ def delete_task(task_id: str) -> str:
     return "deleted"
 
 
+def prune_tasks(older_than_days: int, *, dry_run: bool = False) -> list[dict[str, Any]]:
+    """清理 N 天前的 done / skipped 任务（#249）；open 一律不动。返回将被/已被清理的行。"""
+    if older_than_days < 1:
+        raise core.Validation("--older-than 必须 ≥ 1（天）")
+    cutoff = resolve_today() - timedelta(days=older_than_days)
+    victims: list[dict[str, Any]] = []
+    for row in load_all():
+        if row["status"] not in (STATUS_DONE, STATUS_SKIPPED):
+            continue
+        stamp = str(row.get("done_ts") or row.get("updated_ts") or "")
+        try:
+            stamp_day = date.fromisoformat(stamp[:10])
+        except ValueError:
+            continue
+        if stamp_day < cutoff:
+            victims.append(row)
+    if dry_run or not victims:
+        return victims
+    con = _connect_write()
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        con.executemany("DELETE FROM tasks WHERE id = ?", [(r["id"],) for r in victims])
+        con.commit()
+    except Exception:
+        con.rollback()
+        raise
+    finally:
+        con.close()
+    _mirror_tasks()
+    _audit(
+        "tasks-prune",
+        "-",
+        {"tasks": [{"id": r["id"], "status": r["status"], "done_ts": r["done_ts"]} for r in victims]},
+        None,
+        reason=f"清理早于 {cutoff.isoformat()} 的 done/skipped（保留最近 {older_than_days} 天）",
+    )
+    return victims
+
+
 # ----------------------------------------------------------------- 每日固定
 
 
@@ -914,6 +953,20 @@ def run(args: argparse.Namespace) -> int:
             print(f"tasks: 已生成 {len(created)} 条每日固定项{suffix}", file=sys.stderr)
             return 0
 
+        if action == "prune":
+            older = getattr(args, "older_than", None)
+            if older is None:
+                print("tasks: prune 需要 --older-than N（天）", file=sys.stderr)
+                return 3
+            victims = prune_tasks(int(older), dry_run=args.dry_run)
+            if args.dry_run:
+                for row in victims:
+                    print(row["id"])
+                print(f"tasks: dry-run 将清理 {len(victims)} 条旧任务", file=sys.stderr)
+                return 0
+            print(f"tasks: 已清理 {len(victims)} 条超过 {older} 天的 done/skipped 任务", file=sys.stderr)
+            return 0
+
         if action == "migrate":
             mig = migrate(dry_run=args.dry_run)
             if args.dry_run:
@@ -949,7 +1002,19 @@ def register(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     st = sub.add_parser("tasks", help="任务清单：DB 为唯一真相，tasks.md 为导出视图")
     st.add_argument(
         "tasks_action",
-        choices=["list", "export", "show", "add", "done", "undo", "edit", "delete", "prep", "migrate"],
+        choices=[
+            "list",
+            "export",
+            "show",
+            "add",
+            "done",
+            "undo",
+            "edit",
+            "delete",
+            "prep",
+            "migrate",
+            "prune",
+        ],
         help="子动作",
     )
     st.add_argument("pos_id", nargs="?", default=None, help="任务 id（位置参数）")
@@ -963,6 +1028,9 @@ def register(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     st.add_argument("--daily", action="store_true", help="新增为每日固定模板（td-daily-slug）")
     st.add_argument("--date", help="prep：生成哪一天 YYYY-MM-DD（默认今天）")
     st.add_argument("--days", type=int, default=1, help="prep：从当天起预生成未来 N 天（默认 1；2 = 含明天）")
+    st.add_argument(
+        "--older-than", dest="older_than", type=int, help="prune：清理多少天前的 done/skipped（天，≥1）"
+    )
     st.add_argument("--now", help="覆盖当前时刻（ISO 8601，测试 / 回溯用；缺省取本机时钟）")
     st.add_argument("--dry-run", action="store_true", help="只预演，不落盘")
     st.add_argument("--json", action="store_true", help="list/show 输出 JSON")
