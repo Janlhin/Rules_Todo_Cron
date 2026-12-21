@@ -31,7 +31,7 @@ import sys
 import uuid
 from datetime import date, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import rtc_audit as audit
 import rtc_clock
@@ -869,7 +869,13 @@ def run(args: argparse.Namespace) -> int:
                     out.write_text(text, encoding="utf-8", newline="")
                     print(f"tasks: 已导出 VTODO ICS 到 {out}", file=sys.stderr)
                 else:
-                    sys.stdout.write(text)
+                    stream = cast(Any, sys.stdout)
+                    buf = getattr(stream, "buffer", None)
+                    if buf is not None:
+                        buf.write(text.encode("utf-8"))
+                        buf.flush()
+                    else:
+                        stream.write(text)
                 return 0
             export_markdown()
             print("tasks: tasks.md 已从 state/tasks.db 重新生成", file=sys.stderr)

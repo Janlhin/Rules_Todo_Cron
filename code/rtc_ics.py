@@ -951,7 +951,7 @@ def task_to_vtodo(row: dict[str, Any]) -> list[str]:
     lines = [
         "BEGIN:VTODO",
         f"UID:{row['id']}@rtc-kit",
-        f"SUMMARY:{ics_escape(row.get('title') or '')}",
+        f"SUMMARY:{escape_text(row.get('title') or '')}",
         f"DTSTAMP:{_vtodo_stamp(row.get('updated_ts'))}",
     ]
     status = row.get("status")
@@ -966,7 +966,7 @@ def task_to_vtodo(row: dict[str, Any]) -> list[str]:
     if row.get("due_date"):
         lines.append("DUE;VALUE=DATE:" + str(row["due_date"]).replace("-", ""))
     if row.get("category"):
-        lines.append(f"CATEGORIES:{ics_escape(row['category'])}")
+        lines.append(f"CATEGORIES:{escape_text(row['category'])}")
     if str(row.get("id", "")).startswith("td-daily-"):
         lines.append("RRULE:FREQ=DAILY")
     lines.append("END:VTODO")
