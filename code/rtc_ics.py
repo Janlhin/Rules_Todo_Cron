@@ -932,5 +932,62 @@ def load_all_events_with_snapshot(workspace: Path) -> tuple[list[dict[str, Any]]
     return events, snapshot
 
 
+# ---------------------------------------------------------------- 待办 VTODO 导出（#275）
+
+
+def _vtodo_stamp(iso: Any) -> str:
+    """RFC 5545 UTC 时间戳；解析失败退回当前 UTC（只影响 DTSTAMP）。"""
+    try:
+        dt = datetime.fromisoformat(str(iso))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return dt.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
+    except (ValueError, TypeError):
+        return datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+
+
+def task_to_vtodo(row: dict[str, Any]) -> list[str]:
+    """把一条待办行（state/tasks.db 口径）转成 VTODO 行（只读派生，#275）。"""
+    lines = [
+        "BEGIN:VTODO",
+        f"UID:{row['id']}@rtc-kit",
+        f"SUMMARY:{ics_escape(row.get('title') or '')}",
+        f"DTSTAMP:{_vtodo_stamp(row.get('updated_ts'))}",
+    ]
+    status = row.get("status")
+    if status == "done":
+        lines.append("STATUS:COMPLETED")
+        if row.get("done_ts"):
+            lines.append(f"COMPLETED:{_vtodo_stamp(row['done_ts'])}")
+    elif status == "skipped":
+        lines.append("STATUS:CANCELLED")
+    else:
+        lines.append("STATUS:NEEDS-ACTION")
+    if row.get("due_date"):
+        lines.append("DUE;VALUE=DATE:" + str(row["due_date"]).replace("-", ""))
+    if row.get("category"):
+        lines.append(f"CATEGORIES:{ics_escape(row['category'])}")
+    if str(row.get("id", "")).startswith("td-daily-"):
+        lines.append("RRULE:FREQ=DAILY")
+    lines.append("END:VTODO")
+    return lines
+
+
+def render_tasks_calendar(rows: list[dict[str, Any]]) -> str:
+    """把待办行渲染成完整 VCALENDAR（全 VTODO，CRLF、75 octet 折行、UTF-8 无 BOM）。"""
+    lines = [
+        "BEGIN:VCALENDAR",
+        "VERSION:2.0",
+        f"PRODID:{PRODID}",
+        "CALSCALE:GREGORIAN",
+        "METHOD:PUBLISH",
+    ]
+    for row in rows:
+        lines.extend(task_to_vtodo(row))
+    lines.append("END:VCALENDAR")
+    folded = [fold(x) for x in lines]
+    return "\r\n".join(folded) + "\r\n"
+
+
 if __name__ == "__main__":
     raise SystemExit(main())

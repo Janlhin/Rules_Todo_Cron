@@ -749,6 +749,24 @@ def export_markdown() -> Path:
     return md
 
 
+def render_vtodo_ics(rows: list[dict[str, Any]] | None = None) -> str:
+    """把任务清单渲染为 VTODO .ics（只读派生出口，#275）。
+
+    每日固定模板输出 RRULE:FREQ=DAILY；已有模板的当天实例不重复导出。
+    """
+    import rtc_ics
+
+    rows = rows if rows is not None else load_all()
+    templates = {r["id"].removeprefix(DAILY_PREFIX) for r in rows if r["id"].startswith(DAILY_PREFIX)}
+    picked: list[dict[str, Any]] = []
+    for row in rows:
+        match = re.fullmatch(r"td-\d{8}-daily-(.+)", row["id"])
+        if match and match.group(1) in templates:
+            continue
+        picked.append(row)
+    return rtc_ics.render_tasks_calendar(picked)
+
+
 def _remove_export_line(task_id: str) -> bool:
     """done 的增量导出：从现有 tasks.md 移除该任务行，不重读全表（#246）。
 
@@ -837,6 +855,22 @@ def run(args: argparse.Namespace) -> int:
             return 0
 
         if action == "export":
+            ics_target = getattr(args, "ics", None)
+            if ics_target is not None:
+                rows = load_all()
+                if not rows:
+                    print("tasks: 没有可导出的任务", file=sys.stderr)
+                    return 4
+                text = render_vtodo_ics(rows)
+                target = str(ics_target).strip()
+                if target:
+                    out = Path(target)
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    out.write_text(text, encoding="utf-8", newline="")
+                    print(f"tasks: 已导出 VTODO ICS 到 {out}", file=sys.stderr)
+                else:
+                    sys.stdout.write(text)
+                return 0
             export_markdown()
             print("tasks: tasks.md 已从 state/tasks.db 重新生成", file=sys.stderr)
             return 0
@@ -1034,6 +1068,14 @@ def register(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     st.add_argument("--now", help="覆盖当前时刻（ISO 8601，测试 / 回溯用；缺省取本机时钟）")
     st.add_argument("--dry-run", action="store_true", help="只预演，不落盘")
     st.add_argument("--json", action="store_true", help="list/show 输出 JSON")
+    st.add_argument(
+        "--ics",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="路径",
+        help="export：导出 VTODO .ics；给路径写文件，省略路径写 stdout",
+    )
     st.set_defaults(func=run)
 
 
