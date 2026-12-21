@@ -710,6 +710,42 @@ def export_markdown() -> Path:
     return md
 
 
+def _remove_export_line(task_id: str) -> bool:
+    """done 的增量导出：从现有 tasks.md 移除该任务行，不重读全表（#246）。
+
+    前提不满足（文件缺失 / Today 标题不是今天 / 找不到该行）返回 False，
+    调用方回退到全量 export_markdown，不静默留下过期视图。
+    """
+    md = tasks_md()
+    if not md.exists():
+        return False
+    try:
+        text = md.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    if f"## Today（{resolve_today().isoformat()}）" not in text:
+        return False
+    prefix = f"- [ ] {task_id} "
+    lines = text.splitlines(keepends=True)
+    idx = next((i for i, line in enumerate(lines) if line.startswith(prefix)), None)
+    if idx is None:
+        return False
+    del lines[idx]
+    sec_start = next(i for i in range(idx - 1, -1, -1) if lines[i].startswith("## "))
+    sec_end = next((i for i in range(sec_start + 1, len(lines)) if lines[i].startswith("## ")), len(lines))
+    if not any(line.startswith("- [") for line in lines[sec_start:sec_end]) and not any(
+        "（无）" in line for line in lines[sec_start:sec_end]
+    ):
+        last = max(i for i in range(sec_start, sec_end) if lines[i].strip())
+        lines.insert(last + 1, "（无）\n")
+    import os
+
+    tmp = md.with_name(md.name + ".tmp")
+    tmp.write_text("".join(lines), encoding="utf-8")
+    os.replace(tmp, md)
+    return True
+
+
 # ----------------------------------------------------------------- 摘要注入
 
 
@@ -794,7 +830,8 @@ def run(args: argparse.Namespace) -> int:
             if result == "not-found":
                 print(f"tasks: 找不到 {args.id}", file=sys.stderr)
                 return 4
-            export_markdown()
+            if result == "done" and not _remove_export_line(args.id):
+                export_markdown()
             print(
                 f"tasks: {args.id} 已完成" if result == "done" else f"tasks: {args.id} 已是完成态",
                 file=sys.stderr,

@@ -430,6 +430,28 @@ class TestExportView(TasksCase):
         self.cli("tasks", "export")
         self.assertEqual(len([r for r in self.rows() if r["id"] == "td-20261219-handedit"]), 1)
 
+    def test_done_removes_line_incrementally_and_marks_empty_section(self):
+        self.cli(
+            "tasks", "add", "--id", "td-today", "--title", "唯一今天", "--due", "2026-11-17", "--now", NOW
+        )
+        md_before = (self.ws / "tasks.md").read_text(encoding="utf-8")
+        self.assertIn("td-today", md_before)
+        rc, _, err = self.cli("tasks", "done", "td-today", "--now", NOW)
+        self.assertEqual(rc, 0, err)
+        md = (self.ws / "tasks.md").read_text(encoding="utf-8")
+        self.assertNotIn("td-today", md)
+        today_section = md.split("## Today（2026-11-17）")[1].split("## 遗留")[0]
+        self.assertIn("（无）", today_section)
+
+    def test_done_falls_back_when_tasks_md_missing(self):
+        self.cli("tasks", "add", "--id", "td-today", "--title", "今天", "--due", "2026-11-17", "--now", NOW)
+        (self.ws / "tasks.md").unlink()
+        rc, _, err = self.cli("tasks", "done", "td-today", "--now", NOW)
+        self.assertEqual(rc, 0, err)
+        md = (self.ws / "tasks.md").read_text(encoding="utf-8")
+        self.assertNotIn("td-today", md)
+        self.assertIn("## Today（2026-11-17）", md)
+
 
 class TestPrep(TasksCase):
     def test_prep_idempotent_same_day_new_instance_next_day(self):
