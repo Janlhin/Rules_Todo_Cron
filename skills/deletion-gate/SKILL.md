@@ -15,10 +15,10 @@ description: 删除前闸门。用户要求删文件、清目录、批量重命�
 
 | 路径 | 是什么 |
 |---|---|
-| `{{CODE_DIR}}/` | 执行核心：`rtc.py`、`rtc_once.py`、`rtc_plan.py`、`rtc_due.py`（`.bak-*` 是备份，算候选、不算残留） |
+| `{{CODE_DIR}}/` | 执行核心：全部入口脚本（`rtc*.py` 等模块；`.bak-*` 是备份，算候选、不算残留） |
 | `{{WORKSPACE_DIR}}/` | 工作区：`rules/`、`state/`（含 `tasks.db` 任务真相库）、`tasks.md` 导出视图、`AGENTS.md`、`TOOLS.md`、`errors.md` |
 | `{{STATE_DIR}}/` | 运行时状态：`alarms.json`、metrics 库、schedule 快照——**真相源，不在任何批量清理范围** |
-| 技能目录 | `alarm-clock`、`daily-task-manager`、`deletion-gate`（与代码同版本发布） |
+| 技能目录 | `skills/*/` 全部技能目录（与代码同版本发布） |
 
 硬规矩：
 
