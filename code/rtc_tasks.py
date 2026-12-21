@@ -155,13 +155,31 @@ def _validate_hhmm(value: str | None, field: str) -> str | None:
     return value
 
 
+_MAX_SLUG_LEN = 30
+_TASK_ID_RE = re.compile(r"^td-[a-z0-9]+(?:-[a-z0-9]+)*$")
+_ID_SLUG_RE = re.compile(r"^td-(?:(?:daily|\d{8}(?:-\d{4})?)-)?(.+)$")
+
+
 def _slugify(title: str) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
-    return slug[:24]
+    return slug[:_MAX_SLUG_LEN].strip("-")
 
 
 def _fallback_slug() -> str:
     return f"task-{uuid.uuid4().hex[:6]}"
+
+
+def _validate_task_id(task_id: str) -> str:
+    """校验任务 id：td- 前缀、小写字母/数字/单连字符、slug ≤30、禁中文（#256）。"""
+    if not _TASK_ID_RE.fullmatch(task_id):
+        raise core.Validation(
+            f"任务 id 不合规：{task_id!r}（要求 td- 开头，只允许小写字母、数字和单个连字符，禁中文）"
+        )
+    match = _ID_SLUG_RE.fullmatch(task_id)
+    slug = match.group(1) if match else task_id.removeprefix("td-")
+    if len(slug) > _MAX_SLUG_LEN:
+        raise core.Validation(f"任务 id 的 slug 超过 {_MAX_SLUG_LEN} 字符：{task_id!r}")
+    return task_id
 
 
 def _id_from_title(title: str, due: str | None, daily: bool) -> str:
@@ -230,7 +248,7 @@ def add_task(
     due_date = _validate_date(due_date, "截止")
     start_time = _validate_hhmm(start_time, "开始")
     end_time = _validate_hhmm(end_time, "结束")
-    task_id = (task_id or "").strip() or _id_from_title(title, due_date, daily)
+    task_id = _validate_task_id((task_id or "").strip() or _id_from_title(title, due_date, daily))
 
     con = _connect_write()
     try:
