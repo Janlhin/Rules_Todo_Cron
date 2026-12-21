@@ -235,18 +235,28 @@ def weekly_report(now: datetime) -> list[str] | None:
 
 
 def _paused_days(start: date, end: date) -> int:
-    """上周被 pause 盖住的天数。读不到就当没暂停——宁可少说一句，不编。"""
+    """上周被 pause 盖住的天数（pause 区间左闭右开：until 当天已恢复）。
+
+    读不到就当没暂停——宁可少说一句，不编。
+    """
     path = core.WORKSPACE / "state" / "paused.json"
     try:
         p = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return 0
-    try:
-        f, t = date.fromisoformat(p["from"]), date.fromisoformat(p["to"])
-    except (KeyError, ValueError, TypeError):
+    if not isinstance(p, dict):
         return 0
-    lo, hi = max(f, start), min(t, end)
-    return (hi - lo).days + 1 if lo <= hi else 0
+    raw_from = p.get("from")
+    until_raw = p.get("until") or p.get("to")
+    if not isinstance(raw_from, str) or not isinstance(until_raw, str):
+        return 0
+    try:
+        f, t = date.fromisoformat(raw_from), date.fromisoformat(until_raw)
+    except ValueError:
+        return 0
+    lo = max(f, start)
+    hi_exclusive = min(t, end + timedelta(days=1))
+    return max(0, (hi_exclusive - lo).days)
 
 
 def cmd_metrics(args: argparse.Namespace) -> int:
