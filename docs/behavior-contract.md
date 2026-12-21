@@ -417,6 +417,7 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 
 - **真相在库**：任务身份、标题、日期、时刻、分类、状态、完成时间全部落在 SQLite 表 `tasks`（沿用宿主既有字段与约束）；`tasks.md` 由代码每次写库后从库重新生成，人可读、**不要手改**——手改不回写库，下次导出即被覆盖。
 - **状态枚举**：`open` / `done` / `skipped`。`done` 写 `done_ts`；`undo` 恢复 `open` 并清 `done_ts`。`done` / `skipped` 保留在库，不进导出视图。
+- **完成时间（#294）**：定时定点待办（`due_date` + 约定时刻，`start_time` 优先、缺省取 `end_time`）调 `done` 且不传 `--at` 时，若约定时刻已到，`done_ts` 记该约定时刻（工作区时区）；约定时刻未到或没有约定时刻则记当前时刻。`done --at <时间>` 接受 `HH:MM`（补当天）、`YYYY-MM-DD HH:MM` 与 ISO 8601，不能晚于当前时刻；已 `done` 任务带 `--at` 可更正 `done_ts`，不带 `--at` 重复 `done` 保持幂等。`edit --status done` 首次转完成沿用同一默认口径；`updated_ts` 始终记实际修改时刻。
 - **放置（B 方案）**：模板只写在每日固定区；日切由 `rtc tasks prep`（兼容旧名 `tasks-prep`）生成为当天实例，**计入 Today 的 12 条建议上限**，超了只告警不截断。
 - **身份**：模板 `td-daily-<slug>` 跨日稳定；当天实例 `td-YYYYMMDD-daily-<slug>`。模板不带日期、不直接执行；`contract/task.schema.json` 的任务 ID 正则同时接受两种形态。
 - **同日重试幂等**：`prep` 在库里查实例 ID；已存在（含当天已勾完归档）就不再生成。`done` / `skipped` 的模板视为对模板本身的处置，不生成当天实例。
