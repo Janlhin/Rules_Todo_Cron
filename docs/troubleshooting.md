@@ -344,7 +344,7 @@ D:\RTC-Backup\Hermes_RTC_Backup\     # Git 主账本（根目录每天 commit）
 | `state/.backup-last.json`、`state/.remote-sync-last.json` | 只是「这次跑没跑过」的记账，不是档案；恢复后显示「尚未备份」是正常的 |
 | `state/backups/routines.<时间>.json` 这类手抄副本 | 只收程序自己写的三类：`routines.program-last.json`、`routines.handedit-*`、`routines.corrupt-*`。否则归档里会出现两份 routines，没人分得清哪份是真的 |
 | `state/backups/_model-made/` | 模型或人手动 `cp` 的东西统一隔离在这，永不归档 |
-| `state/archive/` | 一次性归档（如模型写的 issues 快照），不进每日备份 |
+| `state/archive/` | 一次性归档（如模型写的 issues 快照、轮转压缩后的 `audit-*.jsonl.gz`），不进每日备份 |
 
 **多久一次、留几份**：Git 每天提交一次（同一天重复跑只补真实变化）；完整 zip 默认每
 7 天一份，每个盘留最近 14 份（issue #183 ⑤）。单份大小随 `history.db` / `audit.jsonl` 增长，不再是固定几十 KB。
