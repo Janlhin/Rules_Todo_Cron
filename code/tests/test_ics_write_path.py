@@ -40,6 +40,8 @@ import rtc_core as core  # noqa: E402
 import rtc_events as events  # noqa: E402
 import rtc_ics as ics  # noqa: E402
 import rtc_ics_sync as sync  # noqa: E402
+import rtc_jscalendar_migrate as jsc_migrate  # noqa: E402
+import rtc_jscalendar_store as store  # noqa: E402
 import rtc_migrate as migrate  # noqa: E402
 
 RTC = REPO / "code" / "rtc.py"
@@ -468,6 +470,106 @@ class TestWindowDoubleWrite(_WorkspaceCase):
         self.assertEqual(rc, 0, err)
         stored = next(e for e in self.ics_events() if e["uid"] == old["uid"])
         self.assertEqual(stored["status"], "cancelled")
+
+
+class TestMigratedWindowWrites(_WorkspaceCase):
+    """#248：窗口写入不能用旧 ICS 覆盖迁移后的日历。"""
+
+    def test_add_window_preserves_calendar_only_events(self):
+        self.write_routine()
+        migrate.apply_migration_to_ics(self.ws, self.ws / "_bak")
+        old_uid = self.ics_events()[0]["uid"]
+        jsc_migrate.apply_migration(self.ws)
+        rc, _, err = self.cli("set-time", "--window", "wake", "--start", "08:05", "--end", "08:30")
+        self.assertEqual(rc, 0, err)
+        calendar = self.ws / "calendar"
+        before = {p.name: p.read_bytes() for p in calendar.glob("*.ics")}
+
+        for title, extra in [("看牙", []), ("周会", ["--rrule", "FREQ=WEEKLY"])]:
+            rc, _, err = self.cli(
+                "create", "--title", title, "--start", START, "--end", END, "--now", NOW, *extra
+            )
+            self.assertEqual(rc, 0, err)
+        env = store.load_store(self.ws)
+        created = [e for e in store.all_events(env) if e["uid"] != old_uid]
+        self.assertEqual(len(created), 2)
+        created[0]["x-rtc:note"] = "保留原始扩展"
+        store.save_store(self.ws, env)
+
+        rc, _, err = self.cli(
+            "add-window",
+            "--id",
+            "once",
+            "--label",
+            "提醒",
+            "--start",
+            "10:00",
+            "--end",
+            "10:10",
+            "--interval",
+            "5",
+            "--oneoff",
+            "--date",
+            "2027-01-20",
+            "--ack",
+            "知道了",
+        )
+        self.assertEqual(rc, 0, err)
+        after = store.load_store(self.ws)
+        for event in created:
+            self.assertEqual(store.get_event(after, event["uid"]), event)
+        self.assertEqual(store.find_uid(after, "wake"), old_uid)
+        self.assertIsNotNone(store.find_uid(after, "once"))
+        self.assertEqual(len(store.all_events(after)), 4)
+        self.assertEqual(calindex.diff_with_source(self.ws), [])
+        self.assertEqual({p.name: p.read_bytes() for p in calendar.glob("*.ics")}, before)
+
+    def test_window_update_without_legacy_files_keeps_uid(self):
+        self.write_routine()
+        jsc_migrate.apply_migration(self.ws)
+        rc, _, err, uid = self.create_once()
+        self.assertEqual(rc, 0, err)
+        wake_uids = []
+        for start in ("08:05", "08:10"):
+            rc, _, err = self.cli("set-time", "--window", "wake", "--start", start, "--end", "08:30")
+            self.assertEqual(rc, 0, err)
+            env = store.load_store(self.ws)
+            self.assertEqual(len(store.all_events(env)), 2)
+            self.assertIsNotNone(store.get_event(env, uid))
+            wake_uid = store.find_uid(env, "wake")
+            self.assertIsNotNone(wake_uid)
+            wake_uids.append(wake_uid)
+            self.assertIn(start, store.get_event(env, wake_uid)["start"])
+        self.assertEqual(wake_uids[0], wake_uids[1])
+        self.assertFalse((self.ws / "calendar").exists())
+
+    def test_invalid_calendar_cannot_be_replaced_by_partial_view(self):
+        self.write_routine()
+        jsc_migrate.apply_migration(self.ws)
+        path = store.store_path(self.ws)
+        path.write_bytes(b'{"events":[{"uid":"missing-start"}]}')
+        before = path.read_bytes()
+        with self.assertRaises(ics.IcsError):
+            sync.sync_routine_windows_to_ics(self.ws)
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_failed_projection_keeps_previous_event(self):
+        self.write_routine()
+        jsc_migrate.apply_migration(self.ws)
+        sync.sync_routine_windows_to_ics(self.ws)
+        before = store.load_store(self.ws)
+        routine = _fixture_routine()
+        routine["timezone"] = "America/New_York"
+        routine["alarmWindows"][0].update(
+            oneOff=True, validFrom="2027-11-07", validUntil="2027-11-07", start="01:30", end="01:40"
+        )
+        self.write_routine(routine)
+        with mock.patch("sys.stderr") as err:
+            sync.sync_routine_windows_to_ics(self.ws)
+        err.write.assert_called()
+        after = store.load_store(self.ws)
+        self.assertEqual(after["events"], before["events"])
+        self.assertEqual(after["aliases"], before["aliases"])
 
 
 class TestCalindexConsistency(_WorkspaceCase):
