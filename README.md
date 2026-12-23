@@ -230,6 +230,7 @@ $env:PYTHON = "C:\path\to\venv\Scripts\python.exe"
 - 变更审计在 `state/audit.jsonl`：只追加、不可变的事件流，记录谁在哪个子命令把哪个窗口从旧值改成新值；用于事后追溯与按时点回放重建，账本仍以 `alarms.json` / `routines.json` 为准。当前文件超过 8 MiB（`RTC_AUDIT_MAX_BYTES` 可覆盖）时自动 gzip 轮转到 `state/archive/audit-*.jsonl.gz`，读取与回放自动串上旧分片。
 - 时基回读留痕在 `state/time-read.jsonl`：每次 `rtc.py now` 追加一条 `rtc_now` 记录；非 rtc_now 的时间事实（含沿用上下文时间的违规 `context_inferred`）走 `rtc.py time-read` 登记，`rtc.py status` 统计当日违规次数（issue #208）。
 - 每轮注入块 `rtc.py status --context`：除权威时间外，块内带今日概况、欠账、下一档、最近投递回执、恢复状态与权威口径；只读、fail-open，账本/作息损坏仍输出时间与告警。涉及 RTC/提醒/日程/今天安排以本轮注入或现跑命令为准，RTC 易变状态不得写入长期记忆（#94）。
+- 只读一屏全检查 `rtc.py checkup [--json]`：聚合时间源/时区、今日窗口与漏响、投递回执、备份状态、SQLite 数据库健康（`history.db` / `tasks.db` / `metrics.db` 的 quick_check），一次输出全部关注项，不写任何文件。
 - 每日档案 `state/schedule/*.json` 永久保留；`rtc-plan` 每天把当前档案提交进本地私有 Git 仓库（根目录 live tree，commit 只记真实变化），完整 zip 默认每 7 天打一份冷备到**其他本地盘**的 `RTC-Backup`（目标盘和间隔由 `rules/backup.json` 指定）。恢复办法见 `docs/troubleshooting.md` §7 / §8。
 - 上游 `snarktank/clawchief` 没有附带许可证；本仓库不分发其任何原文，详见 `docs/attribution.md`。
 

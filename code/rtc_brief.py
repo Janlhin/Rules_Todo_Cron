@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import json
 import os
+import sqlite3
 import sys
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
@@ -948,6 +949,183 @@ def cmd_status(args: argparse.Namespace) -> int:
         print(line)
     for r in rows:
         print(f"  {r['label']:<8} {r['window']}  {r['state']:<8} {r['fireCount']}/{r['expectFires']}")
+    return 0
+
+
+_CHECKUP_DBS = ("history.db", "tasks.db", "metrics.db")
+
+
+def _db_health() -> list[dict[str, Any]]:
+    """数据库健康（只读）：存在性、大小与 SQLite quick_check。"""
+    out: list[dict[str, Any]] = []
+    for name in _CHECKUP_DBS:
+        p = core.WORKSPACE / "state" / name
+        if not p.exists():
+            out.append({"name": name, "status": "absent", "size_bytes": 0, "detail": "尚未创建"})
+            continue
+        try:
+            size = p.stat().st_size
+        except OSError as e:
+            out.append({"name": name, "status": "error", "size_bytes": 0, "detail": str(e)})
+            continue
+        try:
+            uri = p.resolve().as_uri() + "?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=1)
+            try:
+                row = conn.execute("PRAGMA quick_check").fetchone()
+            finally:
+                conn.close()
+            ok = bool(row) and str(row[0]).lower() == "ok"
+            out.append(
+                {
+                    "name": name,
+                    "status": "ok" if ok else "corrupt",
+                    "size_bytes": size,
+                    "detail": "ok" if ok else str(row[0] if row else "unknown"),
+                }
+            )
+        except sqlite3.Error as e:
+            out.append({"name": name, "status": "error", "size_bytes": size, "detail": str(e)})
+    return out
+
+
+def _fmt_bytes(n: int) -> str:
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024:.1f} KB"
+    return f"{n / (1024 * 1024):.1f} MB"
+
+
+def _checkup_payload(now_override: str | None) -> tuple[dict[str, Any], list[str]]:
+    routine, _tz, now, warnings = core.effective_now(now_override)
+    clock_info = _clock_info()
+    badge = core.zone_badge(routine, now)
+    violations_today = timeread.violation_count_today(now)
+    state: dict[str, Any] | None
+    try:
+        state = core.load_state()
+    except (core.Validation, OSError, ValueError, TypeError) as e:
+        state = None
+        warnings.append(core.ledger_unavailable_warning(e))
+
+    day = now.date().isoformat()
+    rows: list[dict[str, Any]] = []
+    counts: dict[str, int] = {}
+    missed: list[dict[str, Any]] = []
+    missing: list[str] = []
+    stuck_ids: list[str] = []
+    ledger_stale = False
+    if state:
+        for w in state.get("windows", []):
+            st = str(w.get("state") or "unknown")
+            counts[st] = counts.get(st, 0) + 1
+            start_s, end_s = _clock_pair(w)
+            item = {
+                "id": w.get("id"),
+                "label": w.get("label"),
+                "state": st,
+                "window": f"{start_s or '?'}-{end_s or '?'}",
+                "fireCount": w.get("fireCount", 0),
+                "expectFires": w.get("expectFires", 0),
+            }
+            rows.append(item)
+            if st in {"missed", "never_fired"}:
+                missed.append(item)
+        ledger_stale = str(state.get("planDate") or "") != day
+        paused = core.load_pause()
+        if not core.pause_covers(paused, now.date()):
+            expected = core.expected_today_ids(routine, now)
+            if expected is not None:
+                missing = sorted(expected - {w.get("id") for w in state.get("windows", [])})
+        stuck_ids = [it["window"] for it in core.pending_intents(state, day)]
+    else:
+        paused = None
+
+    delivery = core.delivery_summary(day)
+    backup = _backup_status()
+    dbs = _db_health()
+    if ledger_stale and state:
+        warnings.append(f"账本是 {state.get('planDate')} 的、不是今天 {day}——今天不会响；先跑一次 plan")
+    if missing:
+        warnings.append(f"时刻表有 {'、'.join(missing)} 但账本里没有——这些提醒今天不会响")
+    if stuck_ids:
+        warnings.append(f"未落地的意图：{len(stuck_ids)}（{'、'.join(stuck_ids)}）")
+    if delivery["failed"]:
+        warnings.append(f"今日投递失败 {delivery['failed']} 条")
+    bad_dbs = [d for d in dbs if d["status"] not in {"ok", "absent"}]
+    if bad_dbs:
+        warnings.append("数据库异常：" + "、".join(str(d["name"]) for d in bad_dbs))
+
+    payload = {
+        "date": day,
+        "time": {
+            "now": now.isoformat(),
+            "timezone": core.zone_label(routine),
+            "timezone_badge": badge,
+            "tzdata": core.tzdata_version(),
+            "clock": clock_info,
+            "time_read_violations_today": violations_today,
+        },
+        "windows": {
+            "planDate": state.get("planDate") if state else None,
+            "counts": counts,
+            "items": rows,
+            "missing_ids": missing,
+            "pending_intent_ids": stuck_ids,
+            "paused": paused,
+        },
+        "missed": missed,
+        "delivery": delivery,
+        "backup": backup,
+        "databases": dbs,
+        "warnings": warnings,
+    }
+    return payload, warnings
+
+
+def cmd_checkup(args: argparse.Namespace) -> int:
+    """只读一屏全检查：时间源 / 今日窗口 / 漏响 / 回执 / 备份 / 数据库健康。"""
+    payload, warnings = _checkup_payload(getattr(args, "now", None))
+    if getattr(args, "json", False):
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+    t = payload["time"]
+    print(f"RTC 全检查  {payload['date']}  {str(t['now'])[11:16]}  {t['timezone_badge']}")
+    print(f"  时间源  {_clock_line(t['clock'])} · 时基违规 {t['time_read_violations_today']} 次")
+    w = payload["windows"]
+    if not w["planDate"]:
+        print("  今日窗口  尚无计划（先跑 python rtc.py plan）")
+    else:
+        c = w["counts"]
+        parts = [f"{k} {v}" for k, v in sorted(c.items())]
+        print(f"  今日窗口  {sum(c.values())} 个：{' · '.join(parts)}")
+    if payload["missed"]:
+        shown = "、".join(
+            f"{m['window']} {m['label'] or m['id']}（{m['state']}）" for m in payload["missed"][:5]
+        )
+        tail = f" 等 {len(payload['missed'])} 条" if len(payload["missed"]) > 5 else ""
+        print(f"  漏响  {shown}{tail}")
+    else:
+        print("  漏响  无")
+    d = payload["delivery"]
+    line = f"  回执  今日 {d['total']} 条：成功 {d['ok']} · 失败 {d['failed']}"
+    if d["failed"]:
+        first = d["failures"][0]
+        line += f"（{str(first['at'])[11:16]} {first['window']}：{first['error'] or '没说原因'}）"
+    print(line)
+    print(_backup_line(payload["backup"]))
+    db_parts = []
+    for db in payload["databases"]:
+        if db["status"] == "absent":
+            db_parts.append(f"{db['name']} 未创建")
+        elif db["status"] == "ok":
+            db_parts.append(f"{db['name']} ok ({_fmt_bytes(int(db['size_bytes']))})")
+        else:
+            db_parts.append(f"{db['name']} {db['status']}：{db['detail']}")
+    print(f"  数据库  {' · '.join(db_parts)}")
+    for msg in warnings:
+        print(f"  ⚠ {msg}")
     return 0
 
 
