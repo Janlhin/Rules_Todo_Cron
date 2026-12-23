@@ -170,8 +170,9 @@ def _expand_event(ev: dict[str, Any], scope: Scope, errors: list[str]) -> list[d
         text = ev.get("rrule")
         if not text:
             return []
-        wfrom, wto = _scope_window(start_dt, scope)
         try:
+            start_dt = events.recurrence_start(start_dt, ev.get("tzid"))
+            wfrom, wto = _scope_window(start_dt, scope)
             parsed = rrule.parse_rrule(str(text))
             occs = rrule.expand_occurrences(start_dt, parsed, wfrom, wto)
         except (rrule.RruleError, ValueError, TypeError, KeyError) as e:

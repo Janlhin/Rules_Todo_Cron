@@ -183,6 +183,47 @@ class TestCalendarRecurrence(OccurrenceCase):
         self.assertEqual(self.event_windows(), [])
 
 
+class TestSeriesZone(OccurrenceCase):
+    def setUp(self):
+        super().setUp()
+        self.write_routine(base_routine(timezone="America/New_York", tzOffset=None))
+
+    def check_weekly(self):
+        rc, _, err = self.cli(
+            "create",
+            "--uid",
+            U1,
+            "--title",
+            "weekly",
+            "--start",
+            "2028-03-05T09:00:00-05:00",
+            "--end",
+            "2028-03-05T09:15:00-05:00",
+            "--rrule",
+            "FREQ=WEEKLY",
+            now="2028-03-01T06:00:00-05:00",
+        )
+        self.assertEqual(rc, 0, err)
+        expected = "2028-03-12T09:00:00-04:00"
+        rc, out, err = self.cli("list", "--date", "2028-03-12", "--json")
+        self.assertEqual(rc, 0, err)
+        listed = [item["start"] for item in json.loads(out)["items"] if item.get("uid") == U1]
+        self.plan("2028-03-12T06:00:00-04:00")
+        self.assertEqual((listed, [w["start"] for w in self.event_windows()]), ([expected], [expected]))
+        rc, out, err = self.cli("due", now=expected)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("weekly", out)
+
+    def test_legacy_weekly(self):
+        self.check_weekly()
+
+    def test_migrated_weekly(self):
+        import rtc_jscalendar_migrate as migrate
+
+        migrate.apply_migration(self.ws, dry_run=False)
+        self.check_weekly()
+
+
 class TestWeeklySchedule(OccurrenceCase):
     """每周事件跨 3 天各响一次；重复 tick 不重响；ack 只确认当次。"""
 

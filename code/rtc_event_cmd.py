@@ -305,6 +305,11 @@ def cmd_event_create(args: argparse.Namespace) -> int:
         "updatedAt": stamp,
     }
 
+    # ISO 偏移只描述首个瞬时；本地周期事件还要保存时刻表的 IANA 时区。
+    zone_key = getattr(tz, "key", None)
+    if rrule and zone_key and start.utcoffset() == start.astimezone(tz).utcoffset():
+        event["tzid"] = zone_key
+
     candidate = deepcopy(envelope)
     events.upsert_event(candidate, event)
     _validate_envelope(candidate)
