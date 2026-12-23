@@ -5279,6 +5279,7 @@ _NOW_READ_ONLY_CMDS = frozenset(
         "export",
         "delivery",
         "brief",
+        "checkup",
         "time-read",
     }
 )
@@ -5669,6 +5670,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     ss.add_argument("--now", help="按指定时刻作答（测试与回溯用；缺省取本机时钟）")
     ss.set_defaults(func=brief.cmd_status)
+
+    schk = sub.add_parser("checkup", help="只读一屏全检查（时间源 / 今日窗口 / 漏响 / 回执 / 备份 / 数据库）")
+    schk.add_argument("--now", help="按指定时刻检查（只读，测试用）")
+    schk.add_argument("--json", action="store_true")
+    schk.set_defaults(func=brief.cmd_checkup)
 
     sno = sub.add_parser("now", help="现在几点 / 今天几号 / 什么时区（回答「今天」只能信这里）")
     sno.add_argument("--now", help="覆盖当前时刻（ISO 8601，测试用）")
