@@ -19,6 +19,7 @@
   python rtc.py --workspace <dir> complete --window <ID> [--text TXT]
   python rtc.py --workspace <dir> disable  --window <ID>
   python rtc.py --workspace <dir> enable   --window <ID>
+  python rtc.py --workspace <dir> remove-window --window <ID>
   python rtc.py --workspace <dir> add-window --id ID --label TXT
       --start HH:MM --end HH:MM [--interval N] [--repeat N] [--ack TXT ...] [--format T]
       [--expect-fires N] [--valid-from YYYY-MM-DD] [--valid-until YYYY-MM-DD]
