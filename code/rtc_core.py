@@ -2266,6 +2266,79 @@ def delivery_summary(day: str) -> dict[str, Any]:
     }
 
 
+def _minutes_since(value: Any, now: datetime) -> float | None:
+    try:
+        dt = datetime.fromisoformat(str(value or ""))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=now.tzinfo or UTC)
+    return (now - dt).total_seconds() / 60
+
+
+# issue #250：异常超过 30 分钟未处理 → 在 status / brief 注入块里升级为持续提醒。
+ESCALATION_AFTER_MIN = 30
+
+
+def escalation_notices(
+    state: dict[str, Any] | None, now: datetime, *, include_heartbeat: bool = True
+) -> list[str]:
+    """持续未处理的异常 → 告警升级行（只读，status / brief 每轮持续提醒）。
+
+    覆盖：今日 ``missed`` 超过 30 分钟仍未被确认；今日投递失败超过 30 分钟；
+    心跳停摆超过 ``HEARTBEAT_STALE_MIN``。异常消失后下一次输出自动恢复静默。
+    """
+    notes: list[str] = []
+    if state:
+        missed = []
+        for w in state.get("windows", []) or []:
+            if not isinstance(w, dict) or str(w.get("state") or "") != "missed":
+                continue
+            stamp = w.get("missedAt") or w.get("end")
+            if str(stamp or "")[:10] != now.date().isoformat():
+                continue
+            age = _minutes_since(stamp, now)
+            if age is not None and age >= ESCALATION_AFTER_MIN:
+                missed.append(w)
+        if missed:
+            shown = "、".join(
+                f"{w.get('label') or w.get('id')}（{str(w.get('start') or '')[11:16] or '?'}）"
+                for w in missed[:5]
+            )
+            more = "" if len(missed) <= 5 else f"，等 {len(missed)} 条"
+            notes.append(
+                f"🔔 告警升级：今日 {len(missed)} 条提醒漏响超过 {ESCALATION_AFTER_MIN} 分钟未确认："
+                f"{shown}{more}；回复确认可止损"
+            )
+
+    day = now.date().isoformat()
+    try:
+        delivery = delivery_summary(day)
+    except (OSError, UnicodeError, ValueError, Validation):
+        delivery = None
+    if delivery and delivery.get("failed"):
+        stale_fails = []
+        for f in delivery.get("failures", []):
+            age = _minutes_since(f.get("at"), now)
+            if age is not None and age >= ESCALATION_AFTER_MIN:
+                stale_fails.append(f)
+        if stale_fails:
+            first = stale_fails[0]
+            notes.append(
+                f"🔔 告警升级：今日投递失败 {len(stale_fails)} 条超过 {ESCALATION_AFTER_MIN} 分钟未处理"
+                f"（最近：{first.get('window')} → {first.get('target')}：{first.get('error') or '没说原因'}）"
+            )
+
+    hb = read_heartbeat() if include_heartbeat else None
+    if hb is not None:
+        age = (now - hb).total_seconds() / 60
+        if age > HEARTBEAT_STALE_MIN:
+            notes.append(
+                f"🔔 告警升级：调度器最近一次成功判定在 {age / 60:.1f} 小时前，停摆期间的窗口可能没响"
+            )
+    return notes
+
+
 def cmd_delivery(args: argparse.Namespace) -> int:
     # 先判「有没有回执」再换算今天：没回执是退出 4，与时刻表读不读得出来无关。
     if not delivery_log().exists():
