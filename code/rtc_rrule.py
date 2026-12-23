@@ -37,6 +37,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta, tzinfo
 from typing import Literal, NoReturn
+from zoneinfo import ZoneInfo
 
 __all__ = ["RruleError", "ExpansionLimit", "ByDay", "Rrule", "parse_rrule", "expand_occurrences"]
 
@@ -495,7 +496,8 @@ def expand_occurrences(
     first_year = dtstart.year
     result: list[datetime] = []
 
-    for produced, candidate in enumerate(_iter_dates(dtstart, rrule), start=1):
+    produced = 0
+    for scanned, candidate in enumerate(_iter_dates(dtstart, rrule), start=1):
         if candidate.year > first_year + MAX_SCAN_YEARS:
             raise ExpansionLimit(
                 f"RRULE 扫描跨度超过 {MAX_SCAN_YEARS} 年仍未结束，已停止以防死循环；"
@@ -505,14 +507,18 @@ def expand_occurrences(
 
         if until is not None and occ > until:
             break
-        if produced > MAX_OCCURRENCES:
+        if scanned > MAX_OCCURRENCES:
             raise ExpansionLimit(f"展开条数超过 {MAX_OCCURRENCES} 条硬上限，已停止；请补 COUNT / UNTIL。")
 
+        if query_upper is not None and occ >= query_upper:
+            break
+        # RFC 5545 §3.3.10：春切空档的墙钟不存在，不生成实例，也不占用 COUNT。
+        if isinstance(tz, ZoneInfo) and occ.astimezone(UTC).astimezone(tz) != occ:
+            continue
+        produced += 1
         if in_window(occ):
             result.append(occ)
         if rrule.count is not None and produced >= rrule.count:
-            break
-        if query_upper is not None and occ >= query_upper:
             break
 
     return result

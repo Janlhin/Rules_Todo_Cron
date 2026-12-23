@@ -43,6 +43,7 @@ __all__ = [
     "new_uid",
     "compose_local_iso",
     "resolve_tz",
+    "recurrence_start",
     "rrule_for_window",
     "map_window",
     "empty_envelope",
@@ -115,6 +116,12 @@ def _load_zone(tzid: str | None) -> ZoneInfo | None:
         return ZoneInfo(tzid)
     except (ZoneInfoNotFoundError, ValueError):
         return None
+
+
+def recurrence_start(start: datetime, tzid: str | None) -> datetime:
+    """按事件时区展开，保留首个瞬时；旧账本缺少时区时继续沿用原偏移。"""
+    zone = _load_zone(tzid)
+    return start.astimezone(zone) if zone else start
 
 
 def resolve_tz(routine: dict[str, Any] | None) -> tzinfo:
