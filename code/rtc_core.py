@@ -5159,6 +5159,80 @@ def cmd_disable(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_remove_window(args: argparse.Namespace) -> int:
+    """从时刻表彻底删除一个窗口；当天尚未响过的账本条目一并移除。
+
+    与 ``disable`` 的区别：disable 只是停用，定义仍留在 routines.json 里；
+    remove-window 把定义删掉，适合「建错了、以后也不要」。若当天这一次已经
+    响过或有终态记录（acked / delivered / missed / never_fired / ringing），
+    则只删定义、保留账本里的历史，不抹掉已经发生的事实。
+    """
+    digest = file_digest(ROUTINE)
+    routine = load_routine()
+    tz = resolve_tz(routine)
+    now = parse_iso(args.now, tz) if args.now else now_for(routine)
+
+    w = _find_window(routine, args.window)
+    if w is None:
+        print(f"remove-window: 时刻表里没有窗口 {args.window}", file=sys.stderr)
+        return 4
+    prior_w = deepcopy(w)
+    prior_routine = deepcopy(routine)
+    routine["alarmWindows"] = [x for x in routine.get("alarmWindows", []) or [] if x.get("id") != args.window]
+
+    state = load_state()
+    hit = None
+    prior_hit = None
+    if state is not None:
+        hit = next((x for x in state.get("windows", []) if x.get("id") == args.window), None)
+        prior_hit = deepcopy(hit) if hit is not None else None
+    historical = bool(
+        hit is not None
+        and (
+            hit.get("state") in {"acked", "delivered", "missed", "never_fired", "ringing"}
+            or int(hit.get("fireCount") or 0) > 0
+        )
+    )
+
+    dropped_from_ledger = False
+    if hit is not None and not historical:
+        assert state is not None
+        rev = int(state["rev"])
+        state["windows"] = [x for x in state.get("windows", []) if x.get("id") != args.window]
+        state["rev"] = rev + 1
+        rc = _commit_routine_then_state(prior_routine, routine, digest, state, rev, label="remove-window")
+        if rc is not None:
+            return rc
+        dropped_from_ledger = True
+    else:
+        try:
+            _write_routine(routine, digest)
+        except Conflict as e:
+            print(f"remove-window: 时刻表已被改动（{e}），未写入", file=sys.stderr)
+            return 2
+
+    audit.record(
+        "remove-window",
+        args.window,
+        actor=audit.ACTOR_USER,
+        source="remove-window",
+        old={"window": prior_w, "state": prior_hit},
+        new={"window": None, "state": None if dropped_from_ledger else prior_hit},
+        reason="删除窗口定义",
+        ts=now,
+    )
+    if historical:
+        print(
+            f"remove-window: {args.window} 已从时刻表删除；今天这次已有执行记录，账本保留历史",
+            file=sys.stderr,
+        )
+    elif dropped_from_ledger:
+        print(f"remove-window: {args.window} 已删除（时刻表与今日账本均已移除）", file=sys.stderr)
+    else:
+        print(f"remove-window: {args.window} 已删除", file=sys.stderr)
+    return 0
+
+
 def cmd_enable(args: argparse.Namespace) -> int:
     """重新启用一个被停用的窗口。"""
     digest = file_digest(ROUTINE)
@@ -5254,6 +5328,7 @@ _ROUTINE_TRUTH_WRITERS = (
     cmd_add_window,
     cmd_disable,
     cmd_enable,
+    cmd_remove_window,
     cmd_postpone,
     cmd_cancel,
     cmd_complete,
@@ -5460,6 +5535,11 @@ def main(argv: list[str] | None = None) -> int:
     sen.add_argument("--window", required=True, help="窗口 id")
     sen.add_argument("--now")
     sen.set_defaults(func=cmd_enable)
+
+    srm = sub.add_parser("remove-window", help="彻底删除窗口定义；今日未响过的账本条目一并移除")
+    srm.add_argument("--window", required=True, help="窗口 id")
+    srm.add_argument("--now")
+    srm.set_defaults(func=cmd_remove_window)
 
     sst = sub.add_parser("set-time")
     sst.add_argument("--window", required=True, help="窗口 id")

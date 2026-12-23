@@ -204,6 +204,7 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} cancel   --window <id>
 python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} complete --window <id> --text "<用户原话>"
 python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} disable  --window <id>
 python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} enable   --window <id>
+python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} remove-window --window <id>
 ```
 
 | 用户说 | 用哪条 | 回一句 |
@@ -212,6 +213,7 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} enable   --window <id>
 | 「这件事做完了」 | `complete` | `好，完成了，以后不提醒了。` |
 | 「以后都别提醒我了」 | `disable` | `好，以后不提醒了。` |
 | 「又想起来了」 | `enable` | `好，重新开起来了。` |
+| 「删掉这个建错的提醒」 | `remove-window` | `好，删掉了。` |
 
 区别：
 
@@ -219,6 +221,7 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} enable   --window <id>
   它没有「这件事」可取消。一次性 / 倒计时 / 有期限的安排则是彻底取消。
 - `complete` = 完成 + 永久停用。`ack` 只停今天。
 - `disable` 停用**一类**提醒；`enable` 可以撤销。
+- `remove-window` 彻底删除窗口定义（适合建错的窗口）；当天已经响过或有终态记录的账本条目保留历史。
 
 退出码：`0` 成功 · `3` 参数不合法 · `4` 没有这个窗口（或那天不存在这个窗口）。
 
@@ -226,7 +229,7 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} enable   --window <id>
 
 一次性窗口的「改期」= 改 `validFrom` / `validUntil`；窗口本身已经只存在于那一天。
 
-修改时刻表**只能由 `rtc.py` 的命令完成**（`set-time` / `add-window` / `postpone` / `disable` / `enable`）。`rules/routines.json` 是唯一可改的文件，**模型绝不手改**它，也不碰任何 `*.example` / `*.md` 模板。
+修改时刻表**只能由 `rtc.py` 的命令完成**（`set-time` / `add-window` / `remove-window` / `postpone` / `disable` / `enable`）。`rules/routines.json` 是唯一可改的文件，**模型绝不手改**它，也不碰任何 `*.example` / `*.md` 模板。
 但用户若明确要求过「改之前先问我」，那就照做：那是用户的边界，不是契约的规定。
 
 ## §3 一次性提醒

@@ -107,7 +107,7 @@ tick 之间，`now <= end` 精确比较**必然**失败，窗口永不投递并�
 | `plan` | 空 | 0（含冲突）/ 3（配置非法） | stderr 一行 + `state/conflicts.jsonl` |
 | `due` | 正文或空（**写冲突时为空**，唯一例外见 §5b 恢复归档已落盘的提示） | 0 / 3 | stderr + `state/conflicts.jsonl` |
 | `ack` | 空 | 0 / 2（重试耗尽）/ 3（外部回调参数不全、`--snooze` 非正整数或跨夜）/ 4（找不到窗口或日期不符） | stderr + `state/conflicts.jsonl` |
-| `check` / `cancel` / `postpone` / `complete` / `disable` / `enable` | 空 | 0 / 2 / 3 / 4 | stderr |
+| `check` / `cancel` / `postpone` / `complete` / `disable` / `enable` / `remove-window` | 空 | 0 / 2 / 3 / 4 | stderr |
 | `history` / `events` / `stats` / `status` | 正文 | 0 / 4 | stderr |
 
 **stdout 就是投递通道。** 非空 = 用户会收到一条消息；空 = 静默。所以：
@@ -246,13 +246,13 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 ## 5c. 审计日志契约（`state/audit.jsonl`）
 
 - **定位**：JSON Lines、一行一条、**只追加**的事件溯源流，用于事后追溯与按时点回放重建。它与 `state/history.db` 分工不同：history.db 是可删可重建的派生执行索引（参与统计聚合）；audit.jsonl 落盘后既有行**永不重写、永不删除、永不原地修改**。
-- **谁写**：任何一次让 `rules/routines.json` 或 `state/alarms.json` 内容发生变化的成功写操作，都必须落一条记录。覆盖：`add` / `edit` / `set-time` / `postpone` / `cancel` / `complete` / `disable` / `enable`（时刻表侧），`plan` 账本生成、`due-fire` / `due-missed`、`ack` / `snooze` / `check` / `cancel` / `cancel-undo` / `complete` / `disable`（账本侧），以及预排激活、恢复归档、自愈恢复底稿、过期一次性清理。纯文件搬运不记：备份、剪枝归档、快照导出、投递回执、指标库。
+- **谁写**：任何一次让 `rules/routines.json` 或 `state/alarms.json` 内容发生变化的成功写操作，都必须落一条记录。覆盖：`add` / `edit` / `set-time` / `postpone` / `cancel` / `complete` / `disable` / `enable` / `remove-window`（时刻表侧），`plan` 账本生成、`due-fire` / `due-missed`、`ack` / `snooze` / `check` / `cancel` / `cancel-undo` / `complete` / `disable`（账本侧），以及预排激活、恢复归档、自愈恢复底稿、过期一次性清理。纯文件搬运不记：备份、剪枝归档、快照导出、投递回执、指标库。
 - **字段**：
 
   | 字段 | 含义 |
   |---|---|
   | `ts` | ISO8601 带时区偏移的时间戳（沿用工作区 IANA 时区） |
-  | `action` | 动作名：`plan` / `due-fire` / `due-pre-remind` / `due-ladder` / `due-missed` / `ack` / `snooze` / `check` / `cancel` / `cancel-undo` / `complete` / `disable` / `enable` / `postpone` / `set-time` / `add` / `edit` / `prune-expired` / `recovery` / `restore-backup` |
+  | `action` | 动作名：`plan` / `due-fire` / `due-pre-remind` / `due-ladder` / `due-missed` / `ack` / `snooze` / `check` / `cancel` / `cancel-undo` / `complete` / `disable` / `enable` / `remove-window` / `postpone` / `set-time` / `add` / `edit` / `prune-expired` / `recovery` / `restore-backup` |
   | `target` | 逻辑作用对象：窗口 id；账本级事件用 `"-"`。**不记本机绝对路径** |
   | `actor` | `program`（cron / 程序自动写）/ `user`（交互命令直接调用）/ `model`（模型或外部适配器代操作，如 `ack --source external`） |
   | `source` | 哪个子命令（可带子路径，如 `postpone:state`、`due:promote`） |

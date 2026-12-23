@@ -289,6 +289,8 @@ def replay_routine(
         elif action in {"set-time", "postpone", "cancel", "complete", "disable", "enable"}:
             if wid in windows and isinstance(new, dict):
                 windows[wid].update(deepcopy(new))
+        elif action == "remove-window":
+            windows.pop(wid, None)
         elif action == "prune-expired" and isinstance(new, dict):
             for removed in new.get("removed") or []:
                 windows.pop(str(removed), None)

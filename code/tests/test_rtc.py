@@ -3110,6 +3110,61 @@ class TestAddWindow(RtcCase):
         self.assertTrue(w["disabled"], "禁用状态必须保留")
 
 
+class TestRemoveWindow(RtcCase):
+    """remove-window：彻底删除窗口定义，今日未响过的账本条目一并移除。"""
+
+    def setUp(self):
+        super().setUp()
+        r = base_routine()
+        r["alarmWindows"] = [
+            {
+                "id": "tea",
+                "label": "喝茶",
+                "start": "08:00",
+                "end": "08:25",
+                "intervalMin": 5,
+                "expectFires": 6,
+                "ackHints": ["好了"],
+            }
+        ]
+        self.write_routine(r)
+
+    def _routine(self):
+        return json.loads((self.ws / "rules" / "routines.json").read_text(encoding="utf-8"))
+
+    def test_removes_definition_and_pending_ledger_entry(self):
+        self.cli("plan", now="2026-11-13T06:00:00+08:00")
+        rc, out, err = self.cli("remove-window", "--window", "tea", now="2026-11-13T06:05:00+08:00")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out, "", "配置命令的 stdout 不该被投递出去")
+        self.assertFalse(any(w["id"] == "tea" for w in self._routine()["alarmWindows"]))
+        self.assertFalse(any(w.get("id") == "tea" for w in self.state().get("windows", [])))
+        self.assertIn("已删除", err)
+        self.assertEqual(rtc.audit_routine(self._routine()), [], "删除走正常印章，不留手改痕迹")
+
+    def test_missing_window_returns_4(self):
+        rc, _, err = self.cli("remove-window", "--window", "nope")
+        self.assertEqual(rc, 4, err)
+        self.assertIn("没有窗口", err)
+
+    def test_removes_cancelled_entry_from_ledger(self):
+        self.cli("plan", now="2026-11-13T06:00:00+08:00")
+        self.cli("cancel", "--window", "tea", now="2026-11-13T06:05:00+08:00")
+        rc, _, err = self.cli("remove-window", "--window", "tea", now="2026-11-13T06:10:00+08:00")
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(any(w.get("id") == "tea" for w in self.state().get("windows", [])))
+
+    def test_keeps_history_when_today_already_fired(self):
+        self.cli("plan", now="2026-11-13T06:00:00+08:00")
+        self.cli("due", now="2026-11-13T08:00:00+08:00")
+        self.assertEqual(self.window("tea")["fireCount"], 1)
+        rc, _, err = self.cli("remove-window", "--window", "tea", now="2026-11-13T08:01:00+08:00")
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(any(w["id"] == "tea" for w in self._routine()["alarmWindows"]))
+        self.assertEqual(self.window("tea")["fireCount"], 1, "已响过的账本历史不能被抹掉")
+        self.assertIn("保留历史", err)
+
+
 class TestAckGrace(RtcCase):
     """ack 宽限：当天刚过期的 missed 窗口也应能被确认（模型晚一点回『好了』也有效）。"""
 
