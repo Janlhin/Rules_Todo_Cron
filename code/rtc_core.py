@@ -3077,6 +3077,10 @@ def _due_eval(
             # 用户必须收到一条可投递的告警（每天一次，诊断细节在 stderr）。
             print(f"due: 今日计划生成失败：{e}", file=sys.stderr)
             rc = 3
+        except Conflict as e:
+            # 另一个写入者（多半是同时启动的 plan）刚写过账本：按 due 冲突口径静默退 0。
+            print(f"due: 跨日计划写入冲突（{e}），本次静默，下一 tick 重试", file=sys.stderr)
+            raise _DueConflict() from e
         if rc != 0:
             emit_alert_once(
                 "plan-failed",

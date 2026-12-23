@@ -2330,6 +2330,30 @@ class TestDueConflictSilent(RtcCase):
         wake = next(w for w in st["windows"] if w["id"] == "wake")
         self.assertEqual(wake["fireCount"], 0, "冲突那次不得记录 fire")
 
+    def test_rollover_plan_conflict_is_silent(self):
+        """跨日没有预排账本时 due 会现场 plan；这次写入撞锁同样按 due 口径静默退 0。"""
+        self.cli("plan", now="2026-05-10T06:00:00+08:00")
+        (self.ws / "state" / "alarms.next.json").unlink()
+        before = rtc.STATE.read_bytes()
+        orig = rtc.atomic_write
+
+        def fake(path, data, *args, **kwargs):
+            if path == rtc.STATE and data.get("planDate") == "2026-05-11":
+                raise rtc.Conflict("injected: rollover conflict")
+            return orig(path, data, *args, **kwargs)
+
+        rtc.atomic_write = fake
+        self.addCleanup(lambda: setattr(rtc, "atomic_write", orig))
+
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = rtc.cmd_due(argparse.Namespace(now="2026-05-11T00:00:00+08:00"))
+        self.assertEqual(rc, 0, "due 冲突应退出 0")
+        self.assertEqual(out.getvalue(), "", "due 冲突必须空 stdout（不投递）")
+        self.assertIn("写入冲突", err.getvalue(), "诊断必须留在 stderr")
+        self.assertEqual(rtc.STATE.read_bytes(), before, "旧账本原样保留，下一 tick 重试")
+
 
 class TestSetTime(RtcCase):
     """set-time：模型改窗口时刻走命令，而不是手改 JSON"""
