@@ -63,9 +63,11 @@ _RECURRING_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 # 即使打开周期开关也不猜：需要工作日历 / BYSETPOS / 相对月末 / 第 N 周定位。
-_RE_RECURRING_REJECTED = re.compile(r"工作日|节假日|最后一个|第\s*\d+\s*周|隔周|每两")
+# 「每个工作日」是封闭词表内的特例（周一至周五），不在此拒绝；裸「工作日」仍拒绝。
+_RE_RECURRING_REJECTED = re.compile(r"(?<!每个)工作日|节假日|最后一个|第\s*\d+\s*周|隔周|每两")
 
 # 周期表达形状（封闭词表）。
+_RE_WORKDAY = re.compile(r"每个?工作日")
 _RE_WEEKLY = re.compile(r"每周(?P<wds>[一二三四五六日天]+)")
 _RE_DAILY = re.compile(r"每天|每日")
 _RE_MONTHLY = re.compile(r"每月(?P<day>\d{1,2})\s*(号|日)")
@@ -449,6 +451,12 @@ def _match_recurring(text: str, now_local: datetime, zone: tzinfo, raw: str) -> 
     """识别封闭词表内的周期形状；不是周期短语返回 ``None``。"""
     today = now_local.date()
     clock = _match_clock(text) or time(9, 0)
+
+    if _RE_WORKDAY.search(text):
+        # 「每个工作日」= 周一至周五；中国法定节假日/调休由 rtc_holidays 在排程层修正。
+        workdays = [0, 1, 2, 3, 4]
+        anchor = min(_next_weekly(today, day_idx, clock, now_local, zone) for day_idx in workdays)
+        return _recurring_result("FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR", anchor, clock, now_local, zone, raw)
 
     weekly = _RE_WEEKLY.search(text)
     if weekly:

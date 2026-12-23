@@ -42,6 +42,7 @@ import rtc_brief as brief
 import rtc_clock
 import rtc_event_cmd as event_cmd
 import rtc_history as hist
+import rtc_holidays as holidays
 import rtc_ics as ics
 import rtc_ics_sync as ics_sync
 import rtc_metrics as metrics
@@ -1418,16 +1419,22 @@ def write_schedule_snapshot(snap: dict[str, Any]) -> Path:
 
 
 def plan_kind(d: date, routine: dict[str, Any]) -> str:
-    overrides = routine.get("dateTypes", {}).get("holidayOverrides", [])
+    date_types = routine.get("dateTypes", {})
+    overrides = date_types.get("holidayOverrides", [])
     iso = d.isoformat()
     for o in overrides:
         if o.get("date") == iso:
             return cast(str, o["type"])
+    # 内置中国法定节假日表（含调休补班）：用户显式覆盖优先，可用 chinaHolidays=false 关闭。
+    if date_types.get("chinaHolidays", True):
+        hit = holidays.china_override(d)
+        if hit is not None:
+            return hit[0]
     # 契约里 0=周日，Python 里 weekday() 0=周一，必须换算
     dow = (d.weekday() + 1) % 7
-    if dow in routine["dateTypes"]["workday"]:
+    if dow in date_types["workday"]:
         return "workday"
-    if dow in routine["dateTypes"]["weekend"]:
+    if dow in date_types["weekend"]:
         return "weekend"
     return "holiday"
 
@@ -4615,6 +4622,20 @@ def cmd_add_window(args: argparse.Namespace) -> int:
         w["validFrom"] = args.valid_from
     if args.valid_until is not None:
         w["validUntil"] = args.valid_until
+    if getattr(args, "date_types", None) is not None:
+        raw_dt = str(args.date_types).strip()
+        parts = [x.strip() for x in raw_dt.split(",") if x.strip()]
+        bad = [x for x in parts if x not in {"workday", "weekend", "holiday"}]
+        if bad:
+            print(
+                f"add-window: --date-types 只接受 workday,weekend,holiday（收到 {raw_dt}）",
+                file=sys.stderr,
+            )
+            return 3
+        if parts:
+            w["dateTypes"] = parts
+        else:
+            w.pop("dateTypes", None)
     if getattr(args, "oneoff", False):
         w["oneOff"] = True
     # 每月固定日（#185）：`--by-month-day 1` = 每月 1 号；与有效期/日期类型叠加。
@@ -5668,6 +5689,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     saw.add_argument("--valid-from", dest="valid_from", help="生效日期 YYYY-MM-DD")
     saw.add_argument("--valid-until", dest="valid_until", help="失效日期 YYYY-MM-DD")
+    saw.add_argument(
+        "--date-types",
+        dest="date_types",
+        help="只在这些日期类型生效：workday,weekend,holiday（逗号分隔；空串=清除限制）",
+    )
     saw.add_argument(
         "--by-month-day",
         "--byMonthDay",

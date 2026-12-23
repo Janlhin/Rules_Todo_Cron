@@ -622,8 +622,9 @@ P3 下半段把影子事件账本里 `kind=recurring` 的事件实例化进当�
 - 解析确定性由注入的 `now`（tz-aware datetime）保证；模块内部不读系统时间兜底，
   同输入同 `now` 结果一致。时区走 IANA `tzinfo`，不写死固定偏移。
 - 周期表达分两层：基础天 / 周 / 月 / 年与每 N 周期可在 `recurring=True` 下解析为
-  RFC 5545 `rrule` + 首个 occurrence 的 `dtstart`；需要工作日历 / BYSETPOS /
-  相对月末 / 第 N 周定位的形状（每月最后一个工作日、每年第 3 周的周三、工作日、
+  RFC 5545 `rrule` + 首个 occurrence 的 `dtstart`；「每个工作日」解析为
+  `FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR`。需要工作日历 / BYSETPOS /
+  相对月末 / 第 N 周定位的形状（每月最后一个工作日、每年第 3 周的周三、裸「工作日」、
   节假日、隔周）契约承载不了：明确报错「现有契约不支持：<原因>」，不硬塞、不偷偷降级。
 - 落库接线：事件命令层以 `recurring=True` 解析并落账 `start` / `end` / `rrule`；
   `rtc_once.py` 一次性入口仍保持开关默认关闭。occurrence 展开联动由 P3 接线。
