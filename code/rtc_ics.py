@@ -760,12 +760,19 @@ def event_from_vevent(vevent: dict[str, Any]) -> dict[str, Any]:
 
     unknown = [line for line in vevent["raw"] if _split_property(line)[0] not in _KNOWN_PROPS]
 
+    rrule = _first(props, "RRULE")
+    # 普通日历没有 X-RTC-KIND；有例外或多条规则时不能只展开第一条。
+    simple_series = (
+        rrule
+        and len(props["RRULE"]) == 1
+        and not (props.keys() & {"EXDATE", "EXRULE", "RDATE", "RECURRENCE-ID"})
+    )
     event: dict[str, Any] = {
         "uid": _first(props, "UID") or "",
-        "kind": _first(props, "X-RTC-KIND") or "once",
+        "kind": _first(props, "X-RTC-KIND") or ("recurring" if simple_series else "once"),
         "start": start.isoformat(),
         "end": end.isoformat(),
-        "rrule": _first(props, "RRULE"),
+        "rrule": rrule,
         "owner": _first(props, "X-RTC-OWNER") or "self",
         "deadline": _first(props, "X-RTC-DEADLINE"),
         "status": status_raw or "scheduled",

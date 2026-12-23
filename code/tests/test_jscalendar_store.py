@@ -73,6 +73,28 @@ class StoreRoundtripCase(unittest.TestCase):
 
 
 class BridgeRoundtripCase(unittest.TestCase):
+    def test_native_recurrence_preserves_limits_and_cancellation(self) -> None:
+        rule = {"frequency": "weekly", "interval": 1, "byDay": ["MO"], "count": 3}
+        native = {
+            "uid": UID,
+            "start": "2028-01-03T09:00:00",
+            "timeZone": "Etc/UTC",
+            "status": "cancelled",
+            "recurrenceRules": [rule],
+        }
+        back = store.jsc_to_legacy(native)
+        self.assertEqual(back["kind"], "recurring")
+        self.assertEqual(back["rrule"], "FREQ=WEEKLY;COUNT=3;BYDAY=MO")
+        self.assertEqual(back["status"], "cancelled")
+        for extra in (
+            {"recurrenceRules": [rule, rule]},
+            {"recurrenceRules": [dict(rule, bySetPosition=[1])]},
+            {"recurrenceRules": [{"frequency": "weekly", "until": "bad"}]},
+            {"recurrenceOverrides": {"2028-01-10T09:00:00": {"excluded": True}}},
+        ):
+            with self.subTest(extra=extra):
+                self.assertIsNone(store.jsc_to_legacy({**native, **extra})["rrule"])
+
     def test_legacy_to_jsc_to_legacy_preserves_fields(self) -> None:
         legacy = _legacy_event()
         jsc_event = store.legacy_to_jsc(legacy, time_zone="Asia/Shanghai")

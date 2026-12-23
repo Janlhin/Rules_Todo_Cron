@@ -328,6 +328,25 @@ def _rrule_string_to_rule(rrule_text: str) -> dict[str, Any] | None:
     return rule
 
 
+def _native_rrule(event: dict[str, Any]) -> str | None:
+    """只还原旧引擎能无损表达的单条规则，不能丢掉限制条件后扩大提醒范围。"""
+    rules = event.get("recurrenceRules")
+    if not isinstance(rules, list) or len(rules) != 1 or not isinstance(rules[0], dict):
+        return None
+    if event.get("recurrenceOverrides") or event.get("excludedRecurrenceRules"):
+        return None
+
+    import rtc_jscalendar_ics as bridge
+
+    rule = rules[0]
+    try:
+        text = bridge._rule_to_rrule(rule)
+        restored = bridge._rrule_to_rule(text)
+    except (ValueError, OverflowError):
+        return None
+    return text if {"interval": 1, **restored} == {"interval": 1, **rule} else None
+
+
 def jsc_to_legacy(event: dict[str, Any]) -> dict[str, Any]:
     """把 JSC 对象还原成旧 Event 字典形状（兼容既有读取 / 导出路径）。"""
     time_zone = str(event.get("timeZone") or "Etc/UTC")
@@ -341,15 +360,17 @@ def jsc_to_legacy(event: dict[str, Any]) -> dict[str, Any]:
         end_dt = datetime.fromisoformat(start_iso) + span
         end_iso = end_dt.isoformat()
 
+    rrule = _ext(event, "rrule") or _native_rrule(event)
     legacy: dict[str, Any] = {
         "uid": event["uid"],
-        "kind": _ext(event, "kind") or "once",
+        "kind": _ext(event, "kind") or ("recurring" if rrule else "once"),
         "start": start_iso,
         "end": end_iso,
-        "rrule": _ext(event, "rrule"),
+        "rrule": rrule,
         "owner": _ext(event, "owner") or "self",
         "deadline": _ext(event, "deadline"),
-        "status": _ext(event, "status") or "scheduled",
+        "status": _ext(event, "status")
+        or ("cancelled" if event.get("status") == "cancelled" else "scheduled"),
         "reminderPolicy": _ext(event, "reminderPolicy")
         or {"preRemind": None, "ddlLadder": None, "snooze": None},
         "aliases": _ext(event, "aliases") or [],
