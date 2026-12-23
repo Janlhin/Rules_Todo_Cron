@@ -199,16 +199,18 @@ def _id_from_title(title: str, due: str | None, daily: bool) -> str:
     slug = _slugify(title) or _fallback_slug()
     if daily:
         return f"{DAILY_PREFIX}{slug}"
-    day = due or rtc_clock.now().astimezone().date().isoformat()
+    day = due or resolve_today().isoformat()
     compact = day.replace("-", "")
     return f"td-{compact}-{slug}"
 
 
 def resolve_today() -> date:
+    """按工作区时区取任务日期；只读作息，不触发修复，也不退回宿主日期。"""
     try:
-        return rtc_clock.now().astimezone().date()
-    except (ValueError, TypeError, OSError):
-        return date.today()
+        routine = core.load_routine(read_only=True)
+    except core.Validation:
+        routine = core._fallback_routine()
+    return core.now_for(routine).date()
 
 
 # ----------------------------------------------------------------- 写操作

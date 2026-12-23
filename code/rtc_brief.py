@@ -760,7 +760,7 @@ def now_context(args: argparse.Namespace) -> int:
     elif state is not None:
         print("[RTC 欠账] 无已过未确认窗口")
 
-    todo = tasks.summary()
+    todo = tasks.summary(today=now.date())
     if todo is None:
         print("[RTC 待办] 任务库未初始化（只读不建库）")
     else:
@@ -1343,12 +1343,12 @@ def cmd_brief(args: argparse.Namespace) -> int:
 # 不需要模型在线，也不会把实时性外包给用户。
 
 
-def _tasks_today(day: date | None = None) -> list[str]:
-    """读 DB 里指定日（默认今天）未完成的条目（tasks.md 只是导出视图）。
+def _tasks_today(day: date) -> list[str]:
+    """按调用方已确定的日期读 DB 里未完成的条目（tasks.md 只是导出视图）。
 
     库缺失 / 损坏 = 空列表，不算错误。
     """
-    target = (day or rtc_clock.now().astimezone().date()).isoformat()
+    target = day.isoformat()
     return [
         r["title"] for r in tasks.load_all() if r["status"] == tasks.STATUS_OPEN and r["due_date"] == target
     ]
@@ -1465,7 +1465,7 @@ def _static_report(routine: dict[str, Any], state: dict[str, Any], now: datetime
     entries = [h for h in (state.get("history") or []) if str(h.get("date")) == yesterday]
     done = [h for h in entries if str(h.get("state")) in ("acked", "delivered")]
     undone = [h for h in entries if str(h.get("state")) in ("missed", "never_fired")]
-    tasks = _tasks_today()
+    tasks = _tasks_today(now.date())
 
     lines = [f"📊 昨日汇报 — {yesterday}"]
     lines.append("✅ 已完成：")
@@ -1508,7 +1508,7 @@ def build_digest(
     """按 rules/formats.md 的「跟进」/「总结」/「汇报」版式现算文案。只读，不改任何文件。"""
     tally = _window_tally(state)
     stamp = _hhmm(hit.get("start")) or now.strftime("%H:%M")
-    tasks = _tasks_today()
+    tasks = _tasks_today(now.date())
 
     if hit["format"] == "report":
         # 单窗口模式：due 直接出稿，模型文件优先，读不到用静态汇报兜底（绝不允许因此不响）。

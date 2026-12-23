@@ -379,6 +379,44 @@ class TestAudit(TasksCase):
             self.assertTrue(e["ts"])
 
 
+class TestWorkspaceTaskDate(TasksCase):
+    """同一瞬时在两个工作区跨年，宿主无论在哪个时区都能检出日期漂移。"""
+
+    def check_day(self, zone, local_now):
+        routine = {
+            "version": 1,
+            "alarmWindows": [],
+            "dateTypes": {"workday": [1, 2, 3, 4, 5], "weekend": [0, 6], "holidayOverrides": []},
+            **zone,
+        }
+        (self.ws / "rules" / "routines.json").write_text(json.dumps(routine), encoding="utf-8")
+        instant = "2026-12-31T15:30:00Z"
+        day = local_now[:10]
+        compact = day.replace("-", "")
+        for args in (
+            ("add", "--title", "backlog"),
+            ("add", "--title", "check", "--daily"),
+            ("prep",),
+        ):
+            rc, _, err = self.cli("tasks", *args, "--now", instant)
+            self.assertEqual(rc, 0, err)
+
+        rows = {r["id"]: r["due_date"] for r in self.rows()}
+        self.assertIn(f"td-{compact}-backlog", rows)
+        self.assertIsNone(rows[f"td-{compact}-backlog"])
+        self.assertEqual(rows[f"td-{compact}-daily-check"], day)
+        self.assertIn(f"## Today（{day}）", (self.ws / "tasks.md").read_text(encoding="utf-8"))
+        rc, out, err = self.cli("status", "--context", "--now", local_now)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("今天 1 条", out)
+
+    def test_iana_zone(self):
+        self.check_day({"timezone": "Asia/Tokyo"}, "2027-01-01T00:30:00+09:00")
+
+    def test_legacy_fixed_offset(self):
+        self.check_day({"tzOffset": "-05:00"}, "2026-12-31T10:30:00-05:00")
+
+
 class TestExportView(TasksCase):
     def test_sections_render_and_done_skipped_omitted(self):
         # 日期全部按受控锚点 NOW 推导，不读本机时钟 / 时区。
