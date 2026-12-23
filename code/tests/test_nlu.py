@@ -367,6 +367,14 @@ class RecurringExpressionCase(unittest.TestCase):
         with self.assertRaises(rtc_nlu.NluError):
             self._parse("每0天")
 
+    def test_recurring_every_workday(self):
+        r = self._parse("每个工作日早上八点")
+        self.assertEqual(r.kind, "recurring")
+        self.assertIn("FREQ=WEEKLY", r.rrule)
+        weekday_part = r.rrule.split("BYDAY=")[1]
+        self.assertEqual(weekday_part, "MO,TU,WE,TH,FR")
+        self.assertEqual(r.hhmm, "08:00")
+
 
 class RecurringRejectedShapeCase(unittest.TestCase):
     """即使打开周期开关，需要工作日历 / BYSETPOS / 第 N 周定位的形状依旧明确拒绝。"""
