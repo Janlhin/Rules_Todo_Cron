@@ -23,6 +23,8 @@
 
 from __future__ import annotations
 
+import gzip
+import hashlib
 import json
 import os
 import sys
@@ -49,6 +51,12 @@ __all__ = [
 
 AUDIT_NAME = "audit.jsonl"
 
+# 当前审计文件超过该字节数时，在下一次追加前轮转压缩到 state/archive/。
+# 环境变量 RTC_AUDIT_MAX_BYTES 可覆盖（测试用小阈值）；0 表示禁用自动轮转。
+AUDIT_MAX_BYTES_DEFAULT = 8 * 1024 * 1024
+AUDIT_ARCHIVE_DIR = "archive"
+AUDIT_ARCHIVE_PREFIX = "audit-"
+
 # actor 取值：谁做的。
 # - program：确定性 cron / 程序自动写（plan / due / recovery / 预排激活…）
 # - user：本机交互命令直接调用（ack / check / cancel / postpone / set-time…）
@@ -69,6 +77,67 @@ def _normalize_actor(actor: str) -> str:
     return actor if actor in ACTORS else ACTOR_PROGRAM
 
 
+def _audit_max_bytes() -> int:
+    raw = os.environ.get("RTC_AUDIT_MAX_BYTES")
+    if raw is None:
+        return AUDIT_MAX_BYTES_DEFAULT
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return AUDIT_MAX_BYTES_DEFAULT
+
+
+def _archive_paths_for(p: Path) -> list[Path]:
+    d = p.parent / AUDIT_ARCHIVE_DIR
+    if not d.is_dir():
+        return []
+    return sorted(x for x in d.glob(f"{AUDIT_ARCHIVE_PREFIX}*.jsonl.gz") if x.is_file())
+
+
+def archive_paths() -> list[Path]:
+    """已轮转压缩的审计分片，按文件名（时间戳）升序。"""
+    return _archive_paths_for(audit_path())
+
+
+def _rotate_locked(p: Path, stamp: datetime) -> Path | None:
+    """在持有写锁的前提下，把当前审计文件压缩归档并清空当前文件。
+
+    归档名带 UTC 时间戳与内容哈希前缀，保证排序稳定且重复轮转可识别；
+    压缩失败时保留当前文件不动，绝不丢审计行。
+    """
+    try:
+        raw = p.read_bytes()
+    except OSError:
+        return None
+    if not raw.strip():
+        return None
+    archive_dir = p.parent / AUDIT_ARCHIVE_DIR
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(raw).hexdigest()[:8]
+    name = f"{AUDIT_ARCHIVE_PREFIX}{stamp.astimezone().strftime('%Y%m%dT%H%M%S')}-{digest}.jsonl.gz"
+    final = archive_dir / name
+    if not final.exists():
+        tmp = archive_dir / f".{name}.tmp-{os.getpid()}"
+        try:
+            with gzip.open(tmp, "wb", compresslevel=6) as fh:
+                fh.write(raw)
+            os.replace(tmp, final)
+        finally:
+            if tmp.exists():
+                tmp.unlink(missing_ok=True)
+    # 用同目录空文件原子替换当前文件：读方要么读到旧内容，要么读到空文件，不会看到半截。
+    empty = p.parent / f".{p.name}.empty-{os.getpid()}"
+    try:
+        with open(empty, "wb") as fh:
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(empty, p)
+    finally:
+        if empty.exists():
+            empty.unlink(missing_ok=True)
+    return final
+
+
 def _append_line(payload: dict[str, Any]) -> None:
     """把一条记录原子追加到日志：持 sidecar 互斥锁后，一次 O_APPEND 写完整行 + 换行。
 
@@ -80,7 +149,14 @@ def _append_line(payload: dict[str, Any]) -> None:
     p = audit_path()
     p.parent.mkdir(parents=True, exist_ok=True)
     data = (json.dumps(payload, ensure_ascii=False, default=str) + "\n").encode("utf-8")
+    limit = _audit_max_bytes()
     with core._exclusive_file_lock(p):
+        if limit and p.exists() and p.stat().st_size >= limit:
+            stamp = _as_datetime(payload.get("ts")) or rtc_clock.now()
+            try:
+                _rotate_locked(p, stamp)
+            except OSError as e:
+                print(f"audit: 轮转失败（{type(e).__name__}: {e}），本轮继续写当前文件", file=sys.stderr)
         fd = os.open(
             str(p),
             os.O_CREAT | os.O_WRONLY | os.O_APPEND | getattr(os, "O_BINARY", 0),
@@ -133,23 +209,38 @@ def record(
         print(f"audit: 写入失败（{type(e).__name__}: {e}），本轮审计可能少一条", file=sys.stderr)
 
 
-def read_events(path: Path | None = None) -> list[dict[str, Any]]:
-    """读回全部审计记录，按落盘顺序返回。空文件 / 不存在返回空列表。
+def _read_lines(p: Path) -> list[str]:
+    if not p.exists():
+        return []
+    if p.suffix == ".gz":
+        with gzip.open(p, "rt", encoding="utf-8") as fh:
+            return fh.read().splitlines()
+    return p.read_text(encoding="utf-8").splitlines()
 
+
+def read_events(path: Path | None = None) -> list[dict[str, Any]]:
+    """读回全部审计记录，按落盘顺序返回（旧分片在前、当前文件在后）。
+
+    不传 ``path`` 或传当前 ``audit.jsonl`` 时，会自动串上 ``state/archive/`` 里
+    已轮转的压缩分片，回放/追溯不因轮转断档。空文件 / 不存在返回空列表。
     坏行（半截行 / 非法 JSON）抛 ``ValueError``——回放前应先确认日志完整；
     调用方需要容错扫描时自行逐行解析。
     """
-    p = path or audit_path()
-    if not p.exists():
-        return []
+    if path is None:
+        p = audit_path()
+        files = [*archive_paths(), p]
+    else:
+        p = path
+        files = [p] if p.suffix == ".gz" else [*_archive_paths_for(p), p]
     out: list[dict[str, Any]] = []
-    for lineno, raw in enumerate(p.read_text(encoding="utf-8").splitlines(), start=1):
-        if not raw.strip():
-            continue
-        try:
-            out.append(json.loads(raw))
-        except json.JSONDecodeError as e:
-            raise ValueError(f"audit.jsonl 第 {lineno} 行不是合法 JSON：{e}") from None
+    for f in files:
+        for lineno, raw in enumerate(_read_lines(f), start=1):
+            if not raw.strip():
+                continue
+            try:
+                out.append(json.loads(raw))
+            except json.JSONDecodeError as e:
+                raise ValueError(f"{f.name} 第 {lineno} 行不是合法 JSON：{e}") from None
     return out
 
 

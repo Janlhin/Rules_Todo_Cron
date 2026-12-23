@@ -263,7 +263,7 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 - **失败不阻断**：审计写失败只打 stderr 一行，绝不冒泡成 Traceback、不影响主操作——审计不参与判定（与心跳、history.db 同一口径）。
 - **回放边界**：`replay_state` / `replay_routine` 是纯函数，按 `ts <= 截止时点` 折叠事件流重建当时账本/时刻表。本批**仍以 `alarms.json` / `routines.json` 为唯一真相源**，审计流不是真相源；回放只用于核对与追溯。命令行暴露方式本批未加（仅库函数），后续若开放只允许给已有命令加参数，不新增子命令。
 - **隐私**：记录不含个人信息、绝对路径、token；`target` 只用逻辑 id。
-- **遗留**：日志轮转 / 压缩策略本批不做；Event 模型迁移另有独立 lane。
+- **轮转与压缩**：当前 `audit.jsonl` 达到 8 MiB（可用环境变量 `RTC_AUDIT_MAX_BYTES` 覆盖，0 = 禁用）后，在下一次追加前持同一把写锁压缩归档到 `state/archive/audit-<UTC时间戳>-<内容哈希8位>.jsonl.gz`，再用空文件原子替换当前文件。归档分片按文件名升序排列；`read_events()` 与回放会自动串上旧分片，不因轮转断档。压缩/归档失败时保留当前文件继续写，不丢审计行。轮转不删除历史分片，不改变既有行内容。
 
 ## 5c.1 时基回读审计（`state/time-read.jsonl`，issue #208）
 

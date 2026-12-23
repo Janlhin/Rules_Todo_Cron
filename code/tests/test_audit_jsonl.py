@@ -95,6 +95,59 @@ class AuditWriterCase(unittest.TestCase):
         self.assertEqual(after[:2], before)
         self.assertEqual(hashlib.sha256("\n".join(after[:2]).encode("utf-8")).hexdigest(), prefix_hash)
 
+    def test_rotation_compresses_and_read_events_spans_archives(self):
+        old = os.environ.get("RTC_AUDIT_MAX_BYTES")
+        os.environ["RTC_AUDIT_MAX_BYTES"] = "1"
+        try:
+            stamps = [
+                datetime.fromisoformat("2026-12-01T10:00:00+08:00"),
+                datetime.fromisoformat("2026-12-01T10:01:00+08:00"),
+                datetime.fromisoformat("2026-12-01T10:02:00+08:00"),
+            ]
+            for i, tag in enumerate(("first", "second", "third")):
+                audit.record(
+                    "plan",
+                    "-",
+                    actor=audit.ACTOR_PROGRAM,
+                    source="plan",
+                    new={"tag": tag},
+                    ts=stamps[i],
+                )
+            archives = audit.archive_paths()
+            self.assertEqual(len(archives), 2, "前两条应各触发一次压缩轮转")
+            self.assertTrue(all(p.suffix == ".gz" for p in archives))
+            self.assertEqual(len(self.read_lines()), 1, "当前文件只留最后一条")
+            events = audit.read_events()
+            self.assertEqual([e["new"]["tag"] for e in events], ["first", "second", "third"])
+            with open(archives[0], "rb") as fh:
+                self.assertEqual(fh.read(2), b"\x1f\x8b", "必须是 gzip 压缩分片")
+        finally:
+            if old is None:
+                os.environ.pop("RTC_AUDIT_MAX_BYTES", None)
+            else:
+                os.environ["RTC_AUDIT_MAX_BYTES"] = old
+
+    def test_rotation_failure_keeps_writing_current_file(self):
+        old = os.environ.get("RTC_AUDIT_MAX_BYTES")
+        os.environ["RTC_AUDIT_MAX_BYTES"] = "1"
+        real_rotate = audit._rotate_locked
+
+        def broken(_p, _stamp):
+            raise OSError("disk full")
+
+        audit._rotate_locked = broken
+        try:
+            audit.record("plan", "-", actor=audit.ACTOR_PROGRAM, source="plan", new={"n": 1})
+            audit.record("plan", "-", actor=audit.ACTOR_PROGRAM, source="plan", new={"n": 2})
+            self.assertEqual(len(self.read_lines()), 2, "轮转失败不能丢当前文件的行")
+            self.assertEqual(audit.archive_paths(), [])
+        finally:
+            audit._rotate_locked = real_rotate
+            if old is None:
+                os.environ.pop("RTC_AUDIT_MAX_BYTES", None)
+            else:
+                os.environ["RTC_AUDIT_MAX_BYTES"] = old
+
     def test_unknown_actor_normalized_not_raised(self):
         audit.record("plan", "-", actor="external", source="plan", new={"rev": 1})
         e = audit.read_events()[0]
