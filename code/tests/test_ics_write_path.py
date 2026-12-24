@@ -28,6 +28,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import date
 from pathlib import Path
 from unittest import mock
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -490,6 +491,43 @@ class TestWindowDoubleWrite(_WorkspaceCase):
         self.assertEqual(rc, 0, err)
         stored = next(e for e in self.ics_events() if e["uid"] == old["uid"])
         self.assertEqual(stored["status"], "cancelled")
+
+    def test_window_sync_removes_stale_year_file(self):
+        routine = _fixture_routine()
+        routine["alarmWindows"] = [
+            {
+                "id": "wake",
+                "label": "起床",
+                "start": "07:00",
+                "end": "07:25",
+                "intervalMin": 5,
+                "expectFires": 6,
+                "ackHints": ["起了"],
+                "dateTypes": ["workday"],
+                "oneOff": True,
+                "validFrom": "2026-12-01",
+                "validUntil": "2026-12-01",
+            }
+        ]
+        self.write_routine(routine)
+        cal = ics.calendar_dir(self.ws)
+        cal.mkdir()
+        sync.sync_routine_windows_to_ics(self.ws, as_of=date(2026, 12, 1))
+        self.assertTrue((cal / "2026.ics").exists())
+        first = self.ics_events()
+        self.assertEqual(len(first), 1)
+        self.assertIn("2026-12-01", first[0]["start"])
+
+        routine["alarmWindows"][0]["validFrom"] = "2027-01-05"
+        routine["alarmWindows"][0]["validUntil"] = "2027-01-05"
+        self.write_routine(routine)
+        sync.sync_routine_windows_to_ics(self.ws, as_of=date(2027, 1, 5))
+        self.assertFalse((cal / "2026.ics").exists(), "旧年份不得残留幽灵事件")
+        self.assertTrue((cal / "2027.ics").exists())
+        stored = self.ics_events()
+        self.assertEqual(len(stored), 1)
+        self.assertEqual(stored[0]["uid"], first[0]["uid"])
+        self.assertIn("2027-01-05", stored[0]["start"])
 
 
 class TestCalindexConsistency(_WorkspaceCase):
