@@ -42,6 +42,8 @@ class CleanupCase(unittest.TestCase):
             (bdir / f"routines.corrupt-{stamp}.json").write_text("{", encoding="utf-8")
         keep_task = bdir / "tasks.20260101-000001.md"
         keep_task.write_text("- [ ] x\n", encoding="utf-8")
+        program_last = bdir / "routines.program-last.json"
+        program_last.write_text("{}", encoding="utf-8")
         removed = archive.prune_state_backups(keep=2)
         self.assertEqual(len(removed), 3)
         self.assertEqual(
@@ -53,16 +55,17 @@ class CleanupCase(unittest.TestCase):
             ["routines.corrupt-20260101-000002.json", "routines.corrupt-20260101-000003.json"],
         )
         self.assertTrue(keep_task.exists(), "tasks.*.md 由 snapshot_tasks 管，不归本函数删")
-        self.assertTrue((bdir / "routines.program-last.json").exists() is False)
+        self.assertTrue(program_last.exists(), "routines.program-last.json 不应被清理")
 
     def test_cleanup_stale_temps_only_removes_old_tmp_files(self):
         old_ts = time.time() - 48 * 3600
         old_root = self.ws / "old.tmp"
         old_state = self.ws / "state" / ".hidden.tmp"
         old_sched = self.ws / "state" / "schedule" / "x.tmp"
+        nested = self.ws / "state" / "backups" / "nested.tmp"
         fresh = self.ws / "fresh.tmp"
         not_tmp = self.ws / "old.txt"
-        for p in (old_root, old_state, old_sched, not_tmp):
+        for p in (old_root, old_state, old_sched, nested, not_tmp):
             p.write_text("x", encoding="utf-8")
             os.utime(p, (old_ts, old_ts))
         fresh.write_text("x", encoding="utf-8")
@@ -73,6 +76,8 @@ class CleanupCase(unittest.TestCase):
         self.assertFalse(old_root.exists())
         self.assertFalse(old_state.exists())
         self.assertFalse(old_sched.exists())
+        self.assertNotIn(nested, removed)
+        self.assertTrue(nested.exists(), "五个目录之外的嵌套 tmp 不在清理范围内")
         self.assertTrue(fresh.exists(), "24h 内的新 tmp 不能删")
         self.assertTrue(not_tmp.exists(), "非 .tmp 文件不能碰")
 
