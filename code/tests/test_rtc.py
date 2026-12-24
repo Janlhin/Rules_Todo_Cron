@@ -2293,6 +2293,65 @@ class TestLockOwnership(unittest.TestCase):
         self.assertLessEqual(conflicts["n"], n_threads * per, "冲突次数异常偏高，锁可能未正常串行化")
 
 
+class TestAlertOnceConcurrent(unittest.TestCase):
+    """并发 tick 也要守住「同一问题同一天只投递一次」。
+
+    `emit_alert_once` 以前在锁外「读 guard.json → 判重 → 写回」：两个 due 同时读到
+    旧名单就会各投一遍；两条不同告警同时落账，后写的会抹掉先写的，下一 tick 重报。
+    这里把两个写入者都按在「读完、还没写」的位置，让竞态每次必现。
+    """
+
+    NOW = datetime(2026, 5, 11, 0, 5, tzinfo=ZoneInfo("Asia/Shanghai"))
+
+    def setUp(self):
+        previous = rtc.WORKSPACE
+        self.addCleanup(rtc.set_workspace, previous)
+        ws = Path(tempfile.mkdtemp(prefix="rtc-alert-"))
+        self.addCleanup(shutil.rmtree, ws, True)
+        rtc.set_workspace(ws)
+        self.assertEqual(self.emit("earlier"), ["earlier"])
+
+    def emit(self, *keys, now=NOW):
+        """每个 key 一个线程，同时投递；返回实际投递出去的行。"""
+        import threading
+
+        barrier = threading.Barrier(len(keys))
+        orig = rtc.load_json
+
+        def held(path):
+            data = orig(path)
+            # 修复后第二个写入者还在等锁，走不到这里：超时放行即可，不会死等。
+            with contextlib.suppress(threading.BrokenBarrierError):
+                barrier.wait(timeout=0.5)
+            return data
+
+        out = io.StringIO()
+        rtc.load_json = held
+        try:
+            with contextlib.redirect_stdout(out):
+                threads = [threading.Thread(target=rtc.emit_alert_once, args=(key, key, now)) for key in keys]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
+        finally:
+            rtc.load_json = orig
+        return sorted(out.getvalue().split())
+
+    def test_same_alert_is_sent_once(self):
+        self.assertEqual(self.emit("same", "same"), ["same"])
+
+    def test_distinct_alerts_are_both_sent_and_remembered(self):
+        self.assertEqual(self.emit("a", "b"), ["a", "b"])
+        later = self.NOW + timedelta(minutes=5)
+        for key in ("earlier", "a", "b"):
+            self.assertEqual(self.emit(key, now=later), [], f"{key} 当天不该再报")
+
+    def test_next_day_is_unaffected(self):
+        self.emit("same", "same")
+        self.assertEqual(self.emit("same", "same", now=self.NOW + timedelta(days=1)), ["same"])
+
+
 class TestDueConflictSilent(RtcCase):
     """审计发现 ②：due 写入冲突必须保持静默（空 stdout、退出 0），
     诊断走 stderr，绝不重复投递文案（issue #4 §11）。"""

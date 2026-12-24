@@ -1126,29 +1126,36 @@ def emit_alert_once(key: str, line: str, now: datetime) -> bool:
     due 每 5 分钟跑一趟：同一个毛病反复刷屏，用户会把它当噪音关掉，
     然后真的坏掉那次也看不见了。guard.json 写失败时按「不投递」处理——
     宁可少一条告警，也不在坏盘上反复尝试。
+
+    整个「读 → 判重 → 写」持同一把锁：只锁写的话，并发的两个 tick 会同时读到
+    旧名单，各投一遍，或互相抹掉对方刚记的那条。等锁超时同样按「不投递」处理。
     """
     p = alerts_path()
     today = now.date().isoformat()
-    keys: list[str] = []
-    try:
-        if p.exists():
-            data = load_json(p)
-            if isinstance(data, dict) and data.get("date") == today and isinstance(data.get("keys"), list):
-                keys = [str(k) for k in data["keys"]]
-    except (Validation, ValueError, TypeError, OSError):
-        keys = []
     fp = hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]
-    if fp in keys:
-        return False
     try:
-        p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix(".tmp")
-        tmp.write_text(
-            json.dumps({"date": today, "keys": (keys + [fp])[-200:]}, ensure_ascii=False),
-            encoding="utf-8",
-        )
-        os.replace(tmp, p)
-    except OSError:
+        with _exclusive_file_lock(p):
+            keys: list[str] = []
+            try:
+                if p.exists():
+                    data = load_json(p)
+                    if (
+                        isinstance(data, dict)
+                        and data.get("date") == today
+                        and isinstance(data.get("keys"), list)
+                    ):
+                        keys = [str(k) for k in data["keys"]]
+            except (Validation, ValueError, TypeError, OSError):
+                keys = []
+            if fp in keys:
+                return False
+            tmp = p.with_suffix(".tmp")
+            tmp.write_text(
+                json.dumps({"date": today, "keys": (keys + [fp])[-200:]}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            os.replace(tmp, p)
+    except (OSError, Conflict):
         return False
     print(line)
     return True
