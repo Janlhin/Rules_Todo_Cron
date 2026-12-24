@@ -8,7 +8,8 @@
 - **状态枚举**：``open`` / ``done`` / ``skipped``。``done`` 写 ``done_ts``；
   ``undo`` 恢复 ``open`` 并清空 ``done_ts``。
 - **写入原子**：一次写操作一个 ``BEGIN IMMEDIATE`` 事务，失败整体回滚；
-  审计走 ``rtc_audit`` 的只追加流（按既有契约，审计失败只打 stderr，不阻断主操作）。
+  审计走 ``rtc_audit`` 的只追加流（默认审计失败只打 stderr，不阻断主操作；
+  ``prune`` 的不可逆清理要求留痕成功，失败时明确报错）。
   原子边界是「DB 事务提交」：先提交库，再补审计；审计不参与判定。
 - **幂等**：重复 ``add`` 同 id 不产生重复行；重复 ``done`` / ``undo`` 不改坏状态；
   重复 ``prep`` / ``migrate`` 不重复插入。
@@ -217,6 +218,8 @@ def _audit(
     old: dict[str, Any] | None,
     new: dict[str, Any] | None,
     reason: str | None = None,
+    *,
+    strict: bool = False,
 ) -> None:
     audit.record(
         action,
@@ -226,6 +229,7 @@ def _audit(
         old=old,
         new=new,
         reason=reason,
+        strict=strict,
     )
 
 
@@ -445,6 +449,90 @@ def delete_task(task_id: str) -> str:
         return "not-found"
     _audit("tasks-delete", task_id, row, None, reason="硬删除，不保留墓碑")
     return "deleted"
+
+
+# 单条 prune 审计记录最多携带的任务数，保证 JSONL 单行大小有上界。
+_PRUNE_AUDIT_BATCH = 64
+
+
+def _prune_victims(rows: list[dict[str, Any]], cutoff: date) -> list[dict[str, Any]]:
+    victims: list[dict[str, Any]] = []
+    for row in rows:
+        if row["status"] not in (STATUS_DONE, STATUS_SKIPPED):
+            continue
+        stamp = str(row.get("done_ts") or row.get("updated_ts") or "")
+        try:
+            stamp_day = date.fromisoformat(stamp[:10])
+        except ValueError:
+            continue
+        if stamp_day < cutoff:
+            victims.append(row)
+    return victims
+
+
+def prune_tasks(older_than_days: int, *, dry_run: bool = False) -> list[dict[str, Any]]:
+    """清理 N 天前的 done / skipped 任务；open 一律不动。返回将被/已被清理的行。"""
+    if older_than_days < 1:
+        raise core.Validation("--older-than 必须 ≥ 1（天）")
+    cutoff = resolve_today() - timedelta(days=older_than_days)
+    if dry_run:
+        return _prune_victims(load_all(), cutoff)
+
+    con = _connect_write()
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        # 选 victims 与删除必须在同一写事务内：并发 undo 若先拿到写锁，
+        # 这里的 SELECT 会看到 open 状态，绝不会删掉已恢复的任务。
+        rows = [
+            dict(r)
+            for r in con.execute(
+                "SELECT id, title, due_date, start_time, end_time, category, status,"
+                " done_ts, source, created_ts, updated_ts FROM tasks"
+                " WHERE status IN (?, ?) ORDER BY due_date, id",
+                (STATUS_DONE, STATUS_SKIPPED),
+            ).fetchall()
+        ]
+        victims = _prune_victims(rows, cutoff)
+        cur = con.executemany(
+            "DELETE FROM tasks WHERE id = ? AND status IN (?, ?)",
+            [(r["id"], STATUS_DONE, STATUS_SKIPPED) for r in victims],
+        )
+        if cur.rowcount != len(victims):
+            raise core.Conflict("tasks prune: 有任务在删除前状态已变化，事务回滚")
+        con.commit()
+    except Exception:
+        con.rollback()
+        raise
+    finally:
+        con.close()
+    if not victims:
+        return []
+    _mirror_tasks()
+
+    reason = f"清理早于 {cutoff.isoformat()} 的 done/skipped（保留最近 {older_than_days} 天）"
+    try:
+        for start in range(0, len(victims), _PRUNE_AUDIT_BATCH):
+            batch = victims[start : start + _PRUNE_AUDIT_BATCH]
+            _audit(
+                "tasks-prune",
+                "-",
+                {
+                    "cutoff": cutoff.isoformat(),
+                    "older_than_days": older_than_days,
+                    "count": len(batch),
+                    "offset": start,
+                    "total": len(victims),
+                    "tasks": [{"id": r["id"], "status": r["status"], "done_ts": r["done_ts"]} for r in batch],
+                },
+                None,
+                reason=reason,
+                strict=True,
+            )
+    except (OSError, ValueError, TypeError, sqlite3.Error, core.Conflict) as e:
+        raise core.Validation(
+            f"tasks: prune 审计写入失败，已清理 {len(victims)} 条但无法完整追溯：{e}"
+        ) from e
+    return victims
 
 
 # ----------------------------------------------------------------- 每日固定
@@ -924,6 +1012,20 @@ def run(args: argparse.Namespace) -> int:
             print(f"tasks: 已生成 {len(created)} 条每日固定项{suffix}", file=sys.stderr)
             return 0
 
+        if action == "prune":
+            older = getattr(args, "older_than", None)
+            if older is None:
+                print("tasks: prune 需要 --older-than N（天）", file=sys.stderr)
+                return 3
+            victims = prune_tasks(int(older), dry_run=args.dry_run)
+            if args.dry_run:
+                for row in victims:
+                    print(row["id"])
+                print(f"tasks: dry-run 将清理 {len(victims)} 条旧任务", file=sys.stderr)
+                return 0
+            print(f"tasks: 已清理 {len(victims)} 条超过 {older} 天的 done/skipped 任务", file=sys.stderr)
+            return 0
+
         if action == "migrate":
             mig = migrate(dry_run=args.dry_run)
             if args.dry_run:
@@ -959,7 +1061,19 @@ def register(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     st = sub.add_parser("tasks", help="任务清单：DB 为唯一真相，tasks.md 为导出视图")
     st.add_argument(
         "tasks_action",
-        choices=["list", "export", "show", "add", "done", "undo", "edit", "delete", "prep", "migrate"],
+        choices=[
+            "list",
+            "export",
+            "show",
+            "add",
+            "done",
+            "undo",
+            "edit",
+            "delete",
+            "prep",
+            "migrate",
+            "prune",
+        ],
         help="子动作",
     )
     st.add_argument("pos_id", nargs="?", default=None, help="任务 id（位置参数）")
@@ -973,6 +1087,9 @@ def register(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     st.add_argument("--daily", action="store_true", help="新增为每日固定模板（td-daily-slug）")
     st.add_argument("--date", help="prep：生成哪一天 YYYY-MM-DD（默认今天）")
     st.add_argument("--days", type=int, default=1, help="prep：从当天起预生成未来 N 天（默认 1；2 = 含明天）")
+    st.add_argument(
+        "--older-than", dest="older_than", type=int, help="prune：清理多少天前的 done/skipped（天，≥1）"
+    )
     st.add_argument("--now", help="覆盖当前时刻（ISO 8601，测试 / 回溯用；缺省取本机时钟）")
     st.add_argument("--dry-run", action="store_true", help="只预演，不落盘")
     st.add_argument("--json", action="store_true", help="list/show 输出 JSON")

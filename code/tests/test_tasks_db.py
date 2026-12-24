@@ -659,5 +659,151 @@ class TestTaskIdValidation(TasksCase):
         self.assertTrue(any(re.fullmatch(r"td-\d{8}-task-[0-9a-f]{6}", tid) for tid in ids), ids)
 
 
+class TestPrune(TasksCase):
+    def test_prune_removes_old_done_and_skipped_keeps_recent_and_open(self):
+        old = "2026-01-01T10:00:00+08:00"
+        recent = "2026-11-10T10:00:00+08:00"
+        self.cli("tasks", "add", "--id", "td-old-done", "--title", "旧完成", "--now", old)
+        self.cli("tasks", "done", "td-old-done", "--now", old)
+        self.cli("tasks", "add", "--id", "td-recent-done", "--title", "新完成", "--now", recent)
+        self.cli("tasks", "done", "td-recent-done", "--now", recent)
+        self.cli("tasks", "add", "--id", "td-old-open", "--title", "旧未完成", "--now", old)
+        self.cli("tasks", "add", "--id", "td-old-skip", "--title", "旧跳过", "--now", old)
+        self.cli("tasks", "edit", "td-old-skip", "--status", "skipped", "--now", old)
+
+        rc, out, err = self.cli("tasks", "prune", "--older-than", "30", "--dry-run", "--now", NOW)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("td-old-done", out)
+        self.assertIn("td-old-skip", out)
+        self.assertNotIn("td-recent-done", out)
+        self.assertEqual(len(self.rows()), 4, "dry-run 不得删行")
+
+        rc, _, err = self.cli("tasks", "prune", "--older-than", "30", "--now", NOW)
+        self.assertEqual(rc, 0, err)
+        ids = {r["id"] for r in self.rows()}
+        self.assertNotIn("td-old-done", ids)
+        self.assertNotIn("td-old-skip", ids)
+        self.assertIn("td-recent-done", ids)
+        self.assertIn("td-old-open", ids, "open 任务再旧也不能被 prune 删")
+        actions = [
+            json.loads(x)["action"]
+            for x in (self.ws / "state" / "audit.jsonl").read_text(encoding="utf-8").splitlines()
+            if x.strip()
+        ]
+        self.assertIn("tasks-prune", actions)
+
+    def test_prune_requires_positive_older_than(self):
+        rc, _, err = self.cli("tasks", "prune")
+        self.assertEqual(rc, 3, err)
+        rc, _, err = self.cli("tasks", "prune", "--older-than", "0")
+        self.assertEqual(rc, 3, err)
+
+    def test_prune_audit_lines_bounded_for_many_victims(self):
+        stamp = "2026-01-01T10:00:00+08:00"
+        expected = {f"td-old-{i:04d}" for i in range(1500)}
+        con = self.db()
+        con.execute(
+            """CREATE TABLE IF NOT EXISTS tasks (
+                 id TEXT PRIMARY KEY, title TEXT NOT NULL, due_date TEXT,
+                 start_time TEXT, end_time TEXT, category TEXT NOT NULL DEFAULT '',
+                 status TEXT NOT NULL CHECK (status IN ('open', 'done', 'skipped')),
+                 done_ts TEXT, source TEXT NOT NULL DEFAULT 'tasks.md',
+                 created_ts TEXT NOT NULL, updated_ts TEXT NOT NULL)"""
+        )
+        con.executemany(
+            """INSERT INTO tasks (id,title,due_date,start_time,end_time,category,status,
+                 done_ts,source,created_ts,updated_ts) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            [
+                (tid, "旧完成", "2026-01-01", None, None, "", "done", stamp, "tasks.md", stamp, stamp)
+                for tid in sorted(expected)
+            ],
+        )
+        con.commit()
+        con.close()
+
+        rc, _, err = self.cli("tasks", "prune", "--older-than", "30", "--now", NOW)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.rows(), [])
+
+        raw_lines = (self.ws / "state" / "audit.jsonl").read_bytes().splitlines()
+        self.assertTrue(raw_lines)
+        self.assertLessEqual(max(len(line) for line in raw_lines), 16384, "单条审计行必须有大小上界")
+        events = [json.loads(line) for line in raw_lines if line.strip()]
+        prune_events = [e for e in events if e["action"] == "tasks-prune"]
+        self.assertTrue(prune_events)
+        recorded = {task["id"] for e in prune_events for task in (e.get("old") or {}).get("tasks") or []}
+        self.assertEqual(recorded, expected, "清理的每条任务都必须留下可追溯记录")
+        self.assertEqual(sum(e["old"]["count"] for e in prune_events), len(expected))
+
+    def test_prune_rechecks_status_after_write_lock(self):
+        from unittest import mock  # noqa: PLC0415
+
+        import rtc_clock  # noqa: PLC0415
+        import rtc_core  # noqa: PLC0415
+        import rtc_db  # noqa: PLC0415
+        import rtc_tasks  # noqa: PLC0415
+
+        old = "2026-01-01T10:00:00+08:00"
+        self.cli("tasks", "add", "--id", "td-old-done", "--title", "旧完成", "--now", old)
+        self.cli("tasks", "done", "td-old-done", "--now", old)
+        self.cli("tasks", "add", "--id", "td-old-skip", "--title", "旧跳过", "--now", old)
+        self.cli("tasks", "edit", "td-old-skip", "--status", "skipped", "--now", old)
+
+        prev_workspace = rtc_core.WORKSPACE
+        rtc_core.set_workspace(self.ws)
+        rtc_clock.set_test_now(NOW, force=True)
+        try:
+            orig_connect = rtc_tasks._connect_write
+
+            def racing_connect():
+                # 模拟并发 tasks undo 先拿到写锁，把旧 done 恢复成 open。
+                other = rtc_db.tasks_write_connection(rtc_core.WORKSPACE)
+                try:
+                    other.execute("BEGIN IMMEDIATE")
+                    other.execute(
+                        "UPDATE tasks SET status = 'open', done_ts = NULL WHERE id = ?",
+                        ("td-old-done",),
+                    )
+                    other.commit()
+                finally:
+                    other.close()
+                return orig_connect()
+
+            with mock.patch.object(rtc_tasks, "_connect_write", side_effect=racing_connect):
+                victims = rtc_tasks.prune_tasks(30)
+            self.assertEqual([v["id"] for v in victims], ["td-old-skip"])
+            ids = {r["id"] for r in self.rows()}
+            self.assertIn("td-old-done", ids, "写锁前恢复 open 的任务不得被删除")
+            self.assertNotIn("td-old-skip", ids)
+        finally:
+            rtc_clock.set_test_now(None, force=True)
+            rtc_core.set_workspace(prev_workspace)
+
+    def test_prune_audit_failure_is_visible(self):
+        from unittest import mock  # noqa: PLC0415
+
+        import rtc_audit  # noqa: PLC0415
+        import rtc_clock  # noqa: PLC0415
+        import rtc_core  # noqa: PLC0415
+        import rtc_tasks  # noqa: PLC0415
+
+        old = "2026-01-01T10:00:00+08:00"
+        self.cli("tasks", "add", "--id", "td-old-done", "--title", "旧完成", "--now", old)
+        self.cli("tasks", "done", "td-old-done", "--now", old)
+
+        prev_workspace = rtc_core.WORKSPACE
+        rtc_core.set_workspace(self.ws)
+        rtc_clock.set_test_now(NOW, force=True)
+        try:
+            with (
+                mock.patch.object(rtc_audit, "_append_line", side_effect=OSError("audit down")),
+                self.assertRaises(rtc_core.Validation),
+            ):
+                rtc_tasks.prune_tasks(30)
+        finally:
+            rtc_clock.set_test_now(None, force=True)
+            rtc_core.set_workspace(prev_workspace)
+
+
 if __name__ == "__main__":
     unittest.main()
