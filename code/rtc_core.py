@@ -33,7 +33,7 @@ from collections.abc import Callable, Iterator
 from copy import deepcopy
 from datetime import UTC, date, datetime, time, timedelta, timezone, tzinfo
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, TypeVar, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import rtc_archive as archive
@@ -312,6 +312,28 @@ def set_workspace(path: Path) -> None:
     rtc_clock.set_workspace(path)
 
 
+_SHARE_WAIT_S = 1.0
+_T = TypeVar("_T")
+
+
+def _wait_out_sharing(op: Callable[[], _T]) -> _T:
+    """Windows 上文件正被别的进程占用时，等它放手再做这一次文件操作。
+
+    Python 在 Windows 打开的文件不允许被替换：有人在读，``os.replace`` 就报
+    WinError 5；替换进行的瞬间去读则报 EACCES。两者通常只有几毫秒，却会让整次
+    ``due`` 崩掉、那一轮不响。这里只重做同一个文件操作，不重新判定；到时限仍
+    不行就原样抛出，真正的权限问题不会被藏起来。
+    """
+    deadline = _time.monotonic() + _SHARE_WAIT_S
+    while True:
+        try:
+            return op()
+        except PermissionError:
+            if os.name != "nt" or _time.monotonic() >= deadline:
+                raise
+        _time.sleep(0.005)
+
+
 def load_json(path: Path) -> Any:
     """读 JSON；读坏了就给一行可读诊断，绝不抛 Traceback 给调度器。
 
@@ -322,7 +344,7 @@ def load_json(path: Path) -> Any:
     并且只读不写——坏文件原样保留，留待人工或备份恢复。
     """
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(_wait_out_sharing(lambda: path.read_text(encoding="utf-8")))
     except json.JSONDecodeError as e:
         raise Validation(
             f"{path} 不是合法 JSON（第 {e.lineno} 行第 {e.colno} 列：{e.msg}）；"
@@ -575,6 +597,17 @@ def atomic_write(
     payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
     new_digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
+    def publish() -> None:
+        # 临门再验：把 check 与 replace 之间的窗口缩到一次原子系统调用。
+        # 等别人放手期间每试一次都重验，等来的改动照样按冲突拒绝，绝不盖掉。
+        if expected_digest is not None and file_digest(path) != expected_digest:
+            raise Conflict(f"{path.name} 在写入期间被改动过")
+        if expected_rev is not None and path.exists():
+            found = load_json(path).get("rev", 0)
+            if int(found) != expected_rev:
+                raise Conflict(f"rev 在写入期间已变：期望 {expected_rev}，实际 {found}")
+        os.replace(tmp, path)
+
     with _exclusive_file_lock(path):
         if expected_digest is not None and file_digest(path) != expected_digest:
             raise Conflict(f"{path.name} 在读取之后被改动过")
@@ -589,10 +622,7 @@ def atomic_write(
                 fh.write(payload)
                 fh.flush()
                 os.fsync(fh.fileno())
-            # 临门再验：把 check 与 replace 之间的窗口缩到一次原子系统调用
-            if expected_digest is not None and file_digest(path) != expected_digest:
-                raise Conflict(f"{path.name} 在写入期间被改动过")
-            os.replace(tmp, path)
+            _wait_out_sharing(publish)
             if on_published is not None:
                 on_published()
         except BaseException:
