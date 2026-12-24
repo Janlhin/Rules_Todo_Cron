@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -2115,6 +2116,91 @@ class TestPostponeRollbackPreservesConcurrentEdit(RtcCase):
         rb = json.loads(rtc.ROUTINE.read_text(encoding="utf-8"))
         report = next(x for x in rb["alarmWindows"] if x["id"] == "report")
         self.assertEqual(report["start"], "16:00", "临门再验必须拒绝把并发编辑覆盖掉")
+
+
+@unittest.skipUnless(os.name == "nt", "只有 Windows 的强制共享模式会让读写互相挡住")
+class TestLedgerSharingViolation(unittest.TestCase):
+    """别的进程正好开着 alarms.json 时，读写要等它放手，不能让整次 due 崩掉。
+
+    Windows 上 Python 打开的文件不允许被替换：`os.replace` 报 WinError 5；替换进行
+    的瞬间去读则报 EACCES。两者都只持续几毫秒。等的只是这一次文件操作，不重新判定，
+    所以 rev / 摘要冲突照旧拒绝，也不会多投一次。
+    """
+
+    def setUp(self):
+        d = tempfile.mkdtemp(prefix="rtc-share-")
+        self.addCleanup(shutil.rmtree, d, True)
+        self.path = Path(d) / "alarms.json"
+        self.path.write_text('{"rev": 1}', encoding="utf-8")
+
+    def _release_later(self, release, delay=0.2):
+        import threading
+
+        timer = threading.Timer(delay, release)
+        self.addCleanup(timer.join)
+        timer.start()
+
+    def _leftovers(self):
+        return list(self.path.parent.glob("*.tmp"))
+
+    def test_write_waits_for_a_reader(self):
+        reader = self.path.open(encoding="utf-8")
+        self.addCleanup(reader.close)
+        self._release_later(reader.close)
+        rtc.atomic_write(self.path, {"rev": 2}, expected_rev=1)
+        self.assertEqual(json.loads(self.path.read_text(encoding="utf-8")), {"rev": 2})
+        self.assertEqual(self._leftovers(), [])
+
+    def test_read_waits_for_an_exclusive_holder(self):
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateFileW.restype = ctypes.c_void_p
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        # GENERIC_READ、共享模式 0（谁都不许再开）、OPEN_EXISTING
+        handle = kernel32.CreateFileW(str(self.path), 0x80000000, 0, None, 3, 0, None)
+        self.assertNotEqual(handle, ctypes.c_void_p(-1).value, "没能独占打开")
+        self._release_later(lambda: kernel32.CloseHandle(handle))
+        self.assertEqual(rtc.load_json(self.path), {"rev": 1})
+
+    def test_change_made_while_waiting_is_not_overwritten(self):
+        """等待期间内容被不守锁的工具改了：必须按冲突拒绝，不能等到了就盖上去。"""
+        real_replace = rtc.os.replace
+        for guard in ("rev", "digest"):
+            with self.subTest(guard):
+                self.path.write_text('{"rev": 1}', encoding="utf-8")
+                rev = 1 if guard == "rev" else None
+                digest = rtc.file_digest(self.path) if guard == "digest" else None
+                state = {"failed": False, "edited": False}
+
+                def first_replace_fails(src, dst, *args, st=state, **kwargs):
+                    if not st["failed"]:
+                        st["failed"] = True
+                        # 第一次发布撞共享冲突，让写入进入重试等待窗口
+                        raise PermissionError(13, "被其他进程占用", str(dst))
+                    return real_replace(src, dst, *args, **kwargs)
+
+                def edit_during_wait(_seconds, st=state):
+                    if st["failed"] and not st["edited"]:
+                        # 在等待窗口内同步落盘外部改动，不依赖定时线程与句柄共享语义
+                        st["edited"] = True
+                        self.path.write_text('{"rev": 7}', encoding="utf-8")
+
+                with (
+                    unittest.mock.patch.object(rtc.os, "replace", first_replace_fails),
+                    unittest.mock.patch.object(rtc._time, "sleep", edit_during_wait),
+                    self.assertRaises(rtc.Conflict),
+                ):
+                    rtc.atomic_write(self.path, {"rev": 2}, expected_rev=rev, expected_digest=digest)
+                self.assertTrue(state["edited"], "外部改动必须在等待窗口内发生")
+                self.assertEqual(json.loads(self.path.read_text(encoding="utf-8")), {"rev": 7})
+                self.assertEqual(self._leftovers(), [])
+
+    def test_gives_up_when_the_file_stays_open(self):
+        with self.path.open(encoding="utf-8"), self.assertRaises(PermissionError):
+            rtc.atomic_write(self.path, {"rev": 2}, expected_rev=1)
+        self.assertEqual(json.loads(self.path.read_text(encoding="utf-8")), {"rev": 1})
+        self.assertEqual(self._leftovers(), [])
 
 
 class TestLockOwnership(unittest.TestCase):
