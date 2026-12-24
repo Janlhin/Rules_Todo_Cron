@@ -193,7 +193,7 @@ python rtc.py --workspace <dir> due --bootstrap
 - `rtc_due.py` 在 due 前后只读数 `history.db` 的 `recovery` 事件；只有本次**新产生**
   recovery 事件才调用 `rtc_due_wake.maybe_wake()`。健康 tick（心跳新鲜、账本当天）
   不产生 recovery 事件 → 0 次模型调用、连 `rtc_wake.py` 都不跑。
-- `maybe_wake()` 先拿 `state/.due-wake.lock`（600s stale），再隐藏执行只读
+- `maybe_wake()` 先拿 `state/.due-wake.lock`（持久 sidecar + 操作系统字节锁，不按 mtime 判陈旧、不删除锁文件；其他进程持锁时记 `skipped_locked` 跳过本次唤醒，进程退出由内核释放锁），再隐藏执行只读
   `rtc_wake.py`；输出为空立即退出（空素材绝不启模型）。
 - 素材非空才调 Hermes 自带非交互入口：
   `hermes chat --query-file <temp> --oneshot -Q --source tool --in <ws> --max-turns 8 --run-budget 115`

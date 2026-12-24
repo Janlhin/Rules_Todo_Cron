@@ -16,7 +16,8 @@
   - 单日硬上限默认 3 次（``RTC_WAKE_DAILY_CAP`` 可调，0 = 关闭唤醒）；
   - 失败不自动重试：标记已由 rtc_wake 落盘，且同一 identity 在日志里已有一条
     model_call 记录时直接跳过，避免每 5 分钟重试风暴；
-  - ``state/.due-wake.lock`` 防止与下一 tick 重叠；超时/异常都会释放锁。
+  - ``state/.due-wake.lock`` 是核心层文件锁 sidecar，防止与下一 tick 重叠；持锁由
+    操作系统内核保证，进程退出自动释放，不按 mtime 判陈旧、不删除锁文件。
 """
 
 from __future__ import annotations
@@ -42,11 +43,11 @@ import rtc_history as hist  # noqa: E402
 
 WAKE_TIMEOUT_SEC = 45
 HERMES_TIMEOUT_SEC = 120
-LOCK_STALE_SEC = 600
 DAILY_CAP_DEFAULT = 3
 MAX_TURNS = 8
 MAX_REPLY_CHARS = 4000
 
+#: 传给 core._exclusive_file_lock 的路径；sidecar 自动落到 ``.due-wake.lock``。
 LOCK_NAME = ".due-wake.lock"
 LOG_NAME = "wake-calls.jsonl"
 MARKER_NAME = ".wake-material.json"
@@ -143,33 +144,25 @@ def _daily_cap() -> int:
     return max(0, cap)
 
 
-def _acquire_lock(workspace: Path) -> Path | None:
-    lock = workspace / "state" / LOCK_NAME
+def _try_acquire_lock(workspace: Path) -> contextlib.ExitStack | None:
+    """非阻塞获取唤醒互斥锁；拿到返回退出栈（close 释放），忙/失败返回 None。
+
+    复用核心层持久 sidecar + 内核文件锁：进程一死内核自动释放，不再按 mtime
+    删锁重建，避免两个进程同时清理陈旧锁时互相删掉新锁、一起进入临界区。
+    """
+    state = workspace / "state"
     try:
-        lock.parent.mkdir(parents=True, exist_ok=True)
+        state.mkdir(parents=True, exist_ok=True)
     except OSError:
         return None
-    for _ in range(2):
-        try:
-            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(json.dumps({"pid": os.getpid(), "at": _now_local_iso()}))
-            return lock
-        except FileExistsError:
-            try:
-                age = time.time() - lock.stat().st_mtime
-            except OSError:
-                return None
-            if age > LOCK_STALE_SEC:
-                try:
-                    lock.unlink()
-                except OSError:
-                    return None
-                continue
-            return None
-        except OSError:
-            return None
-    return None
+    stack = contextlib.ExitStack()
+    try:
+        target = state / LOCK_NAME.removesuffix(".lock")
+        stack.enter_context(core._exclusive_file_lock(target, wait_s=0))
+    except (core.Conflict, OSError):
+        stack.close()
+        return None
+    return stack
 
 
 def _run_hidden(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[bytes]:
@@ -278,7 +271,7 @@ def run_hermes_process(query_file: Path, workspace: Path, timeout: float) -> tup
 def maybe_wake(workspace: Path, *, now: str | None = None) -> str:
     """停摆恢复后的唤醒入口；成功返回模型回复（可追加到 due stdout），否则空串。"""
     ws = Path(workspace)
-    lock = _acquire_lock(ws)
+    lock = _try_acquire_lock(ws)
     if lock is None:
         _log(ws, "gate", "skipped_locked")
         return ""
@@ -368,5 +361,4 @@ def maybe_wake(workspace: Path, *, now: str | None = None) -> str:
                 with contextlib.suppress(OSError):
                     query_path.unlink(missing_ok=True)
     finally:
-        with contextlib.suppress(OSError):
-            lock.unlink(missing_ok=True)
+        lock.close()
