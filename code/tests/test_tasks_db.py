@@ -452,6 +452,97 @@ class TestExportView(TasksCase):
         self.assertNotIn("td-today", md)
         self.assertIn("## Today（2026-11-17）", md)
 
+    def test_done_falls_back_when_task_line_has_no_preceding_heading(self):
+        self.cli("tasks", "add", "--id", "td-today", "--title", "今天", "--due", "2026-11-17", "--now", NOW)
+        (self.ws / "tasks.md").write_text(
+            "# tasks\n"
+            "\n"
+            "- [ ] td-orphan 标题前的游离任务行\n"
+            "\n"
+            "## Today（2026-11-17）\n"
+            "\n"
+            "- [ ] td-today 今天\n",
+            encoding="utf-8",
+        )
+        rc, _, err = self.cli("tasks", "done", "td-today", "--now", NOW)
+        self.assertEqual(rc, 0, err)
+        md = (self.ws / "tasks.md").read_text(encoding="utf-8")
+        self.assertIn("## Today（2026-11-17）", md)
+        self.assertNotIn("td-today", md)
+        self.assertIn("（无）", md.split("## Today（2026-11-17）")[1])
+
+    def test_export_view_writers_are_serialized_and_use_distinct_temp_files(self):
+        import contextlib
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+
+        import rtc_clock
+        import rtc_core as core
+        import rtc_tasks as tasks
+
+        self.cli("tasks", "add", "--id", "td-a", "--title", "A", "--due", "2026-11-17", "--now", NOW)
+        self.cli("tasks", "add", "--id", "td-b", "--title", "B", "--due", "2026-11-17", "--now", NOW)
+        md = self.ws / "tasks.md"
+
+        orig_ws = core.WORKSPACE
+        orig_now = rtc_clock._TEST_NOW
+        orig_lock = core._exclusive_file_lock
+        orig_replace = tasks.os.replace
+        gate = threading.Event()
+        locked = threading.Event()
+        inner_done = threading.Event()
+        claim = threading.Lock()
+        tmp_names: list[str] = []
+
+        def record_replace(src, dst):
+            tmp_names.append(Path(src).name)
+            return orig_replace(src, dst)
+
+        @contextlib.contextmanager
+        def gated_lock(path):
+            with claim:
+                first = not locked.is_set()
+                if first:
+                    locked.set()
+            with orig_lock(path):
+                if first:
+                    gate.wait(timeout=5)
+                yield
+
+        core.set_workspace(self.ws)
+        rtc_clock.set_test_now(NOW, force=True)
+        self.assertEqual(tasks.set_done("td-a"), "done")
+        core._exclusive_file_lock = gated_lock
+        tasks.os.replace = record_replace
+
+        def inner():
+            tasks.export_markdown()
+            inner_done.set()
+
+        expected = ""
+        try:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                outer = pool.submit(tasks._remove_export_line, "td-a")
+                self.assertTrue(locked.wait(timeout=5))
+                pool.submit(inner)
+                self.assertFalse(inner_done.wait(timeout=0.05), "全量导出必须等增量写释放锁")
+                gate.set()
+                self.assertTrue(outer.result(timeout=5))
+                self.assertTrue(inner_done.wait(timeout=5))
+            expected = tasks.render_markdown()
+        finally:
+            gate.set()
+            tasks.os.replace = orig_replace
+            core._exclusive_file_lock = orig_lock
+            rtc_clock._TEST_NOW = orig_now
+            core.set_workspace(orig_ws)
+
+        self.assertEqual(len(tmp_names), 2)
+        self.assertEqual(len(set(tmp_names)), 2, "两次写不能共用临时文件名")
+        self.assertTrue(all(name != "tasks.md.tmp" for name in tmp_names))
+        self.assertEqual(list(self.ws.glob("*.tmp")), [])
+        self.assertEqual(md.read_text(encoding="utf-8"), expected)
+
 
 class TestPrep(TasksCase):
     def test_prep_idempotent_same_day_new_instance_next_day(self):

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sqlite3
 import sys
@@ -698,52 +699,61 @@ def render_markdown(rows: list[dict[str, Any]] | None = None, *, today: date | N
     return "".join(out)
 
 
+def _write_export_view(md: Path, content: str) -> None:
+    """原子替换 tasks.md 视图；每次写用独立临时文件，失败时清理。"""
+    tmp = md.with_name(f".{md.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    try:
+        tmp.write_text(content, encoding="utf-8")
+        os.replace(tmp, md)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def export_markdown() -> Path:
     """把 DB 重新生成到 tasks.md；写失败抛错由命令层兜底。"""
     md = tasks_md()
     md.parent.mkdir(parents=True, exist_ok=True)
-    tmp = md.with_name(md.name + ".tmp")
-    tmp.write_text(render_markdown(), encoding="utf-8")
-    import os
-
-    os.replace(tmp, md)
+    with core._exclusive_file_lock(md):
+        _write_export_view(md, render_markdown())
     return md
 
 
 def _remove_export_line(task_id: str) -> bool:
     """done 的增量导出：从现有 tasks.md 移除该任务行，不重读全表（#246）。
 
-    前提不满足（文件缺失 / Today 标题不是今天 / 找不到该行）返回 False，
+    前提不满足（文件缺失 / Today 标题不是今天 / 找不到该行 / 无前置分区标题）返回 False，
     调用方回退到全量 export_markdown，不静默留下过期视图。
     """
     md = tasks_md()
-    if not md.exists():
-        return False
-    try:
-        text = md.read_text(encoding="utf-8")
-    except OSError:
-        return False
-    if f"## Today（{resolve_today().isoformat()}）" not in text:
-        return False
-    prefix = f"- [ ] {task_id} "
-    lines = text.splitlines(keepends=True)
-    idx = next((i for i, line in enumerate(lines) if line.startswith(prefix)), None)
-    if idx is None:
-        return False
-    del lines[idx]
-    sec_start = next(i for i in range(idx - 1, -1, -1) if lines[i].startswith("## "))
-    sec_end = next((i for i in range(sec_start + 1, len(lines)) if lines[i].startswith("## ")), len(lines))
-    if not any(line.startswith("- [") for line in lines[sec_start:sec_end]) and not any(
-        "（无）" in line for line in lines[sec_start:sec_end]
-    ):
-        last = max(i for i in range(sec_start, sec_end) if lines[i].strip())
-        lines.insert(last + 1, "（无）\n")
-    import os
-
-    tmp = md.with_name(md.name + ".tmp")
-    tmp.write_text("".join(lines), encoding="utf-8")
-    os.replace(tmp, md)
-    return True
+    with core._exclusive_file_lock(md):
+        if not md.exists():
+            return False
+        try:
+            text = md.read_text(encoding="utf-8")
+        except OSError:
+            return False
+        if f"## Today（{resolve_today().isoformat()}）" not in text:
+            return False
+        prefix = f"- [ ] {task_id} "
+        lines = text.splitlines(keepends=True)
+        idx = next((i for i, line in enumerate(lines) if line.startswith(prefix)), None)
+        if idx is None:
+            return False
+        del lines[idx]
+        sec_start = next((i for i in range(idx - 1, -1, -1) if lines[i].startswith("## ")), None)
+        if sec_start is None:
+            return False
+        sec_end = next(
+            (i for i in range(sec_start + 1, len(lines)) if lines[i].startswith("## ")), len(lines)
+        )
+        if not any(line.startswith("- [") for line in lines[sec_start:sec_end]) and not any(
+            "（无）" in line for line in lines[sec_start:sec_end]
+        ):
+            last = max(i for i in range(sec_start, sec_end) if lines[i].strip())
+            lines.insert(last + 1, "（无）\n")
+        _write_export_view(md, "".join(lines))
+        return True
 
 
 # ----------------------------------------------------------------- 摘要注入
