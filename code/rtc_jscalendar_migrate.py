@@ -128,8 +128,8 @@ def _save_manifest(workspace: Path, manifest: dict[str, Any]) -> None:
 def apply_migration(workspace: Path, *, dry_run: bool = False) -> dict[str, Any]:
     """投影旧目录事件到 JSC 账本，并归档旧真相文件。
 
-    ``dry_run=True`` 只返回计划，不写任何文件。已迁移工作区重跑：账本按现有事件重建，
-    已归档来源不重复拷贝，产物稳定。
+    ``dry_run=True`` 只返回计划，不写任何文件。已迁移工作区重跑不改写账本，
+    仅补拷缺失的归档来源并刷新归档清单，保留迁移后的编辑与新增事件。
     """
     plan = plan_migration(workspace)
     if dry_run:
