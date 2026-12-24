@@ -490,6 +490,7 @@ class TestExportView(TasksCase):
         orig_replace = tasks.os.replace
         gate = threading.Event()
         locked = threading.Event()
+        holding = threading.Event()
         inner_done = threading.Event()
         claim = threading.Lock()
         tmp_names: list[str] = []
@@ -506,6 +507,7 @@ class TestExportView(TasksCase):
                     locked.set()
             with orig_lock(path):
                 if first:
+                    holding.set()
                     gate.wait(timeout=5)
                 yield
 
@@ -523,7 +525,7 @@ class TestExportView(TasksCase):
         try:
             with ThreadPoolExecutor(max_workers=2) as pool:
                 outer = pool.submit(tasks._remove_export_line, "td-a")
-                self.assertTrue(locked.wait(timeout=5))
+                self.assertTrue(holding.wait(timeout=5))
                 pool.submit(inner)
                 self.assertFalse(inner_done.wait(timeout=0.05), "全量导出必须等增量写释放锁")
                 gate.set()
