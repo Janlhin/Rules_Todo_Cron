@@ -231,46 +231,58 @@ def _routine_events(
 
 def _sync_routine_to_jsc(workspace: Path, routine: dict[str, Any], ref_day: date) -> int:
     """只替换窗口投影。其他事件不经旧格式转换，保留原生字段和扩展。"""
-    # 读路径允许跳过坏记录，写回时不能用过滤后的结果覆盖原件。
-    try:
-        envelope = _read_json(store.store_path(workspace))
-        if not envelope or not isinstance(envelope.get("events"), list):
-            raise ics.IcsError("JSCalendar 账本格式错误，停止同步")
-        for event in envelope["events"]:
-            jsc.validate_event(event)
-    except (json.JSONDecodeError, jsc.JSCalendarError) as exc:
-        raise ics.IcsError(f"JSCalendar 账本无效，停止同步：{exc}") from exc
-    existing = store.all_events(envelope)
-    by_alias: dict[str, dict[str, Any]] = {}
-    routine_uids: set[str] = set()
-    for event in existing:
-        rid = (event.get("x-rtc:source") or {}).get("routineId")
-        if rid:
-            routine_uids.add(event["uid"])
-            by_alias[rid] = event
-        elif aliases := event.get("x-rtc:aliases"):
-            # 从旧 ICS 迁入的窗口可能只有首个别名，没有 source。
-            by_alias.setdefault(aliases[0], event)
+    # 函数内懒加载 core，避免 core → ics_sync → core 的模块级环。
+    import rtc_core as core  # noqa: PLC0415
 
-    projected = store.empty_envelope()
-    zone = events._routine_timezone(workspace)
-    for ev, prior in _routine_events(workspace, routine, ref_day, by_alias):
+    path = store.store_path(workspace)
+    # 与事件写路径共用同一把排他锁：读账本、构建投影、复核摘要、落盘全程在锁内，
+    # 不让并发 create 在读取之后、写回之前把事件落进账本却被整份覆盖。
+    with core._exclusive_file_lock(path):
+        # 读路径允许跳过坏记录，写回时不能用过滤后的结果覆盖原件。
         try:
-            obj = store.legacy_to_jsc(ev, time_zone=zone)
-            store.upsert_event(projected, obj)
-        except jsc.JSCalendarError as exc:
-            # 秋季重复时刻等不能无歧义投影，保留原记录，不影响其他窗口。
-            routine_uids.discard(ev["uid"])
-            print(f"routine: {ev['uid']} 无法投影到 JSCalendar：{exc}", file=sys.stderr)
-            continue
-        if prior is not None:
-            routine_uids.add(prior["uid"])
+            envelope = _read_json(path)
+            if not envelope or not isinstance(envelope.get("events"), list):
+                raise ics.IcsError("JSCalendar 账本格式错误，停止同步")
+            for event in envelope["events"]:
+                jsc.validate_event(event)
+        except (json.JSONDecodeError, jsc.JSCalendarError) as exc:
+            raise ics.IcsError(f"JSCalendar 账本无效，停止同步：{exc}") from exc
+        digest = core.file_digest(path)
+        existing = store.all_events(envelope)
+        by_alias: dict[str, dict[str, Any]] = {}
+        routine_uids: set[str] = set()
+        for event in existing:
+            rid = (event.get("x-rtc:source") or {}).get("routineId")
+            if rid:
+                routine_uids.add(event["uid"])
+                by_alias[rid] = event
+            elif aliases := event.get("x-rtc:aliases"):
+                # 从旧 ICS 迁入的窗口可能只有首个别名，没有 source。
+                by_alias.setdefault(aliases[0], event)
 
-    envelope["events"] = [e for e in existing if e["uid"] not in routine_uids] + store.all_events(projected)
-    envelope["aliases"] = {
-        alias: e["uid"] for e in envelope["events"] for alias in e.get("x-rtc:aliases") or []
-    }
-    store.save_store(workspace, envelope)
+        projected = store.empty_envelope()
+        zone = events._routine_timezone(workspace)
+        for ev, prior in _routine_events(workspace, routine, ref_day, by_alias):
+            try:
+                obj = store.legacy_to_jsc(ev, time_zone=zone)
+                store.upsert_event(projected, obj)
+            except jsc.JSCalendarError as exc:
+                # 秋季重复时刻等不能无歧义投影，保留原记录，不影响其他窗口。
+                routine_uids.discard(ev["uid"])
+                print(f"routine: {ev['uid']} 无法投影到 JSCalendar：{exc}", file=sys.stderr)
+                continue
+            if prior is not None:
+                routine_uids.add(prior["uid"])
+
+        envelope["events"] = [e for e in existing if e["uid"] not in routine_uids] + store.all_events(
+            projected
+        )
+        envelope["aliases"] = {
+            alias: e["uid"] for e in envelope["events"] for alias in e.get("x-rtc:aliases") or []
+        }
+        if digest is None or core.file_digest(path) != digest:
+            raise core.Conflict(f"{path.name} 在读取之后被改动过")
+        store.save_store(workspace, envelope)
     return calindex.rebuild(workspace)
 
 

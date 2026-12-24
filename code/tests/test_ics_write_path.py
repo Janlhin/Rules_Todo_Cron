@@ -21,6 +21,9 @@
 
 from __future__ import annotations
 
+import argparse
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -570,6 +573,81 @@ class TestMigratedWindowWrites(_WorkspaceCase):
         after = store.load_store(self.ws)
         self.assertEqual(after["events"], before["events"])
         self.assertEqual(after["aliases"], before["aliases"])
+
+    def test_concurrent_event_write_between_read_and_save_raises_conflict(self):
+        self.write_routine()
+        jsc_migrate.apply_migration(self.ws)
+        rc, _, err, uid = self.create_once()
+        self.assertEqual(rc, 0, err)
+        env = store.load_store(self.ws)
+        concurrent = store.get_event(env, uid)
+        self.assertIsNotNone(concurrent)
+        # 回退到并发 create 之前，再由注入点在读取之后把这条事件落盘。
+        env["events"] = [e for e in store.all_events(env) if e["uid"] != uid]
+        env["aliases"] = {a: u for a, u in (env.get("aliases") or {}).items() if u != uid}
+        store.save_store(self.ws, env)
+        before = store.load_store(self.ws)
+
+        real_routine_events = sync._routine_events
+
+        def inject_concurrent_write(*args, **kwargs):
+            later = store.load_store(self.ws)
+            store.upsert_event(later, concurrent)
+            store.save_store(self.ws, later)
+            return real_routine_events(*args, **kwargs)
+
+        with (
+            mock.patch.object(sync, "_routine_events", side_effect=inject_concurrent_write),
+            self.assertRaises(core.Conflict),
+        ):
+            sync.sync_routine_windows_to_ics(self.ws)
+        after = store.load_store(self.ws)
+        self.assertEqual(store.get_event(after, uid), concurrent)
+        self.assertEqual(
+            [e["uid"] for e in store.all_events(after)],
+            [e["uid"] for e in store.all_events(before)] + [uid],
+        )
+
+        # 时刻表写命令的同步兜底必须把冲突报出来，且不能抹掉并发事件。
+        with (
+            mock.patch.object(sync, "_routine_events", side_effect=inject_concurrent_write),
+            contextlib.redirect_stderr(io.StringIO()) as err,
+        ):
+            core._sync_routine_truth_if_writer(core.cmd_add_window, argparse.Namespace())
+        self.assertIn("Conflict", err.getvalue())
+        self.assertEqual(store.get_event(store.load_store(self.ws), uid), concurrent)
+
+    def test_routine_sync_holds_exclusive_lock_across_read_and_save(self):
+        self.write_routine()
+        jsc_migrate.apply_migration(self.ws)
+        calls: list[str] = []
+        real_lock = core._exclusive_file_lock
+        real_read = sync._read_json
+        real_save = store.save_store
+
+        @contextlib.contextmanager
+        def tracking_lock(path: Path):
+            calls.append("lock")
+            with real_lock(path):
+                yield
+
+        def tracking_read(path: Path):
+            if path.name == "jscalendar.json":
+                calls.append("read")
+            return real_read(path)
+
+        def tracking_save(ws: Path, envelope: dict):
+            calls.append("save")
+            return real_save(ws, envelope)
+
+        with (
+            mock.patch.object(core, "_exclusive_file_lock", side_effect=tracking_lock),
+            mock.patch.object(sync, "_read_json", side_effect=tracking_read),
+            mock.patch.object(store, "save_store", side_effect=tracking_save),
+        ):
+            sync.sync_routine_windows_to_ics(self.ws)
+        self.assertLess(calls.index("lock"), calls.index("read"))
+        self.assertLess(calls.index("read"), calls.index("save"))
 
 
 class TestCalindexConsistency(_WorkspaceCase):
