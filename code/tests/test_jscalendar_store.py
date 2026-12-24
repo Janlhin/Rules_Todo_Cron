@@ -210,6 +210,27 @@ class MigrationCase(unittest.TestCase):
         self.assertEqual(len(catalog), 1)
         self.assertEqual(catalog[0]["uid"], UID)
 
+    def test_rerun_preserves_post_migration_edits_and_new_events(self) -> None:
+        migrate.apply_migration(self.ws, dry_run=False)
+
+        env = store.load_store(self.ws)
+        edited = store.get_event(env, UID)
+        assert edited is not None
+        edited["title"] = "迁移后新标题"
+        new_uid = "550e8400-e29b-41d4-a716-446655440001@rtc-kit"
+        store.upsert_event(
+            env,
+            store.legacy_to_jsc(_legacy_event(uid=new_uid, summary="迁移后新增"), time_zone="Asia/Shanghai"),
+        )
+        store.save_store(self.ws, env)
+
+        self.assertEqual(migrate.plan_migration(self.ws)["legacyEvents"], 2)
+        migrate.apply_migration(self.ws, dry_run=False)
+        catalog = {e["uid"]: e for e in store.load_catalog(self.ws)}
+        self.assertEqual(set(catalog), {UID, new_uid})
+        self.assertEqual(catalog[UID]["title"], "迁移后新标题")
+        self.assertEqual(catalog[new_uid]["title"], "迁移后新增")
+
     def test_after_migration_legacy_file_is_not_read(self) -> None:
         migrate.apply_migration(self.ws, dry_run=False)
         # 旧影子账本被改成另一条事件；迁移后的读取不得再反映它。

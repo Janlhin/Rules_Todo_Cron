@@ -74,7 +74,12 @@ def _legacy_sources(workspace: Path) -> list[Path]:
 
 
 def _catalog_legacy(workspace: Path) -> list[dict[str, Any]]:
-    """读旧目录事件：优先 .ics 真相层，缺省回退影子账本。"""
+    """读待迁移事件：已迁移工作区读当前 JSCalendar 账本，不回头读归档旧层。
+
+    未迁移时沿用旧口径：优先 .ics 真相层，缺省回退影子账本。
+    """
+    if store.is_migrated(workspace):
+        return store.load_catalog(workspace)
     if ics.calendar_dir(workspace).exists():
         return ics.load_all_events(workspace)
     return events.all_events(events.load_events(workspace))
@@ -123,27 +128,33 @@ def _save_manifest(workspace: Path, manifest: dict[str, Any]) -> None:
 def apply_migration(workspace: Path, *, dry_run: bool = False) -> dict[str, Any]:
     """投影旧目录事件到 JSC 账本，并归档旧真相文件。
 
-    ``dry_run=True`` 只返回计划，不写任何文件。已迁移工作区重跑：账本按现有事件重建，
-    已归档来源不重复拷贝，产物稳定。
+    ``dry_run=True`` 只返回计划，不写任何文件。已迁移工作区重跑不改写账本，
+    仅补拷缺失的归档来源并刷新归档清单，保留迁移后的编辑与新增事件。
     """
     plan = plan_migration(workspace)
     if dry_run:
         return plan
 
+    already_migrated = store.is_migrated(workspace)
     legacy = _catalog_legacy(workspace)
     time_zone = _routine_timezone(workspace)
 
-    envelope = store.empty_envelope()
-    converted = 0
-    for old in legacy:
-        try:
-            jsc_event = store.legacy_to_jsc(old, time_zone=time_zone)
-        except Exception:
-            # 单条投影失败不阻断整批；坏对象不进真相层，留痕到审计由调用方补。
-            continue
-        store.upsert_event(envelope, jsc_event)
-        converted += 1
-    store.save_store(workspace, envelope)
+    if already_migrated:
+        # 已迁移：当前 JSCalendar 账本才是真相，重跑只补归档，绝不拿旧 .ics / 旧影子
+        # 重建覆盖迁移后的编辑。
+        converted = len(legacy)
+    else:
+        envelope = store.empty_envelope()
+        converted = 0
+        for old in legacy:
+            try:
+                jsc_event = store.legacy_to_jsc(old, time_zone=time_zone)
+            except Exception:
+                # 单条投影失败不阻断整批；坏对象不进真相层，留痕到审计由调用方补。
+                continue
+            store.upsert_event(envelope, jsc_event)
+            converted += 1
+        store.save_store(workspace, envelope)
 
     # 归档：复制不删除；已在 manifest 里的来源跳过，保证幂等。
     manifest = _load_manifest(workspace)
