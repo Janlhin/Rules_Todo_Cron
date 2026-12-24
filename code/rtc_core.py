@@ -5272,7 +5272,7 @@ def _sync_routine_truth_if_writer(func: Callable[..., int], args: argparse.Names
         return
     try:
         ics_sync.sync_routine_windows_to_ics(WORKSPACE)
-    except (ics.IcsError, ics.IcsConflict, OSError) as e:
+    except (ics.IcsError, ics.IcsConflict, Conflict, OSError) as e:
         print(f"routine: .ics 同步失败（{type(e).__name__}: {e}），下次写命令自愈", file=sys.stderr)
 
 
