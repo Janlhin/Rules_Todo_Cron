@@ -48,7 +48,7 @@
 
 1. `rtc_due.py` 在调用 `rtc.py due` 前后只读统计 `history.db` 的 `recovery` 事件数；
 2. 只有本次 due **新产生** `recovery` 事件（真正停摆恢复 tick）才进 `rtc_due_wake.maybe_wake()`；
-3. 先拿 `state/.due-wake.lock`（stale 600s 自动回收），再隐藏执行只读 `rtc_wake.py`；
+3. 先拿 `state/.due-wake.lock`（持久 sidecar + 操作系统字节锁，不按 mtime 判陈旧、不删除锁文件；其他进程持锁时记 `skipped_locked` 跳过本次唤醒，进程退出由内核释放锁），再隐藏执行只读 `rtc_wake.py`；
    素材为空（健康工作区 / 同一停摆已处理 / 时钟故障）立刻退出，**绝不启模型**；
 4. 素材非空才用 Hermes 自带非交互入口：
    `hermes chat --query-file <temp-file> --oneshot -Q --source tool --in <ws> --max-turns 8 --run-budget 115`
