@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -2164,21 +2165,34 @@ class TestLedgerSharingViolation(unittest.TestCase):
 
     def test_change_made_while_waiting_is_not_overwritten(self):
         """等待期间内容被不守锁的工具改了：必须按冲突拒绝，不能等到了就盖上去。"""
+        real_replace = rtc.os.replace
         for guard in ("rev", "digest"):
             with self.subTest(guard):
                 self.path.write_text('{"rev": 1}', encoding="utf-8")
                 rev = 1 if guard == "rev" else None
                 digest = rtc.file_digest(self.path) if guard == "digest" else None
-                other = self.path.open("r+", encoding="utf-8")
-                self.addCleanup(other.close)
+                state = {"failed": False, "edited": False}
 
-                def change(fh=other):
-                    fh.write('{"rev": 7}')
-                    fh.close()
+                def first_replace_fails(src, dst, *args, st=state, **kwargs):
+                    if not st["failed"]:
+                        st["failed"] = True
+                        # 第一次发布撞共享冲突，让写入进入重试等待窗口
+                        raise PermissionError(13, "被其他进程占用", str(dst))
+                    return real_replace(src, dst, *args, **kwargs)
 
-                self._release_later(change)
-                with self.assertRaises(rtc.Conflict):
+                def edit_during_wait(_seconds, st=state):
+                    if st["failed"] and not st["edited"]:
+                        # 在等待窗口内同步落盘外部改动，不依赖定时线程与句柄共享语义
+                        st["edited"] = True
+                        self.path.write_text('{"rev": 7}', encoding="utf-8")
+
+                with (
+                    unittest.mock.patch.object(rtc.os, "replace", first_replace_fails),
+                    unittest.mock.patch.object(rtc._time, "sleep", edit_during_wait),
+                    self.assertRaises(rtc.Conflict),
+                ):
                     rtc.atomic_write(self.path, {"rev": 2}, expected_rev=rev, expected_digest=digest)
+                self.assertTrue(state["edited"], "外部改动必须在等待窗口内发生")
                 self.assertEqual(json.loads(self.path.read_text(encoding="utf-8")), {"rev": 7})
                 self.assertEqual(self._leftovers(), [])
 
