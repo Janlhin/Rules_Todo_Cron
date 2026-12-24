@@ -13,8 +13,9 @@
   既有行落盘后字节不变。
 - **原子单行**：一条记录 = 一次 ``O_APPEND`` 写完整行 + 换行；多进程并发追加
   不允许出现半截行或撕裂缝。
-- **失败不阻断**：写日志失败只打 stderr 一行，绝不冒泡成 Traceback，不影响主
-  操作——审计不参与判定（与心跳、history.db 同一口径）。
+- **失败不阻断**：默认写日志失败只打 stderr 一行，绝不冒泡成 Traceback，不影响主
+  操作——审计不参与判定（与心跳、history.db 同一口径）；调用方显式要求
+  ``strict=True`` 时改为上抛异常，供不可逆操作确认留痕成功。
 - **隐私**：``target`` 只用逻辑 id（窗口 id / 命令作用对象），不记绝对路径、
   token、投递正文。
 - **不是唯一真相源**：本批账本仍以 ``state/alarms.json`` /
@@ -93,8 +94,9 @@ def record(
     new: Any = None,
     reason: str | None = None,
     ts: datetime | None = None,
+    strict: bool = False,
 ) -> None:
-    """追加一条审计记录。任何失败都只打 stderr，不阻断主操作。
+    """追加一条审计记录。默认任何失败都只打 stderr，不阻断主操作；``strict=True`` 时上抛。
 
     ``action``：动作名（plan / due-fire / due-pre-remind / due-ladder /
     due-missed / due-policy-close / due-receipt-close / ack / snooze / check /
@@ -118,6 +120,8 @@ def record(
         }
         _append_line(payload)
     except (OSError, ValueError, TypeError, sqlite3.Error, core.Conflict) as e:
+        if strict:
+            raise
         print(f"audit: 写入失败（{type(e).__name__}: {e}），本轮审计可能少一条", file=sys.stderr)
 
 
