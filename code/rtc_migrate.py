@@ -528,8 +528,14 @@ def _validate_backup_for_rollback(backup_dir: Path, manifest: dict[str, Any]) ->
     if calendar_existed and not backup_cal.is_dir():
         problems.append("manifest 记录 calendar 存在，但备份缺 calendar/ 目录")
     calendar_files = manifest.get("calendarFiles")
-    if not isinstance(calendar_files, dict):
-        problems.append("manifest 未记录 calendar 文件哈希，无法校验备份完整性")
+    if "calendarFiles" not in manifest:
+        print(
+            f"rtc_migrate: 警告：旧版备份 {backup_dir / 'manifest.json'} 未记录 calendar 文件哈希，"
+            "仅按目录/文件存在性与其它哈希做有限校验，无法完全验证备份完整性",
+            file=sys.stderr,
+        )
+    elif not isinstance(calendar_files, dict):
+        problems.append("manifest 的 calendar 文件哈希结构无效，无法校验备份完整性")
     elif calendar_existed:
         if backup_cal.is_dir():
             actual_names = sorted(p.name for p in backup_cal.glob("*.ics") if p.is_file())

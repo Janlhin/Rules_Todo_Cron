@@ -10,6 +10,7 @@ dry-run 默认 / 写前备份 / 幂等 / 可回滚；旧 routines.json / alarms.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import io
 import json
@@ -367,6 +368,36 @@ class MigrateIcsCase(unittest.TestCase):
         self.assertIn("哈希与 manifest 不符", str(ctx.exception))
         after = {p.name: p.read_bytes() for p in ics.calendar_dir(self.ws).glob("*.ics")}
         self.assertEqual(after, before, "中止后当前日历必须原样保留")
+
+    def test_rollback_legacy_manifest_without_calendar_hashes(self):
+        # 旧版备份没有 calendarFiles；calendar/*.ics 完好时应允许回滚并提示校验受限。
+        ics.write_events(self.ws, [self._old_event()])
+        migrate.apply_migration_to_ics(self.ws, self.backup, as_of=self.as_of)
+        stamp_dir = next(self.backup.glob("*-to-ics"))
+        manifest_p = stamp_dir / "manifest.json"
+        manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
+        manifest.pop("calendarFiles")
+        manifest_p.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        backup_calendar = {p.name: p.read_bytes() for p in (stamp_dir / "calendar").glob("*.ics")}
+
+        (ics.calendar_dir(self.ws) / "2999.ics").write_bytes(b"MIGRATED-ONLY\r\n")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            result = migrate.rollback_ics(self.ws, stamp_dir)
+        self.assertTrue(result["restored"])
+        self.assertIn("未记录 calendar 文件哈希", err.getvalue())
+        after = {p.name: p.read_bytes() for p in ics.calendar_dir(self.ws).glob("*.ics")}
+        self.assertEqual(after, backup_calendar)
+        self.assertEqual([ev["uid"] for ev in ics.load_all_events(self.ws)], [self._old_event()["uid"]])
+
+        # 旧版备份仍须做目录存在性校验：缺 calendar/ 时中止并保留当前日历。
+        shutil.rmtree(stamp_dir / "calendar")
+        with self.assertRaises(FileNotFoundError) as ctx:
+            migrate.rollback_ics(self.ws, stamp_dir)
+        self.assertIn("calendar", str(ctx.exception))
+        self.assertEqual(
+            {p.name: p.read_bytes() for p in ics.calendar_dir(self.ws).glob("*.ics")}, backup_calendar
+        )
 
     def test_truncated_vevent_is_rejected_not_empty(self):
         # 截掉 END:VEVENT：解析必须报错，重建索引不得提交空结果。
