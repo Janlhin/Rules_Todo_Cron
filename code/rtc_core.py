@@ -569,6 +569,7 @@ def atomic_write(
 
     rev 适合程序自己写的账本；摘要适合人会手改的配置文件（时刻表）。
     on_published 在 os.replace 成功后、释放锁之前调用；回调只能记录发布事实，不应抛异常。
+    写 routines.json 时盖章也留在同一把锁内，摘要、窗口数和底稿副本才不会串版本。
     返回本次写入内容的摘要——它是「这个操作写出的版本」，供调用方在
     后续回滚里做 CAS；不能改成重新读磁盘，那会把别人的改动当成自己的基线。
     """
@@ -595,6 +596,8 @@ def atomic_write(
             os.replace(tmp, path)
             if on_published is not None:
                 on_published()
+            if path == ROUTINE:
+                seal_routine(new_digest)
         except BaseException:
             if os.path.exists(tmp):
                 os.unlink(tmp)
@@ -849,7 +852,6 @@ def _restore_from_last_backup() -> str | None:
         atomic_write(ROUTINE, data, expected_rev=None, expected_digest=None)
     except (OSError, Validation, ValueError):
         return None
-    seal_routine()
     audit.record(
         "restore-backup",
         "routines.json",
@@ -4171,9 +4173,7 @@ def _write_routine(routine: dict[str, Any], digest: str | None) -> str:
     自己的改动当成「有人手改」来报警，手改真发生时反倒没人信了。
     返回本次写出的内容摘要，供调用方在回滚时当守卫用。
     """
-    new_digest = atomic_write(ROUTINE, routine, expected_rev=None, expected_digest=digest)
-    seal_routine(new_digest)
-    return new_digest
+    return atomic_write(ROUTINE, routine, expected_rev=None, expected_digest=digest)
 
 
 def _commit_routine_then_state(
@@ -4253,10 +4253,15 @@ def seal_routine(digest: str | None = None) -> None:
     """记下「程序最后一次写出的 routines.json 长什么样」。
 
     除了摘要，还留一份内容副本：手改把文件写坏时，至少还有一份能照着修的底稿。
+    写入路径在 atomic_write 持有 ROUTINE 独占锁期间调用，摘要、窗口数与
+    底稿副本因此来自同一次写入；若摘要已落后于磁盘则直接放弃盖章。
     """
     try:
+        current = file_digest(ROUTINE)
+        if digest is not None and current != digest:
+            return
         data = {
-            "digest": digest or file_digest(ROUTINE),
+            "digest": current,
             "windows": len((load_json(ROUTINE) or {}).get("alarmWindows") or []),
             "at": rtc_clock.now().astimezone().isoformat(timespec="seconds"),
         }
