@@ -1,7 +1,9 @@
 import argparse
 import contextlib
+import copy
 import io
 import json
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -127,6 +129,44 @@ class TestSetTimeSeal(_SealCase):
         self.assertEqual(self.seal()["windows"], 1, "盖章里的窗口数也要跟着重算")
         self.assert_sealed()
         self.assert_next_plan_quiet()
+
+
+class TestConcurrentWriteSeal(_SealCase):
+    """写时刻表与盖章之间不许插进另一个写入者，否则摘要和窗口数/底稿会来自不同版本。"""
+
+    def test_concurrent_writer_does_not_mix_seal(self):
+        rtc.set_workspace(self.ws)
+        writer_a = copy.deepcopy(base_routine())
+        writer_a["alarmWindows"][0]["label"] = "Writer A"
+        writer_b = copy.deepcopy(base_routine())
+        writer_b["alarmWindows"] = [
+            writer_b["alarmWindows"][0],
+            {**writer_b["alarmWindows"][0], "id": "bed", "label": "Writer B"},
+        ]
+        original_seal = rtc.seal_routine
+        injected = False
+        rival = None
+
+        def rival_seal(digest=None):
+            nonlocal injected, rival
+            if digest is not None and not injected:
+                injected = True
+                # 盖章那一刻另一个写入者试图抢锁写出 2 个窗口的版本
+                expected = rtc.file_digest(rtc.ROUTINE)
+                rival = threading.Thread(target=rtc._write_routine, args=(writer_b, expected))
+                rival.start()
+            return original_seal(digest)
+
+        with patch.object(rtc, "seal_routine", rival_seal):
+            rtc._write_routine(writer_a, rtc.file_digest(rtc.ROUTINE))
+        rival.join(rtc._LOCK_WAIT_S + 5)
+        self.assertFalse(rival.is_alive(), "并发写入者未能完成")
+
+        self.assertEqual(json.loads(self.routine_file().read_text(encoding="utf-8")), writer_b)
+        self.assertEqual(self.program_last(), writer_b)
+        self.assertEqual(self.seal()["digest"], rtc.file_digest(self.routine_file()))
+        self.assertEqual(self.seal()["windows"], 2)
+        self.assertEqual(rtc.audit_routine(writer_b), [], "并发写入后不该报成手改")
 
 
 if __name__ == "__main__":
