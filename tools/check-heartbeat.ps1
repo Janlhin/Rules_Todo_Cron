@@ -41,7 +41,7 @@ if (-not [double]::IsFinite($MaxFutureMinutes) -or $MaxFutureMinutes -lt 0) {
     exit 1
 }
 
-$hbPath = Join-Path $Workspace 'state\heartbeat.json'
+$hbPath = Join-Path $Workspace 'state/heartbeat.json'
 
 if (-not (Test-Path -LiteralPath $hbPath -PathType Leaf)) {
     Write-Diagnostic "心跳异常：找不到心跳文件 $hbPath；可能是工作区路径不对，或网关整体停摆、due 从未成功跑过。建议：核对工作区路径，再按排查文档第 1 节检查宿主调度器。"
