@@ -8,11 +8,11 @@
 >
 > 做任何迁移、恢复、回滚演练之前，**必须先把 `rules/backup.json` 里的 `targets` 改到一个临时目录**（例如仓库外的 `_acceptance/.../bk`），确认不是真实备份盘后再跑。
 >
-> 红线：**不碰 `C:\Users\Janlhin\RTC` 真实工作区，不写 D:/E: 备份盘**。备份配置示例（临时目录，用完即删）：
+> 红线：**不碰 `{{WORKSPACE_DIR}}` 真实工作区，不写 `{{TARGET_DIR_1}}` 备份盘**。备份配置示例（临时目录，用完即删）：
 >
 > ```json
 > {
->   "targets": ["C:/Users/Janlhin/DoubaoWork/chats/2026-11-27/new-chat/rtc-work/_acceptance-p7/bk"],
+>   "targets": ["{{TEMP_DIR}}/_acceptance-p7/bk"],
 >   "keep": 30
 > }
 > ```
@@ -208,13 +208,13 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} status
   例行事项 C   18:30-18:55  pending  0/6
   【安装自检】链路测试 15:25-15:29  delivered 1/1
   ...
-  问CJY是否打OW 20:00-20:04  pending  0/1
+  {{REMINDER_LABEL}}  20:00-20:04  pending  0/1
 ```
 
 `history --month 2026-11` 打出 `2026-11-14（周六）5 项，完成 2，未成 3`——快照与状态都在。
 结论：**按第 1–3 步验证过的 zip 可以直接用于恢复**，不需要额外工具。
 
-同一轮演练还发现：`D:/E` 上另外两份 zip（`RTC-20260510.zip`、`RTC-20261117.zip`）的内容与实机工作区对不上，
+同一轮演练还发现：`{{TARGET_DIR_1}}` 上另外两份 zip（`RTC-20260510.zip`、`RTC-20261117.zip`）的内容与实机工作区对不上，
 是测试沙箱写进来的假备份。它们**不可用于恢复**。污染源已修（issue #48 / PR #49）。
 
 ---
@@ -224,7 +224,7 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} status
 第 6 节是只读试跑；本节补上闭环：真的删掉 `state/alarms.json`，再按第 1–5 步盖回。
 演练全程在隔离临时工作区，安装器脚本 / 技能 / 备份目标都指向临时目录，真实作息工作区零触碰。
 
-**运行环境**：Windows（DESKTOP-5M9V04K），仓库 `.venv` Python 3.13.15；演练根目录
+**运行环境**：Windows（`{{HOSTNAME}}`），仓库 `.venv` Python 3.13.15；演练根目录
 `%TEMP%\rtc-restore-drill-20261127`，跑完可整目录删除。原始 stdout / stderr 逐字留存于附录
 [`docs/restore-evidence/2026-11-27/`](restore-evidence/2026-11-27/MANIFEST.txt)（每条命令一个
 `*.stdout.txt` / `*.stderr.txt`，`.meta.txt` 记退出码与耗时）；本节只贴关键原文。
@@ -247,7 +247,7 @@ New-Item -ItemType Directory -Force $WS,$TARGET,$RESTORE,$HSCRIPTS,$HSKILLS | Ou
 # 1. 安装器初始化工作区（脚本 / 技能重定向到临时目录；演练不启用默认 ICS/Git）
 python install.py --workspace $WS --harness-scripts-dir $HSCRIPTS --harness-skills-dir $HSKILLS --no-ics --no-git
 
-# 2. 备份目标先改成 <TARGET>：安装器默认会扫 D:/E: 等非源盘写进 rules/backup.json 的
+# 2. 备份目标先改成 <TARGET>：安装器默认会扫 {{TARGET_DIR_1}} 等非源盘写进 rules/backup.json 的
 #    targets，不改的话第 3 步 plan 的自动备份会写到真机盘
 $cfg = Get-Content (Join-Path $WS 'rules/backup.json') -Raw | ConvertFrom-Json
 $cfg.targets = @($TARGET)

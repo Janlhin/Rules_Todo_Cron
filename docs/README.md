@@ -32,6 +32,7 @@
 | 恢复流程 | 备份与还原步骤 | [RESTORE.md](RESTORE.md) |
 | 远端私有仓库同步 | GitHub / GitLab / HuggingFace 私有库的第三层备份：配置、token、dry-run、恢复 | [remote-sync.md](remote-sync.md) |
 | 重启唤醒 | 开机/登录钩子生成、wake 素材口径、零系统设置 rtc-due 唤醒 + 费用护栏、NTP 故障不误报/静默（issue #94/#104） | [boot-wake.md](boot-wake.md) |
+| Hermes 宿主 shell hooks 注入探测 | `pre_llm_call` / `on_session_prompt` 实测结论、注入时机与只读探针环境（issue #183） | [host-hermes-hooks.md](host-hermes-hooks.md) |
 
 ## 记录与实测
 
