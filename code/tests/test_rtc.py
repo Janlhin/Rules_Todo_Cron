@@ -24,6 +24,7 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
+from unittest import mock
 from zoneinfo import ZoneInfo
 
 REPO = Path(__file__).resolve().parents[2]
@@ -2329,6 +2330,39 @@ class TestDueConflictSilent(RtcCase):
         st = json.loads(rtc.STATE.read_text(encoding="utf-8"))
         wake = next(w for w in st["windows"] if w["id"] == "wake")
         self.assertEqual(wake["fireCount"], 0, "冲突那次不得记录 fire")
+
+
+class TestPlanConflictSilent(RtcCase):
+    """plan 写入冲突必须静默（空 stdout、退出 0、stderr 诊断）。"""
+
+    def setUp(self):
+        super().setUp()
+        self.write_routine(base_routine())
+        rtc.set_workspace(self.ws)
+
+    def test_plan_conflict_is_silent(self):
+        orig = rtc.atomic_write
+
+        def fake(path, data, expected_rev=None, expected_digest=None):
+            if path == rtc.STATE:
+                raise rtc.Conflict("injected: plan state conflict")
+            return orig(path, data, expected_rev, expected_digest)
+
+        rtc.atomic_write = fake
+        self.addCleanup(lambda: setattr(rtc, "atomic_write", orig))
+
+        out = io.StringIO()
+        err = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"RTC_TEST": "1"}),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
+            rc = rtc.main(["--workspace", str(self.ws), "plan", "--now", "2026-05-10T06:00:00+08:00"])
+        self.assertEqual(rc, 0, "plan 冲突应退出 0，不能触发失败投递")
+        self.assertEqual(out.getvalue(), "", "plan 冲突必须空 stdout")
+        self.assertIn("写入冲突", err.getvalue(), "诊断必须留在 stderr")
+        self.assertFalse(rtc.STATE.exists(), "冲突那次不得落盘账本")
 
 
 class TestSetTime(RtcCase):
