@@ -3670,9 +3670,15 @@ def cmd_check(args: argparse.Namespace) -> int:
     if len(checked) == len(items) and not args.undo:
         hit["state"] = "acked"
         hit["ackedAt"] = now.isoformat()
-    elif args.undo and hit.get("state") == "acked":
-        # 撤销打勾必须把窗口一起退回「没完成」，否则会留下「已确认但清单没勾完」
-        # 的矛盾状态：窗口不再响，没勾完的项永远提不到（审计 #8 的遗留问题）
+    elif (
+        args.undo
+        and hit.get("state") == "acked"
+        and len(checked) < len(items)
+        and len(prior_hit.get("checked") or []) >= len(items)
+    ):
+        # 只有「清单全勾完」自动确认的窗口，撤销打勾才一起退回「没完成」；
+        # 否则会留下「已确认但清单没勾完」的矛盾状态（审计 #8 的遗留问题）。
+        # 显式 ack / complete 确认的窗口不带全勾标记，不能被撤销打勾误重开。
         hit["state"] = "pending"
         hit["ackedAt"] = None
     atomic_write(STATE, state, expected_rev=rev)

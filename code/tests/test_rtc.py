@@ -758,6 +758,34 @@ class TestChecklist(RtcCase):
         rc, out, _ = self.cli("due", now="2026-05-12T20:10:00+08:00")
         self.assertIn("还剩 1 项", out, "没勾完的项应当继续提醒")
 
+    def test_undo_keeps_explicit_ack_but_reverts_checklist_ack(self):
+        """显式 ack --window 的窗口不能被撤销打勾重开；清单全勾完确认的仍要退回。"""
+        self.cli("plan", now="2026-05-12T06:00:00+08:00")
+        self.cli("check", "--window", "pack", "--item", "1", now="2026-05-12T20:05:00+08:00")
+        rc, _, _ = self.cli("ack", "--window", "pack", "--text", "好了", now="2026-05-12T20:06:00+08:00")
+        self.assertEqual(rc, 0)
+        acked_at = self.state()["windows"][0]["ackedAt"]
+        self.assertIsNotNone(acked_at)
+        rc, _, _ = self.cli(
+            "check", "--window", "pack", "--item", "1", "--undo", now="2026-05-12T20:07:00+08:00"
+        )
+        self.assertEqual(rc, 0)
+        w = self.state()["windows"][0]
+        self.assertEqual(w["state"], "acked", "显式确认过的窗口不该被撤销打勾重开")
+        self.assertEqual(w["ackedAt"], acked_at, "显式确认的时刻不得被清空")
+        rc, out, _ = self.cli("due", now="2026-05-12T20:10:00+08:00")
+        self.assertNotIn("还剩", out, "已确认窗口不该再次发出清单提醒")
+
+        for i in range(1, 5):
+            self.cli("check", "--window", "pack", "--item", str(i), now="2026-05-12T20:11:00+08:00")
+        rc, _, _ = self.cli(
+            "check", "--window", "pack", "--item", "4", "--undo", now="2026-05-12T20:12:00+08:00"
+        )
+        self.assertEqual(rc, 0)
+        w = self.state()["windows"][0]
+        self.assertEqual(w["state"], "pending", "清单全勾完确认的窗口撤销后仍要退回未完成")
+        self.assertIsNone(w["ackedAt"])
+
 
 class TestChecklistRepeat(RtcCase):
     """#147：清单窗口可以显式按窗口节奏重复，旧配置仍保持一天一次。"""
