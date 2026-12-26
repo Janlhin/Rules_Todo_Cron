@@ -432,7 +432,7 @@ equal=True
 | 情况 | 处理 |
 |---|---|
 | 所有 zip 都坏了 | `state/schedule/*.json` 是每日快照，能拿回「每天该有什么」，但拿不回 `rev` 与投递记录 |
-| 快照也没了 | 数据真丢了。重建方式：按 `rules/routines.md` 重写时刻表 → `plan --force`，从今天重新开始记账 |
+| 快照也没了 | 数据真丢了。重建方式：按 `rules/routines.json` 重写时刻表 → `plan --force`，从今天重新开始记账 |
 | 只有 `rules/routines.json` 坏了 | 不用整份恢复：从任一 zip 里只取这一个文件盖回 `rules/`，再 `plan --force` |
 | 想预防下一次 | 确认 `rules/backup.json` 里的 `git` 段已配置并推到私有远端；Git 根目录每天 commit，比周度 zip 更细 |
 
