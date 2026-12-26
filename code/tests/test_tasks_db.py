@@ -960,29 +960,6 @@ class TestPrune(TasksCase):
         self.assertEqual(recorded, expected, "清理的每条任务都必须留下可追溯记录")
         self.assertEqual(sum(e["old"]["count"] for e in prune_events), len(expected))
 
-    def test_export_ics_stdout_when_no_path(self):
-        self._seed()
-        cmd = [sys.executable, str(RTC), "--workspace", str(self.ws), "tasks", "export", "--ics"]
-        p = subprocess.run(cmd, capture_output=True, env=ENV)
-        self.assertEqual(p.returncode, 0, p.stderr.decode("utf-8", "replace"))
-        self.assertNotIn(b"\r\r\n", p.stdout, "Windows 文本层不得把 CRLF 再翻译成 \\r\\r\\n")
-        self.assertTrue(p.stdout.endswith(b"\r\n"))
-        text = p.stdout.decode("utf-8")
-        self.assertIn("BEGIN:VCALENDAR\r\n", text)
-        self.assertIn("BEGIN:VTODO\r\n", text)
-        self.assertIn("SUMMARY:交周报\r\n", text)
-
-    def test_export_ics_escapes_control_chars_in_title(self):
-        self.cli("tasks", "add", "--id", "td-cr", "--title", "第一行\r第二行", "--now", NOW)
-        out_path = self.ws / "cr.ics"
-        rc, _, err = self.cli("tasks", "export", "--ics", str(out_path))
-        self.assertEqual(rc, 0, err)
-        raw = out_path.read_bytes()
-        self.assertIn(
-            b"SUMMARY:\xe7\xac\xac\xe4\xb8\x80\xe8\xa1\x8c\\n\xe7\xac\xac\xe4\xba\x8c\xe8\xa1\x8c\r\n", raw
-        )
-        self.assertNotIn(b"\r\r\n", raw)
-
     def test_prune_rechecks_status_after_write_lock(self):
         from unittest import mock  # noqa: PLC0415
 
@@ -1051,6 +1028,87 @@ class TestPrune(TasksCase):
         finally:
             rtc_clock.set_test_now(None, force=True)
             rtc_core.set_workspace(prev_workspace)
+
+
+class TestVtodoExport(TasksCase):
+    def _seed(self):
+        self.cli(
+            "tasks",
+            "add",
+            "--id",
+            "td-meet",
+            "--title",
+            "交周报",
+            "--due",
+            "2026-12-21",
+            "--category",
+            "工作",
+            "--now",
+            NOW,
+        )
+        self.cli("tasks", "add", "--id", "td-done-task", "--title", "已完成", "--now", NOW)
+        self.cli("tasks", "done", "td-done-task", "--now", NOW)
+        self.cli("tasks", "add", "--id", "td-skip-task", "--title", "跳过项", "--now", NOW)
+        self.cli("tasks", "edit", "td-skip-task", "--status", "skipped", "--now", NOW)
+        self.cli("tasks", "add", "--id", "td-daily-meds", "--title", "吃药", "--daily", "--now", NOW)
+        self.cli("tasks", "prep", "--date", "2026-12-21", "--now", NOW)
+
+    def test_export_ics_writes_vtodo_file(self):
+        self._seed()
+        out_path = self.ws / "out-tasks.ics"
+        rc, _, err = self.cli("tasks", "export", "--ics", str(out_path))
+        self.assertEqual(rc, 0, err)
+        raw = out_path.read_bytes()
+        self.assertTrue(raw.endswith(b"\r\n"))
+        text = raw.decode("utf-8")
+        self.assertIn("BEGIN:VCALENDAR\r\n", text)
+        self.assertIn("BEGIN:VTODO\r\n", text)
+        self.assertIn("UID:td-meet@rtc-kit\r\n", text)
+        self.assertIn("SUMMARY:交周报\r\n", text)
+        self.assertIn("STATUS:NEEDS-ACTION\r\n", text)
+        self.assertIn("DUE;VALUE=DATE:20261221\r\n", text)
+        self.assertIn("CATEGORIES:工作\r\n", text)
+        self.assertIn("UID:td-done-task@rtc-kit\r\n", text)
+        self.assertIn("STATUS:COMPLETED\r\n", text)
+        self.assertIn("COMPLETED:20261117T040000Z\r\n", text)
+        self.assertIn("UID:td-skip-task@rtc-kit\r\n", text)
+        self.assertIn("STATUS:CANCELLED\r\n", text)
+        self.assertIn("UID:td-daily-meds@rtc-kit\r\n", text)
+        self.assertIn("RRULE:FREQ=DAILY\r\n", text)
+        self.assertNotIn("td-20261221-daily-meds", text, "已有模板的当天实例不重复导出")
+        for line in text.split("\r\n"):
+            self.assertLessEqual(len(line.encode("utf-8")), 75, "RFC 5545 75 octet 折行")
+
+    def test_export_ics_stdout_when_no_path(self):
+        self._seed()
+        cmd = [sys.executable, str(RTC), "--workspace", str(self.ws), "tasks", "export", "--ics"]
+        p = subprocess.run(cmd, capture_output=True, env=ENV)
+        self.assertEqual(p.returncode, 0, p.stderr.decode("utf-8", "replace"))
+        self.assertNotIn(b"\r\r\n", p.stdout, "Windows 文本层不得把 CRLF 再翻译成 \\r\\r\\n")
+        self.assertTrue(p.stdout.endswith(b"\r\n"))
+        text = p.stdout.decode("utf-8")
+        self.assertIn("BEGIN:VCALENDAR\r\n", text)
+        self.assertIn("BEGIN:VTODO\r\n", text)
+        self.assertIn("SUMMARY:交周报\r\n", text)
+
+    def test_export_ics_escapes_control_chars_in_title(self):
+        self.cli("tasks", "add", "--id", "td-cr", "--title", "第一行\r第二行", "--now", NOW)
+        out_path = self.ws / "cr.ics"
+        rc, _, err = self.cli("tasks", "export", "--ics", str(out_path))
+        self.assertEqual(rc, 0, err)
+        raw = out_path.read_bytes()
+        self.assertIn(
+            b"SUMMARY:\xe7\xac\xac\xe4\xb8\x80\xe8\xa1\x8c\\n\xe7\xac\xac\xe4\xba\x8c\xe8\xa1\x8c\r\n", raw
+        )
+        self.assertNotIn(b"\r\r\n", raw)
+
+    def test_export_without_ics_still_writes_tasks_md(self):
+        self._seed()
+        out_path = self.ws / "out-tasks.ics"
+        rc, _, err = self.cli("tasks", "export")
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(out_path.exists())
+        self.assertIn("交周报", (self.ws / "tasks.md").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
