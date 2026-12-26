@@ -111,6 +111,15 @@ class ParseReplyCase(unittest.TestCase):
                 self.assertIsNone(result.minutes)
                 self.assertTrue(result.reason)
 
+    def test_clause_boundary_after_clock_is_not_labeled_as_decimal(self):
+        for text in ("改到9:30，5分钟后", "改到9:30,5分钟后", "改到9:30。5分钟后"):
+            with self.subTest(text=text):
+                result = rtc_reschedule.parse_reply(text, NOW, SH)
+                self.assertTrue(result.intent)
+                self.assertIsNone(result.minutes)
+                self.assertNotIn("小数", result.reason)
+                self.assertIn("相对时长只能单独出现一次", result.reason)
+
     def test_sentence_punctuation_and_half_hours_remain_supported(self):
         for text, minutes in (
             ("推迟30分钟。", 30),
