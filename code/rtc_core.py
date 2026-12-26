@@ -2286,13 +2286,7 @@ def record_delivery(window: str, target: str, result: str, error: str | None, at
     新记录走统一信封（见 ``docs/logging-contract.md``）；写失败由调用方隔离
     （网关逐路 try/except，不中断后续渠道），不向上冒泡成主操作崩溃。
     """
-    row = {
-        "at": at.isoformat(),
-        "window": window,
-        "target": target,
-        "result": result,
-        "error": error,
-    }
+
     path = delivery_log()
     path.parent.mkdir(parents=True, exist_ok=True)
     attributes: dict[str, Any] = {"window": window, "target": target, "result": result, "error": error}
@@ -3271,6 +3265,10 @@ def _due_eval(
             )
             return 0
         state = load_state()
+        if state is not None and state.get("planDate") != today:
+            # plan 已吞掉写冲突并静默退 0（#321），但今日账本仍未落盘：
+            # due 这里必须按冲突静默处理，不能拿旧账本继续跑并写回。
+            raise _DueConflict()
     if state is None:
         print("due: 计划生成后仍没有状态文件，本 tick 放弃", file=sys.stderr)
         emit_alert_once(
