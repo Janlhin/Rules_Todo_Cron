@@ -356,9 +356,6 @@ def main(argv: list[str] | None = None) -> int:
 CALENDAR_DIR = Path("calendar")
 PRODID = "-//Rules_Todo_Cron//CN"
 
-# Event status 枚举 → VEVENT STATUS（RFC 5545 §3.8.1.11 只认 TENTATIVE /
-# CONFIRMED / CANCELLED；COMPLETED 是 VTODO 语义，日历客户端对 VEVENT 多宽容，
-# 这里仅 done 映射 COMPLETED，其余终态留在 X-RTC-STATUS 保住原枚举）。
 # Event status 枚举 → VEVENT STATUS。RFC 5545 §3.8.1.11 只认 TENTATIVE /
 # CONFIRMED / CANCELLED；COMPLETED 是 VTODO 语义，写进 VEVENT 属非法值，
 # 严格客户端会当陌生值忽略甚至拒绝整个事件（issue #160）。
