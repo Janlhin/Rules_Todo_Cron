@@ -3175,6 +3175,10 @@ def _due_eval(
             )
             return 0
         state = load_state()
+        if state is not None and state.get("planDate") != today:
+            # plan 已吞掉写冲突并静默退 0（#321），但今日账本仍未落盘：
+            # due 这里必须按冲突静默处理，不能拿旧账本继续跑并写回。
+            raise _DueConflict()
     if state is None:
         print("due: 计划生成后仍没有状态文件，本 tick 放弃", file=sys.stderr)
         emit_alert_once(
