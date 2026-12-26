@@ -393,6 +393,14 @@ class TestCrossYear(unittest.TestCase):
 
 
 class TestDST(unittest.TestCase):
+    def test_spring_gap_does_not_consume_count(self):
+        start = _dt(2028, 3, 5, 2, 30, tz=NY)
+        rule = parse_rrule("FREQ=WEEKLY;COUNT=3")
+        self.assertEqual(
+            _dates(expand_occurrences(start, rule)),
+            ["2028-03-05 02:30", "2028-03-19 02:30", "2028-03-26 02:30"],
+        )
+
     def test_spring_forward_offset_changes_no_skip(self):
         ds = _dt(2026, 2, 23, 9, 0, tz=NY)
         out = expand_occurrences(
