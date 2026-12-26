@@ -795,6 +795,8 @@ def now_context(args: argparse.Namespace) -> int:
         )
 
     print(_recovery_line(state, now))
+    for line in core.escalation_notices(state, now):
+        print(f"[RTC 告警] {line}")
 
     print("[RTC 权威] 本块为实时权威，与历史对话或长期记忆冲突时以本块为准。")
     print(
@@ -880,6 +882,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             missing = sorted(expected - {w.get("id") for w in state.get("windows", [])})
     stuck = core.pending_intents(state, now.date().isoformat())
     stuck_ids = [it["window"] for it in stuck]
+    escalations = core.escalation_notices(state, now, include_heartbeat=False)
     if args.json:
         # 告警只在 RTC_NOW 真存在时出现；时区字段始终随状态一起给出。
         payload = {
@@ -902,6 +905,8 @@ def cmd_status(args: argparse.Namespace) -> int:
         }
         if rtc_now:
             payload["rtc_now_warning"] = rtc_now
+        if escalations:
+            payload["escalation"] = escalations
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
     print(f"{state['planDate']}  {state['planKind']}  rev={state['rev']}")
@@ -947,6 +952,8 @@ def cmd_status(args: argparse.Namespace) -> int:
             first = delivery["failures"][0]
             line += f"（{str(first['at'])[11:16]} {first['window']}：{first['error'] or '没说原因'}）"
         print(line)
+    for esc in escalations:
+        print(f"  {esc}")
     for r in rows:
         print(f"  {r['label']:<8} {r['window']}  {r['state']:<8} {r['fireCount']}/{r['expectFires']}")
     return 0
@@ -1056,6 +1063,7 @@ def _checkup_payload(now_override: str | None) -> tuple[dict[str, Any], list[str
     bad_dbs = [d for d in dbs if d["status"] not in {"ok", "absent"}]
     if bad_dbs:
         warnings.append("数据库异常：" + "、".join(str(d["name"]) for d in bad_dbs))
+    warnings.extend(core.escalation_notices(state, now))
 
     payload = {
         "date": day,
