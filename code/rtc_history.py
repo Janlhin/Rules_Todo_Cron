@@ -289,14 +289,16 @@ def window_matches(row: dict[str, Any], query: str | None, kind: str | None) -> 
     return True
 
 
-def results_for_day(day: str, query: str | None = None, kind: str | None = None) -> dict[str, Any]:
-    """按快照 `results` 的形状返回某天的结果，供 history 命令直接复用渲染。
+def results_from_rows(
+    rows: list[dict[str, Any]], query: str | None = None, kind: str | None = None
+) -> dict[str, Any]:
+    """把 daily 行整理成快照 `results` 形状（单日查询与区间查询共用）。
 
     只有「真的有结果」的窗口才算：计划刚生成、一条都没响的 pending 行不算——
     否则 history 会把「今天还没发生」说成一堆「没响成」。
     """
     out = {}
-    for row in rows_for_day(day):
+    for row in rows:
         if (
             int(row["fired"] or 0) == 0
             and row["acked_at"] is None
@@ -314,6 +316,11 @@ def results_for_day(day: str, query: str | None = None, kind: str | None = None)
             "label": row["label"],
         }
     return out
+
+
+def results_for_day(day: str, query: str | None = None, kind: str | None = None) -> dict[str, Any]:
+    """按快照 `results` 的形状返回某天的结果，供 history 命令直接复用渲染。"""
+    return results_from_rows(rows_for_day(day), query, kind)
 
 
 def days_in_month(month: str) -> list[str]:
