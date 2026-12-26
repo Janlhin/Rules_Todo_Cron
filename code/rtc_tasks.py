@@ -24,12 +24,11 @@ category/status/done_ts/source/created_ts/updated_ts）。
 from __future__ import annotations
 
 import argparse
-import json
 import re
 import sqlite3
 import sys
 import uuid
-from datetime import date, datetime, time, tzinfo, timedelta
+from datetime import date, datetime, time, timedelta, tzinfo
 from pathlib import Path
 from typing import Any
 
