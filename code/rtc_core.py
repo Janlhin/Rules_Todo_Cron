@@ -2286,14 +2286,8 @@ def record_delivery(window: str, target: str, result: str, error: str | None, at
     新记录走统一信封（见 ``docs/logging-contract.md``）；写失败由调用方隔离
     （网关逐路 try/except，不中断后续渠道），不向上冒泡成主操作崩溃。
     """
-    row = {
-        "at": at.isoformat(),
-        "window": window,
-        "target": target,
-        "result": result,
-        "error": error,
-    }
     path = delivery_log()
+
     path.parent.mkdir(parents=True, exist_ok=True)
     attributes: dict[str, Any] = {"window": window, "target": target, "result": result, "error": error}
     payload = logcontract.build_record(

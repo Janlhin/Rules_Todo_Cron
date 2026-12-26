@@ -24,12 +24,11 @@ category/status/done_ts/source/created_ts/updated_ts）。
 from __future__ import annotations
 
 import argparse
-import json
 import re
 import sqlite3
 import sys
 import uuid
-from datetime import date, datetime, time, tzinfo, timedelta
+from datetime import date, datetime, time, timedelta, tzinfo
 from pathlib import Path
 from typing import Any, cast
 
@@ -353,7 +352,7 @@ def set_done(task_id: str, *, at: str | None = None) -> str:
     now_dt = rtc_clock.now(tz)
     now_ts = now_dt.isoformat(timespec="seconds")
     stamp = now_ts
-    con = _connect()
+    con = _connect_write()
     try:
         con.execute("BEGIN IMMEDIATE")
         row = _get(con, task_id)
