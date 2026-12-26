@@ -116,6 +116,11 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} ack --text "<用户原�
 
 **错过之后怎么说（issue #129）**：窗口响到 `expectFires` 上限后当天剩余时间静默、过期未确认会被 `due` 记成 `missed`——这两件事都只作用于**今天这一条**，不是后续链断了。用户问「以后是不是都不响了 / 系统坏了吗」，明确回一句：「这次错过了，明天的提醒照常。」不要说「已取消 / 已停用 / 系统坏了」，更不要因此停 `rtc-due`（停了才是真的全不响）。
 
+**多条消息连发时，ack 优先级 > 当前任务（issue #298）**：用户可能同一时刻连发两条——前一条是提醒确认（「门已经关了」「起来了」），后一条是别的请求（「把今天待办顺延一天」）。收到消息时先逐条扫一遍：只要其中任何一条是 ack / 推迟短语，**先立刻调 `ack`**，再处理其它请求；不要只读最后一条、把前一条当成对现状的陈述。
+- 两条都处理完再回话；若 ack 已成功，不要因为后一条任务而跳过或后补。
+- 不确定前一条是不是在回提醒时，先跑 `rtc.py status --context` 看当前有没有在响 / 今日欠账的窗口，再决定要不要 ack。
+- 宿主若把多条 user 消息合并成一条送进来，同样逐条识别并分别执行，不能只执行最后一条。
+
 **missed 后怎么接回**：当天回话仍按上面第 1 步 `ack`（刚过期的 `missed` 在宽限内可确认）；想挪到晚一点用下面的 `ack --snooze N`，只挪今天这一次；清单没勾完走 `check --undo`。跨日之后昨天的 `missed` 已归档，回话直接确认当天新响的那条即可，不用重建整个安排。
 
 **用户回「推迟半小时 / 延后 30 分钟 / 改到明天3点 / 再过十分钟」**：还是走同一条 `ack`，**原话往 `--text` 里塞，别自己算 N、别自己填 `--snooze`**：
@@ -152,8 +157,11 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} add-window \
   [--ack "<确认词>"] [--valid-from YYYY-MM-DD] [--valid-until YYYY-MM-DD] \
   [--format report|report-fallback|summary|follow|none] [--expect-fires N] \
   [--checklist "<清单项>" ...] [--checklist-repeat | --checklist-once] \
+  [--date-types workday,weekend,holiday] \
   [--oneoff [--date YYYY-MM-DD]] [--update] [--dry-run]
 ```
+
+> 日期类型：`--date-types workday` 只在工作日响；2026 年中国法定节假日与调休补班已内置（`dateTypes.chinaHolidays` 默认开启，用户 `holidayOverrides` 优先），非中国地区可在 `routines.json` 设 `dateTypes.chinaHolidays=false` 关闭。
 
 **有周期词（每天 / 每周 / 工作日 / 一直）才用 `add-window` 建周期条目**：
 
@@ -205,6 +213,7 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} cancel   --window <id>
 python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} complete --window <id> --text "<用户原话>"
 python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} disable  --window <id>
 python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} enable   --window <id>
+python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} remove-window --window <id>
 ```
 
 | 用户说 | 用哪条 | 回一句 |
@@ -213,6 +222,7 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} enable   --window <id>
 | 「这件事做完了」 | `complete` | `好，完成了，以后不提醒了。` |
 | 「以后都别提醒我了」 | `disable` | `好，以后不提醒了。` |
 | 「又想起来了」 | `enable` | `好，重新开起来了。` |
+| 「删掉这个建错的提醒」 | `remove-window` | `好，删掉了。` |
 
 区别：
 
@@ -220,6 +230,7 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} enable   --window <id>
   它没有「这件事」可取消。一次性 / 倒计时 / 有期限的安排则是彻底取消。
 - `complete` = 完成 + 永久停用。`ack` 只停今天。
 - `disable` 停用**一类**提醒；`enable` 可以撤销。
+- `remove-window` 彻底删除窗口定义（适合建错的窗口）；当天已经响过或有终态记录的账本条目保留历史。
 
 退出码：`0` 成功 · `3` 参数不合法 · `4` 没有这个窗口（或那天不存在这个窗口）。
 
@@ -227,7 +238,7 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} enable   --window <id>
 
 一次性窗口的「改期」= 改 `validFrom` / `validUntil`；窗口本身已经只存在于那一天。
 
-修改时刻表**只能由 `rtc.py` 的命令完成**（`set-time` / `add-window` / `postpone` / `disable` / `enable`）。`rules/routines.json` 是唯一可改的文件，**模型绝不手改**它，也不碰任何 `*.example` / `*.md` 模板。
+修改时刻表**只能由 `rtc.py` 的命令完成**（`set-time` / `add-window` / `remove-window` / `postpone` / `disable` / `enable`）。`rules/routines.json` 是唯一可改的文件，**模型绝不手改**它，也不碰任何 `*.example` / `*.md` 模板。
 但用户若明确要求过「改之前先问我」，那就照做：那是用户的边界，不是契约的规定。
 
 ## §3 一次性提醒

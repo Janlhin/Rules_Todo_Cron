@@ -8,6 +8,7 @@
   python rtc.py --workspace <dir> ack    [--window ID] [--text TXT] [--now ISO]
       [--date YYYY-MM-DD] [--source external --event-id ID] [--snooze N]
   python rtc.py --workspace <dir> status [--json]
+  python rtc.py --workspace <dir> checkup [--json]
   python rtc.py --workspace <dir> now    [--json] [--now ISO]   # 今天几号 / 现在几点 / 什么时区
   python rtc.py --workspace <dir> schedule <YYYY-MM-DD> | --month YYYY-MM [--json]
   python rtc.py --workspace <dir> history  <YYYY-MM-DD> | --month YYYY-MM | --range A..B [--json]
@@ -19,6 +20,7 @@
   python rtc.py --workspace <dir> complete --window <ID> [--text TXT]
   python rtc.py --workspace <dir> disable  --window <ID>
   python rtc.py --workspace <dir> enable   --window <ID>
+  python rtc.py --workspace <dir> remove-window --window <ID>
   python rtc.py --workspace <dir> add-window --id ID --label TXT
       --start HH:MM --end HH:MM [--interval N] [--repeat N] [--ack TXT ...] [--format T]
       [--expect-fires N] [--valid-from YYYY-MM-DD] [--valid-until YYYY-MM-DD]

@@ -107,8 +107,8 @@ tick 之间，`now <= end` 精确比较**必然**失败，窗口永不投递并�
 | `plan` | 空 | 0（含冲突）/ 3（配置非法） | stderr 一行 |
 | `due` | 正文或空（**写冲突时为空**，唯一例外见 §5b 恢复归档已落盘的提示） | 0 / 3 | stderr |
 | `ack` | 空 | 0 / 2（重试耗尽）/ 3（外部回调参数不全、`--snooze` 非正整数或跨夜）/ 4（找不到窗口或日期不符） | stderr |
-| `check` / `cancel` / `postpone` / `complete` / `disable` / `enable` | 空 | 0 / 2 / 3 / 4 | stderr |
-| `history` / `events` / `stats` / `status` | 正文 | 0 / 4 | stderr |
+| `check` / `cancel` / `postpone` / `complete` / `disable` / `enable` / `remove-window` | 空 | 0 / 2 / 3 / 4 | stderr |
+| `history` / `events` / `stats` / `status` / `checkup` | 正文 | 0 / 4 | stderr |
 
 **冲突诊断口径**：`plan` / `due` / `ack` 发生写冲突时不写额外的冲突状态文件，只向 stderr 输出一行诊断；`plan` / `due` 保持空 stdout 与退出 0（见 §4），`ack` 重试耗尽时退出 2。
 
@@ -247,14 +247,14 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 
 ## 5c. 审计日志契约（`state/audit.jsonl`）
 
-- **定位**：JSON Lines、一行一条、**只追加**的事件溯源流，用于事后追溯与按时点回放重建。它与 `state/history.db` 分工不同：history.db 是可删可重建的派生执行索引（参与统计聚合）；audit.jsonl 落盘后既有行**永不重写、永不删除、永不原地修改**。v1 统一信封（`schemaVersion` / `id` / `timestamp` / `severityText` / `severityNumber` / `body` / `component` / `attributes`）见 [logging-contract.md](logging-contract.md)；本节字段表为旧顶层键口径，读取侧在信封与旧键之间双向投影。
-- **谁写**：任何一次让 `rules/routines.json` 或 `state/alarms.json` 内容发生变化的成功写操作，都必须落一条记录。覆盖：`add` / `edit` / `set-time` / `postpone` / `cancel` / `complete` / `disable` / `enable`（时刻表侧），`plan` 账本生成、`due-fire` / `due-missed`、`ack` / `snooze` / `check` / `cancel` / `cancel-undo` / `complete` / `disable`（账本侧），以及预排激活、恢复归档、自愈恢复底稿、过期一次性清理。纯文件搬运不记：备份、剪枝归档、快照导出、投递回执、指标库。
+- **定位**：JSON Lines、一行一条、**只追加**的事件溯源流，用于事后追溯与按时点回放重建。它与 `state/history.db` 分工不同：history.db 是可删可重建的派生执行索引（参与统计聚合）；audit.jsonl 落盘后既有行**永不重写、永不删除、永不原地修改**。v1 统一信封（`schemaVersion` / `id` / `timestamp` / `severityText` / `severityNumber` / `body` / `component` / `attributes`）见 [logging-contract.md](logging-contract.md)；本节字段表为旧顶层键口径，读取侧在信封与旧键之间双向投影。当前文件超过 8 MiB（`RTC_AUDIT_MAX_BYTES` 可覆盖，0 = 禁用）时自动 gzip 轮转到 `state/archive/audit-*.jsonl.gz`，读取与回放自动串上旧分片。
+- **谁写**：任何一次让 `rules/routines.json` 或 `state/alarms.json` 内容发生变化的成功写操作，都必须落一条记录。覆盖：`add` / `edit` / `set-time` / `postpone` / `cancel` / `complete` / `disable` / `enable` / `remove-window`（时刻表侧），`plan` 账本生成、`due-fire` / `due-missed`、`ack` / `snooze` / `check` / `cancel` / `cancel-undo` / `complete` / `disable`（账本侧），以及预排激活、恢复归档、自愈恢复底稿、过期一次性清理。纯文件搬运不记：备份、剪枝归档、快照导出、投递回执、指标库。
 - **字段**：
 
   | 字段 | 含义 |
   |---|---|
   | `ts` | ISO8601 带时区偏移的时间戳（沿用工作区 IANA 时区） |
-  | `action` | 动作名：`plan` / `due-fire` / `due-pre-remind` / `due-ladder` / `due-missed` / `ack` / `snooze` / `check` / `cancel` / `cancel-undo` / `complete` / `disable` / `enable` / `postpone` / `set-time` / `add` / `edit` / `prune-expired` / `recovery` / `restore-backup` |
+  | `action` | 动作名：`plan` / `due-fire` / `due-pre-remind` / `due-ladder` / `due-missed` / `ack` / `snooze` / `check` / `cancel` / `cancel-undo` / `complete` / `disable` / `enable` / `remove-window` / `postpone` / `set-time` / `add` / `edit` / `prune-expired` / `recovery` / `restore-backup` |
   | `target` | 逻辑作用对象：窗口 id；账本级事件用 `"-"`。**不记本机绝对路径** |
   | `actor` | `program`（cron / 程序自动写）/ `user`（交互命令直接调用）/ `model`（模型或外部适配器代操作，如 `ack --source external`） |
   | `source` | 哪个子命令（可带子路径，如 `postpone:state`、`due:promote`） |
@@ -265,7 +265,7 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 - **失败不阻断**：审计写失败只打 stderr 一行，绝不冒泡成 Traceback、不影响主操作——审计不参与判定（与心跳、history.db 同一口径）。
 - **回放边界**：`replay_state` / `replay_routine` 是纯函数，按 `ts <= 截止时点` 折叠事件流重建当时账本/时刻表。本批**仍以 `alarms.json` / `routines.json` 为唯一真相源**，审计流不是真相源；回放只用于核对与追溯。命令行暴露方式本批未加（仅库函数），后续若开放只允许给已有命令加参数，不新增子命令。
 - **隐私**：记录不含个人信息、绝对路径、token；`target` 只用逻辑 id。
-- **遗留**：日志轮转 / 压缩策略本批不做；Event 模型迁移另有独立 lane。
+- **轮转与压缩**：当前 `audit.jsonl` 达到 8 MiB（可用环境变量 `RTC_AUDIT_MAX_BYTES` 覆盖，0 = 禁用）后，在下一次追加前持同一把写锁压缩归档到 `state/archive/audit-<UTC时间戳>-<内容哈希8位>.jsonl.gz`，再用空文件原子替换当前文件。归档分片按文件名升序排列；`read_events()` 与回放会自动串上旧分片，不因轮转断档。压缩/归档失败时保留当前文件继续写，不丢审计行。轮转不删除历史分片，不改变既有行内容。
 
 ## 5c.1 时基回读审计（`state/time-read.jsonl`，issue #208）
 
@@ -303,6 +303,7 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 - **TTL 当天有效**：意图带 `requestedAt`，只在登记当天生效；次日自动失效，**不许永久压制**窗口——用户改主意后窗口要能重新正常响。
 - **成功即清**：账本被真正落到终态（cancel 置 `cancelled`；ack 置 `acked`，或 snooze 成功平移）后，删掉对应意图。
 - **due 核对**：某窗口存在未落地意图（意图在、账本仍 `pending` / `ringing`）→ 这次 `due` **不响**（rc=0、零响应正文），攒一条告警（cancel 为「取消没生效，需人工确认」，ack 为「确认没生效，需人工确认」）；告警复用 #78 的 `guard.json` 节流，同一窗口同一种意图同一天只投一次。
+- **告警升级链（issue #250）**：异常持续 30 分钟未处理时，`status`（含 `--context` 注入块）与 `checkup` 输出 `🔔 告警升级：…` 持续提醒——今日 `missed` 超过 30 分钟未确认、今日投递失败超过 30 分钟、或心跳停摆超过 `HEARTBEAT_STALE_MIN`（为避免既有 `status --json` 快照被心跳时间漂移破坏，心跳停摆只在 `status --context`、`checkup` 与早报注入块提示，普通 `status` 只报前两类）；`status --json` 仅在存在升级时附带 `escalation` 数组。异常确认/消失后自动恢复静默，不改既有 `due` 的静默与告警节流口径。
 - **status**：列出未落地意图（「未落地的意图：N」并点名 window id）；`--json` 字段 `pending_intent_ids`（window id 列表；种类区分走文本行，不新增 JSON 字段以保持 status 输出逐字节兼容）。
 - **RTC_NOW 告警（issue #183 ④）**：环境变量 `RTC_NOW` 存在时，`status` 文本多一行 `  ⚠ …调试开关，生产不得开启…`，`--json` 多一个 `rtc_now_warning` 字段（**仅此时出现**，不存在则输出与以前逐字节一致）；`--context` 在权威时间块与 `[RTC 规则]` 之后追加一行 `[RTC 告警]`。判定行为与退出码一律不变——本地回放仍要用它。
 - **边界**：本旁路只做系统侧兜底；不涉及 #17 的模型侧整改，也不读 #25 的心跳字段。
@@ -641,8 +642,9 @@ P3 下半段把影子事件账本里 `kind=recurring` 的事件实例化进当�
 - 解析确定性由注入的 `now`（tz-aware datetime）保证；模块内部不读系统时间兜底，
   同输入同 `now` 结果一致。时区走 IANA `tzinfo`，不写死固定偏移。
 - 周期表达分两层：基础天 / 周 / 月 / 年与每 N 周期可在 `recurring=True` 下解析为
-  RFC 5545 `rrule` + 首个 occurrence 的 `dtstart`；需要工作日历 / BYSETPOS /
-  相对月末 / 第 N 周定位的形状（每月最后一个工作日、每年第 3 周的周三、工作日、
+  RFC 5545 `rrule` + 首个 occurrence 的 `dtstart`；「每个工作日」解析为
+  `FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR`。需要工作日历 / BYSETPOS /
+  相对月末 / 第 N 周定位的形状（每月最后一个工作日、每年第 3 周的周三、裸「工作日」、
   节假日、隔周）契约承载不了：明确报错「现有契约不支持：<原因>」，不硬塞、不偷偷降级。
 - 落库接线：事件命令层以 `recurring=True` 解析并落账 `start` / `end` / `rrule`；
   `rtc_once.py` 一次性入口仍保持开关默认关闭。occurrence 展开联动由 P3 接线。

@@ -42,6 +42,7 @@ import rtc_brief as brief
 import rtc_clock
 import rtc_event_cmd as event_cmd
 import rtc_history as hist
+import rtc_holidays as holidays
 import rtc_ics as ics
 import rtc_ics_sync as ics_sync
 import rtc_logcontract as logcontract
@@ -1460,16 +1461,22 @@ def write_schedule_snapshot(snap: dict[str, Any]) -> Path:
 
 
 def plan_kind(d: date, routine: dict[str, Any]) -> str:
-    overrides = routine.get("dateTypes", {}).get("holidayOverrides", [])
+    date_types = routine.get("dateTypes", {})
+    overrides = date_types.get("holidayOverrides", [])
     iso = d.isoformat()
     for o in overrides:
         if o.get("date") == iso:
             return cast(str, o["type"])
+    # 内置中国法定节假日表（含调休补班）：用户显式覆盖优先，可用 chinaHolidays=false 关闭。
+    if date_types.get("chinaHolidays", True):
+        hit = holidays.china_override(d)
+        if hit is not None:
+            return hit[0]
     # 契约里 0=周日，Python 里 weekday() 0=周一，必须换算
     dow = (d.weekday() + 1) % 7
-    if dow in routine["dateTypes"]["workday"]:
+    if dow in date_types["workday"]:
         return "workday"
-    if dow in routine["dateTypes"]["weekend"]:
+    if dow in date_types["weekend"]:
         return "weekend"
     return "holiday"
 
@@ -2322,6 +2329,79 @@ def delivery_summary(day: str) -> dict[str, Any]:
             for r in fails
         ],
     }
+
+
+def _minutes_since(value: Any, now: datetime) -> float | None:
+    try:
+        dt = datetime.fromisoformat(str(value or ""))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=now.tzinfo or UTC)
+    return (now - dt).total_seconds() / 60
+
+
+# issue #250：异常超过 30 分钟未处理 → 在 status / brief 注入块里升级为持续提醒。
+ESCALATION_AFTER_MIN = 30
+
+
+def escalation_notices(
+    state: dict[str, Any] | None, now: datetime, *, include_heartbeat: bool = True
+) -> list[str]:
+    """持续未处理的异常 → 告警升级行（只读，status / brief 每轮持续提醒）。
+
+    覆盖：今日 ``missed`` 超过 30 分钟仍未被确认；今日投递失败超过 30 分钟；
+    心跳停摆超过 ``HEARTBEAT_STALE_MIN``。异常消失后下一次输出自动恢复静默。
+    """
+    notes: list[str] = []
+    if state:
+        missed = []
+        for w in state.get("windows", []) or []:
+            if not isinstance(w, dict) or str(w.get("state") or "") != "missed":
+                continue
+            stamp = w.get("missedAt") or w.get("end")
+            if str(stamp or "")[:10] != now.date().isoformat():
+                continue
+            age = _minutes_since(stamp, now)
+            if age is not None and age >= ESCALATION_AFTER_MIN:
+                missed.append(w)
+        if missed:
+            shown = "、".join(
+                f"{w.get('label') or w.get('id')}（{str(w.get('start') or '')[11:16] or '?'}）"
+                for w in missed[:5]
+            )
+            more = "" if len(missed) <= 5 else f"，等 {len(missed)} 条"
+            notes.append(
+                f"🔔 告警升级：今日 {len(missed)} 条提醒漏响超过 {ESCALATION_AFTER_MIN} 分钟未确认："
+                f"{shown}{more}；回复确认可止损"
+            )
+
+    day = now.date().isoformat()
+    try:
+        delivery = delivery_summary(day)
+    except (OSError, UnicodeError, ValueError, Validation):
+        delivery = None
+    if delivery and delivery.get("failed"):
+        stale_fails = []
+        for f in delivery.get("failures", []):
+            age = _minutes_since(f.get("at"), now)
+            if age is not None and age >= ESCALATION_AFTER_MIN:
+                stale_fails.append(f)
+        if stale_fails:
+            first = stale_fails[0]
+            notes.append(
+                f"🔔 告警升级：今日投递失败 {len(stale_fails)} 条超过 {ESCALATION_AFTER_MIN} 分钟未处理"
+                f"（最近：{first.get('window')} → {first.get('target')}：{first.get('error') or '没说原因'}）"
+            )
+
+    hb = read_heartbeat() if include_heartbeat else None
+    if hb is not None:
+        age = (now - hb).total_seconds() / 60
+        if age > HEARTBEAT_STALE_MIN:
+            notes.append(
+                f"🔔 告警升级：调度器最近一次成功判定在 {age / 60:.1f} 小时前，停摆期间的窗口可能没响"
+            )
+    return notes
 
 
 def cmd_delivery(args: argparse.Namespace) -> int:
@@ -4645,6 +4725,20 @@ def cmd_add_window(args: argparse.Namespace) -> int:
         w["validFrom"] = args.valid_from
     if args.valid_until is not None:
         w["validUntil"] = args.valid_until
+    if getattr(args, "date_types", None) is not None:
+        raw_dt = str(args.date_types).strip()
+        parts = [x.strip() for x in raw_dt.split(",") if x.strip()]
+        bad = [x for x in parts if x not in {"workday", "weekend", "holiday"}]
+        if bad:
+            print(
+                f"add-window: --date-types 只接受 workday,weekend,holiday（收到 {raw_dt}）",
+                file=sys.stderr,
+            )
+            return 3
+        if parts:
+            w["dateTypes"] = parts
+        else:
+            w.pop("dateTypes", None)
     if getattr(args, "oneoff", False):
         w["oneOff"] = True
     # 每月固定日（#185）：`--by-month-day 1` = 每月 1 号；与有效期/日期类型叠加。
@@ -5262,6 +5356,80 @@ def cmd_disable(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_remove_window(args: argparse.Namespace) -> int:
+    """从时刻表彻底删除一个窗口；当天尚未响过的账本条目一并移除。
+
+    与 ``disable`` 的区别：disable 只是停用，定义仍留在 routines.json 里；
+    remove-window 把定义删掉，适合「建错了、以后也不要」。若当天这一次已经
+    响过或有终态记录（acked / delivered / missed / never_fired / ringing），
+    则只删定义、保留账本里的历史，不抹掉已经发生的事实。
+    """
+    digest = file_digest(ROUTINE)
+    routine = load_routine()
+    tz = resolve_tz(routine)
+    now = parse_iso(args.now, tz) if args.now else now_for(routine)
+
+    w = _find_window(routine, args.window)
+    if w is None:
+        print(f"remove-window: 时刻表里没有窗口 {args.window}", file=sys.stderr)
+        return 4
+    prior_w = deepcopy(w)
+    prior_routine = deepcopy(routine)
+    routine["alarmWindows"] = [x for x in routine.get("alarmWindows", []) or [] if x.get("id") != args.window]
+
+    state = load_state()
+    hit = None
+    prior_hit = None
+    if state is not None:
+        hit = next((x for x in state.get("windows", []) if x.get("id") == args.window), None)
+        prior_hit = deepcopy(hit) if hit is not None else None
+    historical = bool(
+        hit is not None
+        and (
+            hit.get("state") in {"acked", "delivered", "missed", "never_fired", "ringing"}
+            or int(hit.get("fireCount") or 0) > 0
+        )
+    )
+
+    dropped_from_ledger = False
+    if hit is not None and not historical:
+        assert state is not None
+        rev = int(state["rev"])
+        state["windows"] = [x for x in state.get("windows", []) if x.get("id") != args.window]
+        state["rev"] = rev + 1
+        rc = _commit_routine_then_state(prior_routine, routine, digest, state, rev, label="remove-window")
+        if rc is not None:
+            return rc
+        dropped_from_ledger = True
+    else:
+        try:
+            _write_routine(routine, digest)
+        except Conflict as e:
+            print(f"remove-window: 时刻表已被改动（{e}），未写入", file=sys.stderr)
+            return 2
+
+    audit.record(
+        "remove-window",
+        args.window,
+        actor=audit.ACTOR_USER,
+        source="remove-window",
+        old={"window": prior_w, "state": prior_hit},
+        new={"window": None, "state": None if dropped_from_ledger else prior_hit},
+        reason="删除窗口定义",
+        ts=now,
+    )
+    if historical:
+        print(
+            f"remove-window: {args.window} 已从时刻表删除；今天这次已有执行记录，账本保留历史",
+            file=sys.stderr,
+        )
+    elif dropped_from_ledger:
+        print(f"remove-window: {args.window} 已删除（时刻表与今日账本均已移除）", file=sys.stderr)
+    else:
+        print(f"remove-window: {args.window} 已删除", file=sys.stderr)
+    return 0
+
+
 def cmd_enable(args: argparse.Namespace) -> int:
     """重新启用一个被停用的窗口。"""
     digest = file_digest(ROUTINE)
@@ -5308,6 +5476,7 @@ _NOW_READ_ONLY_CMDS = frozenset(
         "export",
         "delivery",
         "brief",
+        "checkup",
         "time-read",
         "logs",
     }
@@ -5358,6 +5527,7 @@ _ROUTINE_TRUTH_WRITERS = (
     cmd_add_window,
     cmd_disable,
     cmd_enable,
+    cmd_remove_window,
     cmd_postpone,
     cmd_cancel,
     cmd_complete,
@@ -5588,6 +5758,11 @@ def main(argv: list[str] | None = None) -> int:
     sen.add_argument("--now")
     sen.set_defaults(func=cmd_enable)
 
+    srm = sub.add_parser("remove-window", help="彻底删除窗口定义；今日未响过的账本条目一并移除")
+    srm.add_argument("--window", required=True, help="窗口 id")
+    srm.add_argument("--now")
+    srm.set_defaults(func=cmd_remove_window)
+
     sst = sub.add_parser("set-time")
     sst.add_argument("--window", required=True, help="窗口 id")
     sst.add_argument("--start", required=True, help="新起始时刻 HH:MM")
@@ -5641,6 +5816,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     saw.add_argument("--valid-from", dest="valid_from", help="生效日期 YYYY-MM-DD")
     saw.add_argument("--valid-until", dest="valid_until", help="失效日期 YYYY-MM-DD")
+    saw.add_argument(
+        "--date-types",
+        dest="date_types",
+        help="只在这些日期类型生效：workday,weekend,holiday（逗号分隔；空串=清除限制）",
+    )
     saw.add_argument(
         "--by-month-day",
         "--byMonthDay",
@@ -5716,6 +5896,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     ss.add_argument("--now", help="按指定时刻作答（测试与回溯用；缺省取本机时钟）")
     ss.set_defaults(func=brief.cmd_status)
+
+    schk = sub.add_parser("checkup", help="只读一屏全检查（时间源 / 今日窗口 / 漏响 / 回执 / 备份 / 数据库）")
+    schk.add_argument("--now", help="按指定时刻检查（只读，测试用）")
+    schk.add_argument("--json", action="store_true")
+    schk.set_defaults(func=brief.cmd_checkup)
 
     sno = sub.add_parser("now", help="现在几点 / 今天几号 / 什么时区（回答「今天」只能信这里）")
     sno.add_argument("--now", help="覆盖当前时刻（ISO 8601，测试用）")
