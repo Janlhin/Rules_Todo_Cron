@@ -1364,7 +1364,9 @@ def _parse_audit_legacy(path: Path) -> list[dict[str, Any]]:
     return out
 
 
-def read_audit(workspace: Path) -> list[dict[str, Any]]:
+def read_audit(  # noqa - unified state DB API (CLI/future callers)
+    workspace: Path,
+) -> list[dict[str, Any]]:
     path = workspace / AUDIT_REL
     con = connect(workspace)
     try:
@@ -1379,7 +1381,9 @@ def read_audit(workspace: Path) -> list[dict[str, Any]]:
             con.close()
 
 
-def append_audit(workspace: Path, payload: dict[str, Any], lock_path: Path | None = None) -> None:
+def append_audit(  # noqa - unified state DB API (CLI/future callers)
+    workspace: Path, payload: dict[str, Any], lock_path: Path | None = None
+) -> None:
     """追加一条审计记录（DB + 旧 JSONL 镜像）。调用方持有 ``lock_path`` 互斥锁。"""
     del lock_path
     path = workspace / AUDIT_REL
@@ -1457,7 +1461,9 @@ def _parse_timeread_legacy(path: Path) -> list[dict[str, Any]]:
     return out
 
 
-def read_time_read(workspace: Path) -> list[dict[str, Any]]:
+def read_time_read(  # noqa - unified state DB API (CLI/future callers)
+    workspace: Path,
+) -> list[dict[str, Any]]:
     path = workspace / TIME_READ_REL
     con = connect(workspace)
     try:
@@ -1472,7 +1478,9 @@ def read_time_read(workspace: Path) -> list[dict[str, Any]]:
             con.close()
 
 
-def append_time_read(workspace: Path, payload: dict[str, Any], lock_path: Path | None = None) -> None:
+def append_time_read(  # noqa - unified state DB API (CLI/future callers)
+    workspace: Path, payload: dict[str, Any], lock_path: Path | None = None
+) -> None:
     del lock_path
     path = workspace / TIME_READ_REL
     con = prepare_write(workspace)

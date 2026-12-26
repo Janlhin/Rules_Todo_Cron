@@ -972,7 +972,7 @@ def _vtodo_stamp(iso: Any) -> str:
             dt = dt.replace(tzinfo=UTC)
         return dt.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
     except (ValueError, TypeError):
-        return datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+        return rtc_clock.now().astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
 
 
 def task_to_vtodo(row: dict[str, Any]) -> list[str]:
