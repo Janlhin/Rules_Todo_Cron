@@ -2607,7 +2607,13 @@ def cmd_plan(args: argparse.Namespace) -> int:
         "history": history,
     }
     old_plan_summary = _audit_state_summary(old)
-    atomic_write(STATE, state, expected_rev=int((old or {}).get("rev", 0)) if old else None)
+    try:
+        atomic_write(STATE, state, expected_rev=int((old or {}).get("rev", 0)) if old else None)
+    except Conflict as e:
+        # 与 due 一致：写冲突不是失败，留 stderr 诊断、空 stdout、退出 0，
+        # 下一轮 plan 会重跑；绝不冒泡成退出 2 触发宿主失败投递。
+        print(f"plan: 写入冲突（{e}），本次静默，下一轮重试", file=sys.stderr)
+        return 0
     audit.record(
         "plan",
         "-",

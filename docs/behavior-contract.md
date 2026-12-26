@@ -104,11 +104,13 @@ tick 之间，`now <= end` 精确比较**必然**失败，窗口永不投递并�
 
 | 命令 | stdout | 退出码 | 诊断 |
 |---|---|---|---|
-| `plan` | 空 | 0（含冲突）/ 3（配置非法） | stderr 一行 + `state/conflicts.jsonl` |
-| `due` | 正文或空（**写冲突时为空**，唯一例外见 §5b 恢复归档已落盘的提示） | 0 / 3 | stderr + `state/conflicts.jsonl` |
-| `ack` | 空 | 0 / 2（重试耗尽）/ 3（外部回调参数不全、`--snooze` 非正整数或跨夜）/ 4（找不到窗口或日期不符） | stderr + `state/conflicts.jsonl` |
+| `plan` | 空 | 0（含冲突）/ 3（配置非法） | stderr 一行 |
+| `due` | 正文或空（**写冲突时为空**，唯一例外见 §5b 恢复归档已落盘的提示） | 0 / 3 | stderr |
+| `ack` | 空 | 0 / 2（重试耗尽）/ 3（外部回调参数不全、`--snooze` 非正整数或跨夜）/ 4（找不到窗口或日期不符） | stderr |
 | `check` / `cancel` / `postpone` / `complete` / `disable` / `enable` | 空 | 0 / 2 / 3 / 4 | stderr |
 | `history` / `events` / `stats` / `status` | 正文 | 0 / 4 | stderr |
+
+**冲突诊断口径**：`plan` / `due` / `ack` 发生写冲突时不写额外的冲突状态文件，只向 stderr 输出一行诊断；`plan` / `due` 保持空 stdout 与退出 0（见 §4），`ack` 重试耗尽时退出 2。
 
 **stdout 就是投递通道。** 非空 = 用户会收到一条消息；空 = 静默。所以：
 交互命令的 stdout 必须为空，冲突时 `due` 的 stdout 也必须为空；唯一例外：停摆恢复归档已成功落盘时，其提示在后续 fire 写冲突时仍投递（§5b），因为它陈述的是已落盘事实、不是未写成的提醒正文。
