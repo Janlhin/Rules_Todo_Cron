@@ -96,7 +96,7 @@ def build_material(workspace: Path, day: date) -> list[str]:
     lines.append("")
     lines.append("## 写入要求")
     lines.append(f"  把「汇报」正文写到 state/reports/{day.isoformat()}.md，正文首行为")
-    lines.append(f"  `📊 昨日汇报 — {yesterday}`；段序固定：✅ 已完成 / ❌ 未完成 / 📝 备注 / 💬 遗留建议。")
+    lines.append(f"  `🌅 早报 · 昨日汇报 — {yesterday}`；段序固定：✅ 已完成 / ❌ 未完成 / 📝 备注 / 💬 遗留建议。")
     lines.append("  写不出就什么都别写——9:10 的兜底窗口会发静态汇报，绝不影响你收到。")
     lines.append("")
     lines.append("## 投递回执（必须）")
