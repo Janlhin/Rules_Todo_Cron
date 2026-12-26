@@ -108,7 +108,7 @@ tick 之间，`now <= end` 精确比较**必然**失败，窗口永不投递并�
 | `due` | 正文或空（**写冲突时为空**，唯一例外见 §5b 恢复归档已落盘的提示） | 0 / 3 | stderr |
 | `ack` | 空 | 0 / 2（重试耗尽）/ 3（外部回调参数不全、`--snooze` 非正整数或跨夜）/ 4（找不到窗口或日期不符） | stderr |
 | `check` / `cancel` / `postpone` / `complete` / `disable` / `enable` / `remove-window` | 空 | 0 / 2 / 3 / 4 | stderr |
-| `history` / `events` / `stats` / `status` | 正文 | 0 / 4 | stderr |
+| `history` / `events` / `stats` / `status` / `checkup` | 正文 | 0 / 4 | stderr |
 
 **冲突诊断口径**：`plan` / `due` / `ack` 发生写冲突时不写额外的冲突状态文件，只向 stderr 输出一行诊断；`plan` / `due` 保持空 stdout 与退出 0（见 §4），`ack` 重试耗尽时退出 2。
 
