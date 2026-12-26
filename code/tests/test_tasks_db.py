@@ -358,6 +358,193 @@ class TestIdempotency(TasksCase):
         self.assertIsNone(row["done_ts"])
 
 
+class TestDoneTime(TasksCase):
+    NOW_AFTERNOON = "2026-12-21T15:00:00+08:00"
+
+    def _done_row(self, tid: str) -> dict:
+        return next(r for r in self.rows() if r["id"] == tid)
+
+    def test_done_defaults_to_past_scheduled_start(self):
+        self.cli(
+            "tasks",
+            "add",
+            "--id",
+            "td-20261221-meet",
+            "--title",
+            "开会",
+            "--due",
+            "2026-12-21",
+            "--start",
+            "13:00",
+            "--end",
+            "14:00",
+        )
+        rc, _, err = self.cli("tasks", "done", "td-20261221-meet", "--now", "2026-12-21T15:30:00+08:00")
+        self.assertEqual(rc, 0, err)
+        row = self._done_row("td-20261221-meet")
+        self.assertEqual(row["status"], "done")
+        self.assertEqual(row["done_ts"], "2026-12-21T13:00:00+08:00")
+        self.assertEqual(row["updated_ts"], "2026-12-21T15:30:00+08:00")
+
+    def test_done_uses_end_time_when_start_missing(self):
+        self.cli(
+            "tasks",
+            "add",
+            "--id",
+            "td-20261221-deadline",
+            "--title",
+            "交材料",
+            "--due",
+            "2026-12-21",
+            "--end",
+            "14:00",
+        )
+        rc, _, err = self.cli("tasks", "done", "td-20261221-deadline", "--now", "2026-12-21T15:00:00+08:00")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self._done_row("td-20261221-deadline")["done_ts"], "2026-12-21T14:00:00+08:00")
+
+    def test_done_falls_back_to_now_when_schedule_is_future_or_absent(self):
+        self.cli(
+            "tasks",
+            "add",
+            "--id",
+            "td-20261221-later",
+            "--title",
+            "下午的事",
+            "--due",
+            "2026-12-21",
+            "--start",
+            "16:00",
+        )
+        self.cli(
+            "tasks",
+            "add",
+            "--id",
+            "td-20261221-untimed",
+            "--title",
+            "没时刻",
+            "--due",
+            "2026-12-21",
+        )
+        for tid in ("td-20261221-later", "td-20261221-untimed"):
+            rc, _, err = self.cli("tasks", "done", tid, "--now", self.NOW_AFTERNOON)
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(self._done_row(tid)["done_ts"], self.NOW_AFTERNOON)
+
+    def test_done_at_accepts_hhmm_full_datetime_and_iso_offset(self):
+        self.cli(
+            "tasks",
+            "add",
+            "--id",
+            "td-20261221-hhmm",
+            "--title",
+            "补时间",
+            "--due",
+            "2026-12-21",
+            "--start",
+            "13:00",
+        )
+        self.cli(
+            "tasks",
+            "add",
+            "--id",
+            "td-20261221-full",
+            "--title",
+            "补日期时间",
+            "--due",
+            "2026-12-21",
+            "--start",
+            "13:00",
+        )
+        self.cli(
+            "tasks",
+            "add",
+            "--id",
+            "td-20261221-offset",
+            "--title",
+            "带偏移",
+            "--due",
+            "2026-12-21",
+            "--start",
+            "13:00",
+        )
+        cases = [
+            ("td-20261221-hhmm", "14:20", "2026-12-21T14:20:00+08:00"),
+            ("td-20261221-full", "2026-12-20 16:05", "2026-12-20T16:05:00+08:00"),
+            ("td-20261221-offset", "2026-12-20T16:05:30+00:00", "2026-12-21T00:05:30+08:00"),
+        ]
+        for tid, at, expected in cases:
+            rc, _, err = self.cli("tasks", "done", tid, "--at", at, "--now", self.NOW_AFTERNOON)
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(self._done_row(tid)["done_ts"], expected)
+
+    def test_done_at_rejects_future_and_invalid_without_writing(self):
+        self.cli("tasks", "add", "--id", "td-20261221-bad", "--title", "拒绝")
+        for at in ("23:59", "25:99", "not-a-time"):
+            rc, out, err = self.cli(
+                "tasks", "done", "td-20261221-bad", "--at", at, "--now", self.NOW_AFTERNOON
+            )
+            self.assertEqual(rc, 3, out + err)
+            self.assertNotIn("Traceback", out + err)
+        row = self._done_row("td-20261221-bad")
+        self.assertEqual(row["status"], "open")
+        self.assertIsNone(row["done_ts"])
+
+    def test_done_at_amends_done_task_while_plain_done_stays_idempotent(self):
+        self.cli("tasks", "add", "--id", "td-20261221-amend", "--title", "更正")
+        rc, _, err = self.cli("tasks", "done", "td-20261221-amend", "--now", self.NOW_AFTERNOON)
+        self.assertEqual(rc, 0, err)
+        rc, _, err = self.cli("tasks", "done", "td-20261221-amend", "--now", "2026-12-21T16:00:00+08:00")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self._done_row("td-20261221-amend")["done_ts"], self.NOW_AFTERNOON)
+
+        rc, _, err = self.cli(
+            "tasks", "done", "td-20261221-amend", "--at", "14:35", "--now", "2026-12-21T16:10:00+08:00"
+        )
+        self.assertEqual(rc, 0, err)
+        row = self._done_row("td-20261221-amend")
+        self.assertEqual(row["done_ts"], "2026-12-21T14:35:00+08:00")
+        self.assertEqual(row["updated_ts"], "2026-12-21T16:10:00+08:00")
+
+        rc, _, err = self.cli(
+            "tasks", "done", "td-20261221-amend", "--at", "14:35", "--now", "2026-12-21T17:00:00+08:00"
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertIn("已是完成态", err)
+        row = self._done_row("td-20261221-amend")
+        self.assertEqual(row["updated_ts"], "2026-12-21T16:10:00+08:00")
+
+        events = [
+            json.loads(x)
+            for x in (self.ws / "state" / "audit.jsonl").read_text(encoding="utf-8").splitlines()
+            if x.strip()
+        ]
+        done_events = [e for e in events if e["action"] == "tasks-done"]
+        self.assertGreaterEqual(len(done_events), 2)
+        self.assertEqual(done_events[-1]["new"]["done_ts_source"], "explicit")
+
+    def test_edit_status_done_uses_same_default(self):
+        self.cli(
+            "tasks",
+            "add",
+            "--id",
+            "td-20261221-edit",
+            "--title",
+            "编辑完成",
+            "--due",
+            "2026-12-21",
+            "--start",
+            "13:00",
+        )
+        rc, _, err = self.cli(
+            "tasks", "edit", "td-20261221-edit", "--status", "done", "--now", self.NOW_AFTERNOON
+        )
+        self.assertEqual(rc, 0, err)
+        row = self._done_row("td-20261221-edit")
+        self.assertEqual(row["status"], "done")
+        self.assertEqual(row["done_ts"], "2026-12-21T13:00:00+08:00")
+
+
 class TestAudit(TasksCase):
     def _audit(self) -> list[dict]:
         p = self.ws / "state" / "audit.jsonl"
