@@ -114,6 +114,25 @@ class MigrateIcsCase(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.ws, ignore_errors=True)
 
+    @staticmethod
+    def _old_event() -> dict[str, object]:
+        return {
+            "uid": "dddddddd-3333-4ddd-8ddd-00000000000b@rtc-kit",
+            "kind": "once",
+            "start": "2026-01-05T08:00:00+08:00",
+            "end": "2026-01-05T08:15:00+08:00",
+            "rrule": None,
+            "owner": "self",
+            "deadline": None,
+            "status": "scheduled",
+            "reminderPolicy": {"preRemind": None, "ddlLadder": None, "snooze": None},
+            "aliases": ["old-three"],
+            "summary": "旧日程三",
+            "categories": [],
+            "tzid": None,
+            "dtstamp": "20260105T000000Z",
+        }
+
     def test_dry_run_writes_nothing(self):
         plan = migrate.plan_migration_to_ics(self.ws, as_of=self.as_of)
         self.assertTrue(plan["dry_run"])
@@ -320,6 +339,34 @@ class MigrateIcsCase(unittest.TestCase):
             migrate.rollback_ics(self.ws, stamp_dir)
         self.assertIn("calendar", str(ctx.exception))
         self.assertEqual(len(ics.load_all_events(self.ws)), 3, "中止后当前日历必须原样保留")
+
+    def test_rollback_aborts_when_backup_calendar_file_missing(self):
+        ics.write_events(self.ws, [self._old_event()])
+        migrate.apply_migration_to_ics(self.ws, self.backup, as_of=self.as_of)
+        stamp_dir = next(self.backup.glob("*-to-ics"))
+        backup_file = next((stamp_dir / "calendar").glob("*.ics"))
+        backup_file.unlink()
+        before = {p.name: p.read_bytes() for p in ics.calendar_dir(self.ws).glob("*.ics")}
+
+        with self.assertRaises(FileNotFoundError) as ctx:
+            migrate.rollback_ics(self.ws, stamp_dir)
+        self.assertIn("calendar 文件清单", str(ctx.exception))
+        after = {p.name: p.read_bytes() for p in ics.calendar_dir(self.ws).glob("*.ics")}
+        self.assertEqual(after, before, "中止后当前日历必须原样保留")
+
+    def test_rollback_aborts_when_backup_calendar_file_tampered(self):
+        ics.write_events(self.ws, [self._old_event()])
+        migrate.apply_migration_to_ics(self.ws, self.backup, as_of=self.as_of)
+        stamp_dir = next(self.backup.glob("*-to-ics"))
+        backup_file = next((stamp_dir / "calendar").glob("*.ics"))
+        backup_file.write_bytes(backup_file.read_bytes() + b"X-TAMPER\r\n")
+        before = {p.name: p.read_bytes() for p in ics.calendar_dir(self.ws).glob("*.ics")}
+
+        with self.assertRaises(FileNotFoundError) as ctx:
+            migrate.rollback_ics(self.ws, stamp_dir)
+        self.assertIn("哈希与 manifest 不符", str(ctx.exception))
+        after = {p.name: p.read_bytes() for p in ics.calendar_dir(self.ws).glob("*.ics")}
+        self.assertEqual(after, before, "中止后当前日历必须原样保留")
 
     def test_truncated_vevent_is_rejected_not_empty(self):
         # 截掉 END:VEVENT：解析必须报错，重建索引不得提交空结果。

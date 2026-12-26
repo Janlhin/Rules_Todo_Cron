@@ -377,6 +377,7 @@ def _backup_ics(workspace: Path, backup_dir: Path) -> Path:
         "workspace": str(workspace),
         "files": {},
         "dirs": {},
+        "calendarFiles": {},
         "restored": False,
     }
 
@@ -384,6 +385,7 @@ def _backup_ics(workspace: Path, backup_dir: Path) -> Path:
     if cal.exists():
         shutil.copytree(cal, dest / "calendar")
         manifest["dirs"]["calendar"] = True
+        manifest["calendarFiles"] = {p.name: _sha256(p) for p in sorted(cal.glob("*.ics")) if p.is_file()}
     else:
         manifest["dirs"]["calendar"] = False
 
@@ -522,8 +524,31 @@ def _validate_backup_for_rollback(backup_dir: Path, manifest: dict[str, Any]) ->
     if "calendar" not in dirs:
         problems.append("manifest 未记录 calendar 是否存在")
     calendar_existed = bool(dirs.get("calendar"))
-    if calendar_existed and not (backup_dir / "calendar").is_dir():
+    backup_cal = backup_dir / "calendar"
+    if calendar_existed and not backup_cal.is_dir():
         problems.append("manifest 记录 calendar 存在，但备份缺 calendar/ 目录")
+    calendar_files = manifest.get("calendarFiles")
+    if not isinstance(calendar_files, dict):
+        problems.append("manifest 未记录 calendar 文件哈希，无法校验备份完整性")
+    elif calendar_existed:
+        if backup_cal.is_dir():
+            actual_names = sorted(p.name for p in backup_cal.glob("*.ics") if p.is_file())
+            expected_names = sorted(calendar_files)
+            if actual_names != expected_names:
+                missing = sorted(set(expected_names) - set(actual_names))
+                extra = sorted(set(actual_names) - set(expected_names))
+                detail = []
+                if missing:
+                    detail.append("缺 " + ", ".join(missing))
+                if extra:
+                    detail.append("多 " + ", ".join(extra))
+                problems.append("备份 calendar 文件清单与 manifest 不符（" + "；".join(detail) + "）")
+            for name, expected in calendar_files.items():
+                src = backup_cal / name
+                if src.is_file() and _sha256(src) != expected:
+                    problems.append(f"备份 calendar/{name} 哈希与 manifest 不符")
+    elif calendar_files:
+        problems.append("manifest 记录 calendar 原本不存在，却记录了 calendar 文件哈希")
 
     for key, digest in files.items():
         if digest is None:

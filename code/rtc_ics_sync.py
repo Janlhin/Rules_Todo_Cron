@@ -176,6 +176,17 @@ def _shadow_to_ics(ev: dict[str, Any], existing: dict[str, Any] | None) -> dict[
     return out
 
 
+def _remove_stale_year_files(workspace: Path, written: list[Path]) -> None:
+    """完整事件集合写回后，清掉不再有任何事件的旧年份 .ics，避免幽灵事件残留。"""
+    written_names = {p.name for p in written}
+    cal = ics.calendar_dir(workspace)
+    if not cal.exists():
+        return
+    for stale in cal.glob("*.ics"):
+        if stale.name not in written_names:
+            stale.unlink()
+
+
 def sync_envelope_to_ics(workspace: Path, envelope: dict[str, Any]) -> int:
     """事件命令落账后刷新派生索引；返回事件定义条数。
 
@@ -190,7 +201,8 @@ def sync_envelope_to_ics(workspace: Path, envelope: dict[str, Any]) -> int:
     existing, snapshot = ics.load_all_events_with_snapshot(workspace)
     by_uid = {str(e["uid"]): e for e in existing}
     merged = [_shadow_to_ics(ev, by_uid.get(str(ev["uid"]))) for ev in events.all_events(envelope)]
-    ics.write_events(workspace, merged, expected_snapshot=snapshot)
+    written = ics.write_events(workspace, merged, expected_snapshot=snapshot)
+    _remove_stale_year_files(workspace, written)
     calindex.rebuild(workspace)
     return len(merged)
 
@@ -344,7 +356,7 @@ def rebuild_ics_from_shadow(workspace: Path) -> int:
       不留半截 ``.ics``。
     - 重建后刷新索引；连跑两次产出的年份文件字节完全一致。
     """
-    envelope = events.load_events(workspace)
+    envelope = events.load_events(workspace, strict=True)
     existing, snapshot = ics.load_all_events_with_snapshot(workspace)
     by_uid = {str(e["uid"]): e for e in existing}
     backfilled = _backfill_titles(envelope, by_uid)
@@ -352,11 +364,7 @@ def rebuild_ics_from_shadow(workspace: Path) -> int:
         events.save_events(workspace, envelope)
     merged = [_shadow_to_ics(ev, by_uid.get(str(ev["uid"]))) for ev in events.all_events(envelope)]
     written = ics.write_events(workspace, merged, expected_snapshot=snapshot)
-    written_names = {p.name for p in written}
-    cal = ics.calendar_dir(workspace)
-    for stale in cal.glob("*.ics"):
-        if stale.name not in written_names:
-            stale.unlink()
+    _remove_stale_year_files(workspace, written)
     calindex.rebuild(workspace)
     return len(merged)
 
@@ -376,7 +384,8 @@ def sync_routine_windows_to_ics(workspace: Path, *, as_of: date | None = None) -
     if migrated:
         return _sync_routine_to_jsc(workspace, routine, ref_day)
     merged, snapshot = _project_routine(workspace, routine, ref_day)
-    ics.write_events(workspace, merged, expected_snapshot=snapshot)
+    written = ics.write_events(workspace, merged, expected_snapshot=snapshot)
+    _remove_stale_year_files(workspace, written)
     calindex.rebuild(workspace)
     # 函数内懒加载 migrate：模块级 import 会走 migrate → calindex → ics → core →
     # event_cmd → sync 的环。

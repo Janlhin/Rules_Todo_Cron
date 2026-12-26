@@ -154,6 +154,11 @@ class CompatIcsCase(unittest.TestCase):
         self.assertEqual(legacy[0]["summary"], "起床")
         self.assertIn("DTSTART;TZID=Asia/Shanghai:20261207T070000", text)
 
+    def test_categories_keep_list_items_and_escaped_commas(self):
+        ev = _event(**{"x-rtc:categories": ["工作,生活", "学习"]})
+        back = _parse_one(conv.to_ics([ev]))
+        self.assertEqual(back["x-rtc:categories"], ["工作,生活", "学习"])
+
     def test_existing_ics_render_reads_back_via_converter(self):
         old = {
             "uid": "legacy-1@rtc-kit",
