@@ -55,6 +55,9 @@ _UNDO_KEEP_KEYS = frozenset({"uid", "aliases", "createdAt"})
 # 精确窗口宽度与 occurrence 时刻展开归 P3 / 后续交互确认（T-015）。
 _NLU_WINDOW_MINUTES = 4
 
+# 结构化 --start/--end 的防呆警告阈值（issue #263）：超过当前时刻这么多年 → 疑似年份写错。
+_FAR_FUTURE_YEARS = 10
+
 
 # ---------------------------------------------------------------- 基础工具
 
@@ -83,10 +86,76 @@ def _parse_owner(raw: str | None) -> str:
 
 
 def _parse_iso_arg(raw: str, what: str, tz: tzinfo) -> datetime:
+    """结构化时间入口（#263）：只收带偏移的 ISO 8601；无偏移 / 非法格式退出 3。"""
     try:
-        return core.parse_iso(raw, tz)
+        dt = datetime.fromisoformat(raw)
     except ValueError as e:
-        raise core.Validation(f"--{what} 应为带偏移的 ISO 8601 时刻，收到 {raw!r}") from e
+        raise core.Validation(
+            f"--{what} 应为带偏移的 ISO 8601 时刻（例：2026-12-21T17:50:00+08:00），收到 {raw!r}；"
+            "自然语言时间请改用 --when 传中文短语"
+        ) from e
+    if dt.tzinfo is None:
+        raise core.Validation(
+            f"--{what} 缺少时区偏移：{raw!r}；结构化路径只收带偏移的 ISO 8601"
+            "（例：2026-12-21T17:50:00+08:00），自然语言时间请改用 --when 传中文短语"
+        )
+    return dt
+
+
+def _rfc9557_text(dt: datetime, tz: tzinfo) -> str:
+    """回显用 RFC 9557 文本：本地墙钟 + 偏移 [+ IANA 名]；固定偏移没有 IANA 名时只带偏移。"""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=tz)
+    local = dt.astimezone(tz)
+    name = getattr(tz, "key", None)
+    return f"{local.isoformat()}[{name}]" if isinstance(name, str) and name else local.isoformat()
+
+
+def _echo_times(action: str, uid: str, start: datetime, end: datetime, tz: tzinfo) -> None:
+    """成功后 stdout 立即回显：uid + 完整本地时间 + 时区，供模型与用户当场核对（#263）。"""
+    print(f"{action}: {uid} {_rfc9557_text(start, tz)} → {_rfc9557_text(end, tz)}")
+
+
+def _guard_structured_times(
+    action: str,
+    start: datetime,
+    end: datetime,
+    *,
+    now: datetime,
+    tz: tzinfo,
+    routine: dict[str, Any],
+) -> None:
+    """结构化 --start/--end 的防呆警告（stderr，醒目但不阻断；#263）。
+
+    自然语言时间应走 ``--when``（``rtc_nlu`` 用注入的权威 now + IANA 时区确定性解析）；
+    这里只提示“明显是手算 / 手写错了”的信号：已过去、偏移与工作区时区不一致、超出 10 年。
+    """
+    zone_name = str(routine.get("timezone") or "").strip() or getattr(tz, "key", "") or "工作区时区"
+    if start < now:
+        print(
+            f"⚠️ {action}: --start {start.isoformat()} 早于当前时刻 {now.isoformat()}（已过去），"
+            "事件不会响；请核对日期/时区，自然语言时间请改用 --when",
+            file=sys.stderr,
+        )
+    for what, dt in (("start", start), ("end", end)):
+        local = dt.astimezone(tz)
+        if dt.utcoffset() != local.utcoffset():
+            print(
+                f"⚠️ {action}: --{what} 偏移 {core.utc_offset_text(dt)} 与工作区时区 {zone_name} "
+                f"在该时刻的偏移 {core.utc_offset_text(local)} 不一致；"
+                "疑似把其它时区（如 UTC）当成当地时间，请核对（自然语言时间请改用 --when）",
+                file=sys.stderr,
+            )
+    try:
+        far_limit = now.replace(year=now.year + _FAR_FUTURE_YEARS)
+    except ValueError:  # 2 月 29 日加年越界，退到当月 28 日
+        far_limit = now.replace(year=now.year + _FAR_FUTURE_YEARS, day=28)
+    if start > far_limit:
+        print(
+            f"⚠️ {action}: --start {start.isoformat()} 距当前超过 {_FAR_FUTURE_YEARS} 年，"
+            "疑似年份写错；请核对（自然语言时间请改用 --when）",
+            file=sys.stderr,
+        )
 
 
 def _parse_date_arg(raw: str, what: str) -> str:
@@ -266,6 +335,7 @@ def cmd_event_create(args: argparse.Namespace) -> int:
         end = _parse_iso_arg(args.end, "end", tz)
         if end <= start:
             raise core.Validation("create: --end 必须晚于 --start")
+        _guard_structured_times("create", start, end, now=now, tz=tz, routine=routine)
         rrule = args.rrule or None
         if rrule is not None and not rrule.strip():
             rrule = None
@@ -315,6 +385,7 @@ def cmd_event_create(args: argparse.Namespace) -> int:
 
     _history(ACTION_CREATE, uid, now, note=title)
     _audit_record(ACTION_CREATE, uid, None, {"event": event}, now, reason=title)
+    _echo_times("create", uid, start, end, tz)
     print(f"create: 已记录「{title}」（{uid}）", file=sys.stderr)
     return 0
 
@@ -375,6 +446,7 @@ def cmd_event_edit(args: argparse.Namespace) -> int:
         cur_end = datetime.fromisoformat(ev["end"])
         if cur_end <= cur_start:
             raise core.Validation("edit: --end 必须晚于 --start")
+        _guard_structured_times("edit", cur_start, cur_end, now=now, tz=tz, routine=routine)
 
     _apply_policy_edit(
         ev.setdefault("reminderPolicy", {"preRemind": None, "ddlLadder": None, "snooze": None}), args
@@ -387,6 +459,7 @@ def cmd_event_edit(args: argparse.Namespace) -> int:
 
     _history(ACTION_EDIT, ev["uid"], now, note=ev.get("title"))
     _audit_record(ACTION_EDIT, ev["uid"], {"event": prior}, {"event": ev}, now)
+    _echo_times("edit", ev["uid"], datetime.fromisoformat(ev["start"]), datetime.fromisoformat(ev["end"]), tz)
     print(f"edit: 已更新事件 {ev['uid']}", file=sys.stderr)
     return 0
 
