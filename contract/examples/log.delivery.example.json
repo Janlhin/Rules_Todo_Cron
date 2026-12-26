@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "20261117T150000-12345678",
+  "timestamp": "2026-11-17T15:00:00+08:00[Asia/Shanghai]",
+  "severityText": "ERROR",
+  "severityNumber": 17,
+  "body": "delivery.fail",
+  "component": "delivery",
+  "attributes": {
+    "window": "brief-follow",
+    "target": "weixin",
+    "result": "fail",
+    "error": "iLink session not ready ret=-2"
+  }
+}

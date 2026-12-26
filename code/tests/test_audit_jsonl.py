@@ -20,13 +20,13 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from datetime import datetime
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "code"))
 import rtc_audit as audit  # noqa: E402
 import rtc_core as core  # noqa: E402
+import rtc_logcontract as lc  # noqa: E402
 
 CONCURRENCY_PROCS = 4
 CONCURRENCY_PER_PROC = 25
@@ -71,9 +71,10 @@ class AuditWriterCase(unittest.TestCase):
         self.assertEqual(e["old"]["fireCount"], 2)
         self.assertEqual(e["new"]["state"], "acked")
         self.assertEqual(e["reason"], "用户确认")
-        # ts 必须带时区偏移，可被解析回 datetime
-        ts = datetime.fromisoformat(e["ts"])
+        # timestamp 必须带时区偏移，可被契约解析器解析回 datetime
+        ts = lc.parse_timestamp(e["timestamp"])
         self.assertIsNotNone(ts.tzinfo)
+        self.assertEqual(e["ts"], e["timestamp"])
 
     def test_old_lines_are_byte_immutable(self):
         audit.record("add", "wake", actor=audit.ACTOR_USER, source="add-window", new={"id": "wake"})

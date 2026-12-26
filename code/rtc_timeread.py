@@ -28,6 +28,7 @@ from typing import Any
 
 import rtc_clock
 import rtc_core as core
+import rtc_logcontract as logcontract
 
 TIME_READ_NAME = "time-read.jsonl"
 
@@ -88,13 +89,22 @@ def record(
         raise core.Validation(f"未知 caller {caller!r}（可选：{'/'.join(sorted(CALLERS))}）")
     if source == SOURCE_CONTEXT and stale_ms == 0:
         raise core.Validation("context_inferred 记录必须是非零偏差（--stale-ms 或 --self-check）")
-    payload: dict[str, Any] = {
-        "at": at.isoformat(),
+    attributes: dict[str, Any] = {
         "source": source,
         "value": value.isoformat(),
         "stale_ms": stale_ms,
         "caller": caller,
     }
+    payload = logcontract.build_record(
+        component=logcontract.COMPONENT_TIME_READ,
+        body="time-read",
+        attributes=attributes,
+        at=at,
+    )
+    # 旧顶层键投影到磁盘：既有读取路径直接取 source/value/...；域字段权威落点在
+    # attributes（投影键的契约说明见 docs/logging-contract.md §4）。
+    payload.update(logcontract.project_legacy(payload["component"], payload["attributes"]))
+    payload["at"] = payload["timestamp"]
     _append_line(payload)
     return payload
 
@@ -149,8 +159,9 @@ def _read_rows() -> list[dict[str, Any]]:
             row = json.loads(raw)
         except json.JSONDecodeError:
             continue
-        if isinstance(row, dict):
-            out.append(row)
+        normalized = logcontract.normalize(row, component=logcontract.COMPONENT_TIME_READ)
+        if normalized is not None:
+            out.append(normalized)
     return out
 
 
@@ -166,7 +177,7 @@ def violation_count_today(now: datetime) -> int:
     for row in _read_rows():
         if row.get("source") != VIOLATION_SOURCE:
             continue
-        at = _as_datetime(row.get("at"))
+        at = _as_datetime(row.get("at") or row.get("timestamp"))
         if at is None:
             continue
         if tz is not None and at.astimezone(tz).date() != today:
