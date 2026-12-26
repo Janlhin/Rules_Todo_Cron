@@ -24,7 +24,6 @@ category/status/done_ts/source/created_ts/updated_ts）。
 from __future__ import annotations
 
 import argparse
-import json
 import re
 import sqlite3
 import sys
