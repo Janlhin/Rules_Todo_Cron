@@ -32,7 +32,7 @@ import sys
 import tempfile
 from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -246,10 +246,13 @@ def _render_dt(prefix: str, dt: datetime, zi: ZoneInfo | None, tzid: str | None)
 
 def export_calendar(workspace: Path) -> str:
     """读当天状态，产出标准 VCALENDAR。源真相仍在 routines.json + alarms.json。"""
-    state = None
-    sp = workspace / "state" / "alarms.json"
-    if sp.exists():
-        state = json_load(sp)
+    try:
+        import rtc_db as state_db  # 延迟导入，避免旧只读导出的导入期耦合
+
+        raw = state_db.read_alarm_state(workspace, "current")
+        state = raw if isinstance(raw, dict) else None
+    except (OSError, ValueError, UnicodeDecodeError):
+        state = None
 
     label = str((state or {}).get("timezone") or "").strip()
     zi = core._load_zoneinfo(label) if label else None
@@ -322,11 +325,6 @@ def export_calendar(workspace: Path) -> str:
 
     lines.append("END:VCALENDAR")
     return "\r\n".join(lines) + "\r\n"
-
-
-def json_load(path: Path) -> dict[str, Any]:
-    # json.loads 的返回类型是 Any；这里只读自己写出的 alarms.json，形状由 schema 保证
-    return cast("dict[str, Any]", json.loads(path.read_text(encoding="utf-8")))
 
 
 def main(argv: list[str] | None = None) -> int:
