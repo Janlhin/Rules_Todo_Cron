@@ -230,6 +230,7 @@ def _read_lines(p: Path) -> list[str]:
             return fh.read().splitlines()
     return p.read_text(encoding="utf-8").splitlines()
 
+
 def read_events(path: Path | None = None) -> list[dict[str, Any]]:
     """读回全部审计记录，按落盘顺序返回（旧分片在前、当前文件在后）。
 
