@@ -157,8 +157,11 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} add-window \
   [--ack "<确认词>"] [--valid-from YYYY-MM-DD] [--valid-until YYYY-MM-DD] \
   [--format report|report-fallback|summary|follow|none] [--expect-fires N] \
   [--checklist "<清单项>" ...] [--checklist-repeat | --checklist-once] \
+  [--date-types workday,weekend,holiday] \
   [--oneoff [--date YYYY-MM-DD]] [--update] [--dry-run]
 ```
+
+> 日期类型：`--date-types workday` 只在工作日响；2026 年中国法定节假日与调休补班已内置（`dateTypes.chinaHolidays` 默认开启，用户 `holidayOverrides` 优先），非中国地区可在 `routines.json` 设 `dateTypes.chinaHolidays=false` 关闭。
 
 **有周期词（每天 / 每周 / 工作日 / 一直）才用 `add-window` 建周期条目**：
 
