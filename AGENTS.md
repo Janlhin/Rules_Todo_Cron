@@ -28,6 +28,7 @@
 - **时间与 RTC 状态只以本轮注入为准**：宿主**每轮**把 `rtc status --context` 的 stdout（时间、今日概况、欠账、下一档、最近投递、恢复状态）作为 system 消息插在历史之后、最后一条 user 之前。涉及 RTC/提醒/日程/今天安排的问题，必须以本轮注入状态或本轮现跑 `rtc.py brief/status/history/delivery` 为准；禁止从对话历史、日志、归档推断日期与时刻，禁止凭对话历史或长期记忆回答（issue #143）。RTC 易变状态（响铃/确认/漏响/待响/投递/停摆恢复）不得写入长期记忆，旧记忆失效；注入块为实时权威，与历史对话或长期记忆冲突时以注入块为准。
 - **时基必须回读**：任何涉及「今天 / 明天 / 现在 / 已过期 / 待响」的判断，先跑 `rtc.py now`，并在同一轮内使用其返回值，不得跨轮复用。未回读权威时间而沿用上下文时间记为 `context_inferred` 违规，留痕 `state/time-read.jsonl`；`rtc status` 统计当日违规次数（issue #208）。
 - **时区是初始化事实**：`install.py` 首次安装时探测本机时区并请用户确认，落盘 IANA 名与 `timezoneSource`；缺 tzdata 拒绝安装。输出时区标注统一走 `rtc_core.zone_badge`，禁止各命令自己拼一套。
+- **自然语言时间首选 `--when`**：事件 `create` 遇到「今天 17:50」「明天下午三点」这类自然语言时间一律走 `--when "<中文短语>"`，由 `rtc_nlu` 用注入的权威 now + IANA 时区确定性解析；不得自行换算成 ISO 8601 / epoch 再传 `--start` / `--end`。结构化 `--start` / `--end` 只给已验证或机器生成的精确值，成功后按 stdout 回显的 RFC 9557 时间与 uid 当场核对（issue #263）。
 - **一次性脚本**：放 `tools/one-off/`，提交信息标注 `chore(script): one-off`，不得进主链路。
 
 ## 禁止清单
@@ -36,6 +37,7 @@
 - ❌ 在功能提交里夹带依赖主版本升级；升级必须是独立 `chore(deps):` 提交。
 - ❌ 一个提交做多件事；重构与行为变更必须拆开。单提交改动 > 400 行须拆分（机械性变更除外，且仍要单独提交）。
 - ❌ 手改 `rules/routines.json` 或 `state/alarms.json`（走 `set-time` / `postpone` / `disable` / `ack`）。
+- ❌ 绕过 `create --when` 自己把「今天 17:50」心算成 ISO 8601 / epoch 再塞给 `--start` / `--end`（自然语言时间走 `--when`；结构化只给已验证/机器生成的精确值，issue #263）。
 - ❌ 在公开仓库里出现个人路径、机器人账号、真实姓名、真实作息。
 - ❌ 新增 `.cmd` / `.bat`；自动化入口一律 `pwsh -NoLogo -NoProfile -File <script>.ps1`。
 - ❌ 把规则抄第二份到 `CONTRIBUTING.md` 之类的文件里——规则只有本文件一个载体。
