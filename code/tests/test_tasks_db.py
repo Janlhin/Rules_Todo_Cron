@@ -960,6 +960,29 @@ class TestPrune(TasksCase):
         self.assertEqual(recorded, expected, "清理的每条任务都必须留下可追溯记录")
         self.assertEqual(sum(e["old"]["count"] for e in prune_events), len(expected))
 
+    def test_export_ics_stdout_when_no_path(self):
+        self._seed()
+        cmd = [sys.executable, str(RTC), "--workspace", str(self.ws), "tasks", "export", "--ics"]
+        p = subprocess.run(cmd, capture_output=True, env=ENV)
+        self.assertEqual(p.returncode, 0, p.stderr.decode("utf-8", "replace"))
+        self.assertNotIn(b"\r\r\n", p.stdout, "Windows 文本层不得把 CRLF 再翻译成 \\r\\r\\n")
+        self.assertTrue(p.stdout.endswith(b"\r\n"))
+        text = p.stdout.decode("utf-8")
+        self.assertIn("BEGIN:VCALENDAR\r\n", text)
+        self.assertIn("BEGIN:VTODO\r\n", text)
+        self.assertIn("SUMMARY:交周报\r\n", text)
+
+    def test_export_ics_escapes_control_chars_in_title(self):
+        self.cli("tasks", "add", "--id", "td-cr", "--title", "第一行\r第二行", "--now", NOW)
+        out_path = self.ws / "cr.ics"
+        rc, _, err = self.cli("tasks", "export", "--ics", str(out_path))
+        self.assertEqual(rc, 0, err)
+        raw = out_path.read_bytes()
+        self.assertIn(
+            b"SUMMARY:\xe7\xac\xac\xe4\xb8\x80\xe8\xa1\x8c\\n\xe7\xac\xac\xe4\xba\x8c\xe8\xa1\x8c\r\n", raw
+        )
+        self.assertNotIn(b"\r\r\n", raw)
+
     def test_prune_rechecks_status_after_write_lock(self):
         from unittest import mock  # noqa: PLC0415
 
