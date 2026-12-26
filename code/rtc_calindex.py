@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""rtc_calindex.py — L2 P2 日历索引：SQLite 只读缓存，可删可从 .ics 全量重建。
+"""rtc_calindex.py — L2 P2 日历索引：统一库派生缓存，可删可从 .ics 全量重建。
 
 分工（与 ``docs/architecture.md`` §5 同一口径）：
 
 - **源真相**：``<workspace>/calendar/<YYYY>.ics``（RFC 5545 纯文本，跨代可读）。
-- **本索引**：``<workspace>/state/calendar-index.db``，只为查询加速；**派生缓存，
-  不是真相**。删掉整个 db，``rebuild()`` 能从全部 ``.ics`` 零成本重建。
+- **本索引**：派生索引数据收进统一库 ``<workspace>/state/rtc.db`` 的
+  ``calendar_events`` / ``calendar_aliases`` 表；``<workspace>/state/calendar-index.db``
+  只是留给旧测试 / 外部脚本只读的**兼容镜像**。删掉整个索引，``rebuild()`` 能从
+  全部 ``.ics`` 零成本重建（先落统一库，再同步镜像）。
 - **冲突口径**：索引与 ``.ics`` 不一致时**以 ``.ics`` 为准**；查询路径发现索引
   里有、``.ics`` 里没有的陈旧记录，只剔除并往 stderr 留一行可读告警，不反向
   改写 ``.ics``（沿用「派生永不反向写入真相」硬规则）。
@@ -22,6 +24,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, cast
 
+import rtc_db as state_db
 import rtc_ics as ics
 
 INDEX_NAME = "calendar-index.db"
@@ -56,49 +59,8 @@ _COMPARE_KEYS = (
 
 
 def index_path(workspace: Path) -> Path:
-    """索引数据库路径：``<workspace>/state/calendar-index.db``。"""
+    """兼容镜像路径：``<workspace>/state/calendar-index.db``。"""
     return workspace / "state" / INDEX_NAME
-
-
-def _connect(workspace: Path) -> sqlite3.Connection:
-    path = index_path(workspace)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(path)
-    con.row_factory = sqlite3.Row
-    con.execute("PRAGMA journal_mode=WAL")
-    _tables(con)
-    return con
-
-
-def _tables(con: sqlite3.Connection) -> None:
-    con.execute(
-        """CREATE TABLE IF NOT EXISTS events (
-             uid TEXT PRIMARY KEY,
-             kind TEXT,
-             start TEXT NOT NULL,
-             end TEXT,
-             rrule TEXT,
-             owner TEXT,
-             deadline TEXT,
-             status TEXT,
-             summary TEXT,
-             categories TEXT,
-             aliases TEXT,
-             tzid TEXT,
-             dtstamp TEXT,
-             rev TEXT,
-             cross_year TEXT,
-             raw_json TEXT NOT NULL,
-             source_year INTEGER NOT NULL)"""
-    )
-    con.execute(
-        """CREATE TABLE IF NOT EXISTS aliases (
-             alias TEXT NOT NULL,
-             uid TEXT NOT NULL,
-             PRIMARY KEY (alias, uid))"""
-    )
-    con.execute("CREATE INDEX IF NOT EXISTS idx_events_start ON events(start)")
-    con.execute("CREATE INDEX IF NOT EXISTS idx_events_year ON events(source_year)")
 
 
 def _year_of(iso: str) -> int:
@@ -117,18 +79,19 @@ def _source_events(workspace: Path) -> list[dict[str, Any]]:
 def rebuild(workspace: Path) -> int:
     """从零扫描全部事件定义重建索引，返回灌入的事件条数。
 
-    先在一个事务里清空旧表再灌入；旧索引损坏 / 删除都不影响真相层。
+    先在一个事务里清空统一库旧表再灌入；提交后把统一库同步到兼容镜像。
+    旧索引损坏 / 删除都不影响真相层。
     """
     events = _source_events(workspace)
-    con = _connect(workspace)
+    con = state_db.calendar_write_connection(workspace)
     try:
-        con.execute("BEGIN")
-        con.execute("DELETE FROM events")
-        con.execute("DELETE FROM aliases")
+        con.execute("BEGIN IMMEDIATE")
+        con.execute("DELETE FROM calendar_events")
+        con.execute("DELETE FROM calendar_aliases")
         for ev in events:
             uid = str(ev["uid"])
             con.execute(
-                """INSERT INTO events
+                """INSERT INTO calendar_events
                    (uid, kind, start, end, rrule, owner, deadline, status, summary,
                     categories, aliases, tzid, dtstamp, rev, cross_year, raw_json, source_year)
                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
@@ -154,15 +117,16 @@ def rebuild(workspace: Path) -> int:
             )
             for alias in ev.get("aliases") or []:
                 con.execute(
-                    "INSERT OR IGNORE INTO aliases (alias, uid) VALUES (?,?)",
+                    "INSERT OR IGNORE INTO calendar_aliases (alias, uid) VALUES (?,?)",
                     (str(alias), uid),
                 )
-        con.commit()
+        con.execute("COMMIT")
     except BaseException:
         con.rollback()
         raise
     finally:
         con.close()
+    state_db.mirror_calendar_index(workspace)
     return len(events)
 
 
@@ -170,46 +134,67 @@ def _row_to_event(row: sqlite3.Row) -> dict[str, Any]:
     return cast("dict[str, Any]", json.loads(row["raw_json"]))
 
 
+def _read_session(workspace: Path) -> tuple[sqlite3.Connection | None, bool]:
+    """打开索引读连接：返回 (连接, 是否统一库)；都没有时连接为 None。"""
+    return state_db.calendar_read_connection(workspace)
+
+
 def all_events(workspace: Path) -> list[dict[str, Any]]:
-    """从索引读全部事件；索引缺失时返回空列表（调用方可再 ``rebuild``）。"""
-    path = index_path(workspace)
-    if not path.exists():
+    """从索引读全部事件；索引缺失 / 损坏时返回空列表（不抛栈）。"""
+    con, unified = _read_session(workspace)
+    if con is None:
         return []
-    con = sqlite3.connect(path)
-    con.row_factory = sqlite3.Row
     try:
-        _tables(con)
-        rows = con.execute("SELECT raw_json FROM events ORDER BY start, uid").fetchall()
+        table = state_db.calendar_table(unified, "events")
+        rows = con.execute(f"SELECT raw_json FROM {table} ORDER BY start, uid").fetchall()
         return [_row_to_event(r) for r in rows]
+    except (sqlite3.Error, ValueError, TypeError, KeyError):
+        return []
     finally:
         con.close()
 
 
 def get_event(workspace: Path, uid: str) -> dict[str, Any] | None:
-    con = _connect(workspace)
+    con, unified = _read_session(workspace)
+    if con is None:
+        return None
     try:
-        row = con.execute("SELECT raw_json FROM events WHERE uid = ?", (uid,)).fetchone()
+        table = state_db.calendar_table(unified, "events")
+        row = con.execute(f"SELECT raw_json FROM {table} WHERE uid = ?", (uid,)).fetchone()
         return _row_to_event(row) if row else None
+    except (sqlite3.Error, ValueError, TypeError, KeyError):
+        return None
     finally:
         con.close()
 
 
 def events_for_year(workspace: Path, year: int) -> list[dict[str, Any]]:
-    con = _connect(workspace)
+    con, unified = _read_session(workspace)
+    if con is None:
+        return []
     try:
+        table = state_db.calendar_table(unified, "events")
         rows = con.execute(
-            "SELECT raw_json FROM events WHERE source_year = ? ORDER BY start, uid", (year,)
+            f"SELECT raw_json FROM {table} WHERE source_year = ? ORDER BY start, uid",
+            (year,),
         ).fetchall()
         return [_row_to_event(r) for r in rows]
+    except (sqlite3.Error, ValueError, TypeError, KeyError):
+        return []
     finally:
         con.close()
 
 
 def find_uid(workspace: Path, alias: str) -> str | None:
-    con = _connect(workspace)
+    con, unified = _read_session(workspace)
+    if con is None:
+        return None
     try:
-        row = con.execute("SELECT uid FROM aliases WHERE alias = ?", (alias,)).fetchone()
+        table = state_db.calendar_table(unified, "aliases")
+        row = con.execute(f"SELECT uid FROM {table} WHERE alias = ?", (alias,)).fetchone()
         return str(row[0]) if row else None
+    except (sqlite3.Error, ValueError, TypeError, KeyError):
+        return None
     finally:
         con.close()
 

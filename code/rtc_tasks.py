@@ -1,9 +1,9 @@
-"""任务清单：``state/tasks.db`` 是唯一真相，``tasks.md`` 只是导出视图。
+"""任务清单：``state/rtc.db`` 是唯一真相，``state/tasks.db`` 是兼容镜像，``tasks.md`` 只是导出视图。
 
 分工口径（与 ``docs/behavior-contract.md`` 同一份契约的代码侧渲染）：
 
 - **真相在库**：任务的身份、标题、日期、时刻、分类、状态、完成时间全部落在
-  SQLite 表 ``tasks``；``tasks.md`` 由代码每次写库后从库重新生成，人可以读、
+  统一账本 SQLite 表 ``tasks``；``tasks.md`` 由代码每次写库后从库重新生成，人可以读、
   **不要手改**——手改不会回写库，下次导出就被覆盖。
 - **状态枚举**：``open`` / ``done`` / ``skipped``。``done`` 写 ``done_ts``；
   ``undo`` 恢复 ``open`` 并清空 ``done_ts``。
@@ -15,27 +15,29 @@
 - **只读不建库**：查询入口（``summary`` / ``load_all``）在库不存在时返回空结果，
   不建库、不写 WAL；写命令才会建库并跑 DDL。
 
-兼容旧库：表结构沿用宿主既有字段与约束（id/title/due_date/start_time/end_time/
-category/status/done_ts/source/created_ts/updated_ts），老库直接打开；需要补列时
-按 ``PRAGMA table_info`` 检查后幂等 ``ALTER``。
+兼容镜像：旧 ``state/tasks.db`` 由适配层 ``rtc_db`` 在每次写库提交并关闭后同步回去，
+旧测试 / 外部脚本仍能直接只读它；旧库被外部直接改动时本次读旧库，下一次写再收编。
+表结构沿用宿主既有字段与约束（id/title/due_date/start_time/end_time/
+category/status/done_ts/source/created_ts/updated_ts）。
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sqlite3
 import sys
 import uuid
-from datetime import date, datetime, time, tzinfo
+from datetime import date, datetime, time, tzinfo, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import rtc_audit as audit
 import rtc_clock
 import rtc_core as core
+import rtc_db as state_db
 
-TASKS_DB_NAME = "tasks.db"
 TASKS_MD_NAME = "tasks.md"
 
 STATUS_OPEN = "open"
@@ -68,10 +70,6 @@ _EXPORT_HEADER = (
 )
 
 
-def tasks_db() -> Path:
-    return core.WORKSPACE / "state" / TASKS_DB_NAME
-
-
 def tasks_md() -> Path:
     return core.WORKSPACE / TASKS_MD_NAME
 
@@ -79,46 +77,19 @@ def tasks_md() -> Path:
 # ----------------------------------------------------------------- 数据库层
 
 
-def _ensure_schema(con: sqlite3.Connection) -> None:
-    con.execute(
-        """CREATE TABLE IF NOT EXISTS tasks (
-             id          TEXT PRIMARY KEY,
-             title       TEXT NOT NULL,
-             due_date    TEXT,
-             start_time  TEXT,
-             end_time    TEXT,
-             category    TEXT NOT NULL DEFAULT '',
-             status      TEXT NOT NULL CHECK (status IN ('open', 'done', 'skipped')),
-             done_ts     TEXT,
-             source      TEXT NOT NULL DEFAULT 'tasks.md',
-             created_ts  TEXT NOT NULL,
-             updated_ts  TEXT NOT NULL)"""
-    )
-    con.execute("CREATE INDEX IF NOT EXISTS idx_tasks_due ON tasks(due_date, status)")
+def _connect_read() -> sqlite3.Connection:
+    """只读连接：统一库权威时读 rtc.db；旧库被外部改过 / rtc.db 不存在时回退 tasks.db。"""
+    return state_db.tasks_read_connection(core.WORKSPACE)
 
 
-def _connect(read_only: bool = False) -> sqlite3.Connection:
-    """打开 tasks.db。
-
-    ``read_only=True``：库不存在直接返回空列表（不建库、不跑 DDL、不留 sidecar）；
-    用 immutable URI 只读巡检，避免在查询路径上写 WAL。
-    """
-    path = tasks_db()
-    if read_only:
-        if not path.exists():
-            raise _MissingTasksDB()
-        con = sqlite3.connect(f"file:{path.as_posix()}?mode=ro&immutable=1", uri=True)
-        return con
-    path.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(path)
-    con.execute("PRAGMA journal_mode=WAL")
-    con.execute("PRAGMA busy_timeout=5000")
-    _ensure_schema(con)
-    return con
+def _connect_write() -> sqlite3.Connection:
+    """可写连接（统一库 rtc.db）；旧 tasks.db 被外部直接改过会先收编进来。"""
+    return state_db.tasks_write_connection(core.WORKSPACE)
 
 
-class _MissingTasksDB(Exception):
-    """库不存在：查询路径按空结果处理，不算错误。"""
+def _mirror_tasks() -> None:
+    """写库提交并关闭后，把统一库同步回旧 tasks.db 兼容镜像。"""
+    state_db.mirror_tasks(core.WORKSPACE)
 
 
 def _now_ts() -> str:
@@ -188,10 +159,8 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
 def load_all() -> list[dict[str, Any]]:
     """读全部任务（只读，不建库）。库不存在 / 损坏返回空列表。"""
     try:
-        con = _connect(read_only=True)
-    except _MissingTasksDB:
-        return []
-    except sqlite3.Error:
+        con = _connect_read()
+    except (FileNotFoundError, sqlite3.Error):
         return []
     try:
         con.row_factory = sqlite3.Row
@@ -242,13 +211,31 @@ def _validate_hhmm(value: str | None, field: str) -> str | None:
     return value
 
 
+_MAX_SLUG_LEN = 30
+_TASK_ID_RE = re.compile(r"^td-[a-z0-9]+(?:-[a-z0-9]+)*$")
+_ID_SLUG_RE = re.compile(r"^td-(?:(?:daily|\d{8}(?:-\d{4})?)-)?(.+)$")
+
+
 def _slugify(title: str) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
-    return slug[:24]
+    return slug[:_MAX_SLUG_LEN].strip("-")
 
 
 def _fallback_slug() -> str:
     return f"task-{uuid.uuid4().hex[:6]}"
+
+
+def _validate_task_id(task_id: str) -> str:
+    """校验任务 id：td- 前缀、小写字母/数字/单连字符、slug ≤30、禁中文（#256）。"""
+    if not _TASK_ID_RE.fullmatch(task_id):
+        raise core.Validation(
+            f"任务 id 不合规：{task_id!r}（要求 td- 开头，只允许小写字母、数字和单个连字符，禁中文）"
+        )
+    match = _ID_SLUG_RE.fullmatch(task_id)
+    slug = match.group(1) if match else task_id.removeprefix("td-")
+    if len(slug) > _MAX_SLUG_LEN:
+        raise core.Validation(f"任务 id 的 slug 超过 {_MAX_SLUG_LEN} 字符：{task_id!r}")
+    return task_id
 
 
 def _id_from_title(title: str, due: str | None, daily: bool) -> str:
@@ -310,41 +297,45 @@ def add_task(
     due_date = _validate_date(due_date, "截止")
     start_time = _validate_hhmm(start_time, "开始")
     end_time = _validate_hhmm(end_time, "结束")
-    task_id = (task_id or "").strip() or _id_from_title(title, due_date, daily)
+    task_id = _validate_task_id((task_id or "").strip() or _id_from_title(title, due_date, daily))
 
-    con = _connect()
+    con = _connect_write()
     try:
         con.execute("BEGIN IMMEDIATE")
         existing = _get(con, task_id)
         if existing is not None:
             con.commit()
-            return task_id, False
-        now = _now_ts()
-        con.execute(
-            """INSERT INTO tasks
-                 (id, title, due_date, start_time, end_time, category, status,
-                  done_ts, source, created_ts, updated_ts)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                task_id,
-                title,
-                due_date,
-                start_time,
-                end_time,
-                category or "",
-                status,
-                now if status == STATUS_DONE else None,
-                source,
-                now,
-                now,
-            ),
-        )
-        con.commit()
+        else:
+            now = _now_ts()
+            con.execute(
+                """INSERT INTO tasks
+                     (id, title, due_date, start_time, end_time, category, status,
+                      done_ts, source, created_ts, updated_ts)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    task_id,
+                    title,
+                    due_date,
+                    start_time,
+                    end_time,
+                    category or "",
+                    status,
+                    now if status == STATUS_DONE else None,
+                    source,
+                    now,
+                    now,
+                ),
+            )
+            con.commit()
     except Exception:
         con.rollback()
         raise
     finally:
         con.close()
+    _mirror_tasks()
+
+    if existing is not None:
+        return task_id, False
 
     _audit("tasks-add", task_id, None, {"title": title, "due_date": due_date, "status": status})
     return task_id, True
@@ -396,6 +387,7 @@ def set_done(task_id: str, *, at: str | None = None) -> str:
         raise
     finally:
         con.close()
+    _mirror_tasks()
 
     _audit(
         "tasks-done",
@@ -409,28 +401,29 @@ def set_done(task_id: str, *, at: str | None = None) -> str:
 
 def undo_done(task_id: str) -> str:
     """撤销完成，恢复 open 并清 done_ts；已 open 则幂等。"""
-    con = _connect()
+    con = _connect_write()
     try:
         con.execute("BEGIN IMMEDIATE")
         row = _get(con, task_id)
-        if row is None:
-            con.commit()
-            return "not-found"
-        if row["status"] == STATUS_OPEN:
-            con.commit()
-            return "already-open"
-        now = _now_ts()
-        con.execute(
-            "UPDATE tasks SET status = ?, done_ts = NULL, updated_ts = ? WHERE id = ?",
-            (STATUS_OPEN, now, task_id),
-        )
+        now: str | None = None
+        if row is not None and row["status"] != STATUS_OPEN:
+            now = _now_ts()
+            con.execute(
+                "UPDATE tasks SET status = ?, done_ts = NULL, updated_ts = ? WHERE id = ?",
+                (STATUS_OPEN, now, task_id),
+            )
         con.commit()
     except Exception:
         con.rollback()
         raise
     finally:
         con.close()
+    _mirror_tasks()
 
+    if row is None:
+        return "not-found"
+    if row["status"] == STATUS_OPEN:
+        return "already-open"
     _audit("tasks-undo", task_id, row, {"status": STATUS_OPEN, "done_ts": None})
     return "undone"
 
@@ -446,7 +439,7 @@ def edit_task(
     status: str | None = None,
 ) -> str:
     """局部编辑；未传的字段保留。返回 edited / not-found / unchanged。"""
-    con = _connect()
+    con = _connect_write()
     try:
         con.execute("BEGIN IMMEDIATE")
         row = _get(con, task_id)
@@ -504,30 +497,75 @@ def edit_task(
         raise
     finally:
         con.close()
+    _mirror_tasks()
 
+    if row is None:
+        return "not-found"
+    if unchanged:
+        return "unchanged"
     _audit("tasks-edit", task_id, row, new)
     return "edited"
 
 
 def delete_task(task_id: str) -> str:
     """硬删除（不保留墓碑）。契约：delete 即从库中移除；想留痕迹请用 ``skipped``。"""
-    con = _connect()
+    con = _connect_write()
     try:
         con.execute("BEGIN IMMEDIATE")
         row = _get(con, task_id)
-        if row is None:
-            con.commit()
-            return "not-found"
-        con.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+        if row is not None:
+            con.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
         con.commit()
     except Exception:
         con.rollback()
         raise
     finally:
         con.close()
+    _mirror_tasks()
 
+    if row is None:
+        return "not-found"
     _audit("tasks-delete", task_id, row, None, reason="硬删除，不保留墓碑")
     return "deleted"
+
+
+def prune_tasks(older_than_days: int, *, dry_run: bool = False) -> list[dict[str, Any]]:
+    """清理 N 天前的 done / skipped 任务（#249）；open 一律不动。返回将被/已被清理的行。"""
+    if older_than_days < 1:
+        raise core.Validation("--older-than 必须 ≥ 1（天）")
+    cutoff = resolve_today() - timedelta(days=older_than_days)
+    victims: list[dict[str, Any]] = []
+    for row in load_all():
+        if row["status"] not in (STATUS_DONE, STATUS_SKIPPED):
+            continue
+        stamp = str(row.get("done_ts") or row.get("updated_ts") or "")
+        try:
+            stamp_day = date.fromisoformat(stamp[:10])
+        except ValueError:
+            continue
+        if stamp_day < cutoff:
+            victims.append(row)
+    if dry_run or not victims:
+        return victims
+    con = _connect_write()
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        con.executemany("DELETE FROM tasks WHERE id = ?", [(r["id"],) for r in victims])
+        con.commit()
+    except Exception:
+        con.rollback()
+        raise
+    finally:
+        con.close()
+    _mirror_tasks()
+    _audit(
+        "tasks-prune",
+        "-",
+        {"tasks": [{"id": r["id"], "status": r["status"], "done_ts": r["done_ts"]} for r in victims]},
+        None,
+        reason=f"清理早于 {cutoff.isoformat()} 的 done/skipped（保留最近 {older_than_days} 天）",
+    )
+    return victims
 
 
 # ----------------------------------------------------------------- 每日固定
@@ -552,38 +590,37 @@ def materialize_daily(*, day: date | None = None, dry_run: bool = False) -> list
         created.append(instance)
         if dry_run:
             continue
-        con = _connect()
+        con = _connect_write()
         try:
             con.execute("BEGIN IMMEDIATE")
-            if _get(con, instance) is not None:
-                con.commit()
-                continue
-            now = _now_ts()
-            con.execute(
-                """INSERT INTO tasks
-                     (id, title, due_date, start_time, end_time, category, status,
-                      done_ts, source, created_ts, updated_ts)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    instance,
-                    tpl["title"],
-                    day.isoformat(),
-                    tpl["start_time"],
-                    tpl["end_time"],
-                    tpl["category"],
-                    STATUS_OPEN,
-                    None,
-                    "tasks-prep",
-                    now,
-                    now,
-                ),
-            )
+            if _get(con, instance) is None:
+                now = _now_ts()
+                con.execute(
+                    """INSERT INTO tasks
+                         (id, title, due_date, start_time, end_time, category, status,
+                          done_ts, source, created_ts, updated_ts)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        instance,
+                        tpl["title"],
+                        day.isoformat(),
+                        tpl["start_time"],
+                        tpl["end_time"],
+                        tpl["category"],
+                        STATUS_OPEN,
+                        None,
+                        "tasks-prep",
+                        now,
+                        now,
+                    ),
+                )
             con.commit()
         except Exception:
             con.rollback()
             raise
         finally:
             con.close()
+        _mirror_tasks()
         existing[instance] = {"id": instance, "status": STATUS_OPEN}
 
     if not dry_run and created:
@@ -670,7 +707,7 @@ def migrate(*, dry_run: bool = False) -> dict[str, Any]:
     con = None
     try:
         if not dry_run:
-            con = _connect()
+            con = _connect_write()
             con.execute("BEGIN IMMEDIATE")
         for cand in candidates:
             if cand["id"] in existing:
@@ -709,6 +746,8 @@ def migrate(*, dry_run: bool = False) -> dict[str, Any]:
     finally:
         if con is not None:
             con.close()
+    if not dry_run:
+        _mirror_tasks()
 
     if inserted and not dry_run:
         _audit("tasks-migrate", "-", None, {"inserted": inserted, "skipped": skipped})
@@ -793,6 +832,60 @@ def export_markdown() -> Path:
     return md
 
 
+def render_vtodo_ics(rows: list[dict[str, Any]] | None = None) -> str:
+    """把任务清单渲染为 VTODO .ics（只读派生出口，#275）。
+
+    每日固定模板输出 RRULE:FREQ=DAILY；已有模板的当天实例不重复导出。
+    """
+    import rtc_ics
+
+    rows = rows if rows is not None else load_all()
+    templates = {r["id"].removeprefix(DAILY_PREFIX) for r in rows if r["id"].startswith(DAILY_PREFIX)}
+    picked: list[dict[str, Any]] = []
+    for row in rows:
+        match = re.fullmatch(r"td-\d{8}-daily-(.+)", row["id"])
+        if match and match.group(1) in templates:
+            continue
+        picked.append(row)
+    return rtc_ics.render_tasks_calendar(picked)
+
+
+def _remove_export_line(task_id: str) -> bool:
+    """done 的增量导出：从现有 tasks.md 移除该任务行，不重读全表（#246）。
+
+    前提不满足（文件缺失 / Today 标题不是今天 / 找不到该行）返回 False，
+    调用方回退到全量 export_markdown，不静默留下过期视图。
+    """
+    md = tasks_md()
+    if not md.exists():
+        return False
+    try:
+        text = md.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    if f"## Today（{resolve_today().isoformat()}）" not in text:
+        return False
+    prefix = f"- [ ] {task_id} "
+    lines = text.splitlines(keepends=True)
+    idx = next((i for i, line in enumerate(lines) if line.startswith(prefix)), None)
+    if idx is None:
+        return False
+    del lines[idx]
+    sec_start = next(i for i in range(idx - 1, -1, -1) if lines[i].startswith("## "))
+    sec_end = next((i for i in range(sec_start + 1, len(lines)) if lines[i].startswith("## ")), len(lines))
+    if not any(line.startswith("- [") for line in lines[sec_start:sec_end]) and not any(
+        "（无）" in line for line in lines[sec_start:sec_end]
+    ):
+        last = max(i for i in range(sec_start, sec_end) if lines[i].strip())
+        lines.insert(last + 1, "（无）\n")
+    import os
+
+    tmp = md.with_name(md.name + ".tmp")
+    tmp.write_text("".join(lines), encoding="utf-8")
+    os.replace(tmp, md)
+    return True
+
+
 # ----------------------------------------------------------------- 摘要注入
 
 
@@ -830,8 +923,12 @@ def run(args: argparse.Namespace) -> int:
     if not getattr(args, "id", None) and getattr(args, "pos_id", None):
         args.id = args.pos_id
     # 测试 / 回溯时刻：冻结锚点，保证导出与分组按同一受控时钟当天算。
+    prev_test_now = None
+    froze_test_now = False
     if getattr(args, "now", None):
+        prev_test_now = rtc_clock._TEST_NOW
         rtc_clock.set_test_now(args.now, force=True)
+        froze_test_now = True
     try:
         if action == "list":
             rows = load_all()
@@ -841,6 +938,28 @@ def run(args: argparse.Namespace) -> int:
             return 0
 
         if action == "export":
+            ics_target = getattr(args, "ics", None)
+            if ics_target is not None:
+                rows = load_all()
+                if not rows:
+                    print("tasks: 没有可导出的任务", file=sys.stderr)
+                    return 4
+                text = render_vtodo_ics(rows)
+                target = str(ics_target).strip()
+                if target:
+                    out = Path(target)
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    out.write_text(text, encoding="utf-8", newline="")
+                    print(f"tasks: 已导出 VTODO ICS 到 {out}", file=sys.stderr)
+                else:
+                    stream = cast(Any, sys.stdout)
+                    buf = getattr(stream, "buffer", None)
+                    if buf is not None:
+                        buf.write(text.encode("utf-8"))
+                        buf.flush()
+                    else:
+                        stream.write(text)
+                return 0
             export_markdown()
             print("tasks: tasks.md 已从 state/tasks.db 重新生成", file=sys.stderr)
             return 0
@@ -873,12 +992,15 @@ def run(args: argparse.Namespace) -> int:
             if result == "not-found":
                 print(f"tasks: 找不到 {args.id}", file=sys.stderr)
                 return 4
-            export_markdown()
             if result == "done":
+                if not _remove_export_line(args.id):
+                    export_markdown()
                 msg = f"tasks: {args.id} 已完成"
             elif result == "updated":
+                export_markdown()
                 msg = f"tasks: {args.id} 完成时间已更正"
             else:
+                export_markdown()
                 msg = f"tasks: {args.id} 已是完成态"
             print(msg, file=sys.stderr)
             return 0
@@ -932,21 +1054,45 @@ def run(args: argparse.Namespace) -> int:
                 except ValueError:
                     print(f"tasks: 日期看不懂：{args.date}（要 YYYY-MM-DD）", file=sys.stderr)
                     return 3
-            created = materialize_daily(day=day, dry_run=args.dry_run)
+            days = int(getattr(args, "days", 1) if getattr(args, "days", None) is not None else 1)
+            if days < 1:
+                print("tasks: --days 必须 ≥ 1", file=sys.stderr)
+                return 3
+            if day is not None and days > 1:
+                print("tasks: --date 与 --days>1 不能同时使用", file=sys.stderr)
+                return 3
+            base_day = day or resolve_today()
+            created: list[str] = []
+            for offset in range(days):
+                created.extend(materialize_daily(day=base_day + timedelta(days=offset), dry_run=args.dry_run))
             if args.dry_run:
                 for tid in created:
                     print(tid)
                 return 0
             export_markdown()
-            today = day or resolve_today()
             open_today = [
-                r for r in load_all() if r["status"] == STATUS_OPEN and r["due_date"] == today.isoformat()
+                r for r in load_all() if r["status"] == STATUS_OPEN and r["due_date"] == base_day.isoformat()
             ]
             if len(open_today) > 12:
                 print(
                     f"tasks: Today 已有 {len(open_today)} 条，超过 12 条建议上限（未截断）", file=sys.stderr
                 )
-            print(f"tasks: 已生成 {len(created)} 条每日固定项", file=sys.stderr)
+            suffix = f"（{days} 天）" if days > 1 else ""
+            print(f"tasks: 已生成 {len(created)} 条每日固定项{suffix}", file=sys.stderr)
+            return 0
+
+        if action == "prune":
+            older = getattr(args, "older_than", None)
+            if older is None:
+                print("tasks: prune 需要 --older-than N（天）", file=sys.stderr)
+                return 3
+            victims = prune_tasks(int(older), dry_run=args.dry_run)
+            if args.dry_run:
+                for row in victims:
+                    print(row["id"])
+                print(f"tasks: dry-run 将清理 {len(victims)} 条旧任务", file=sys.stderr)
+                return 0
+            print(f"tasks: 已清理 {len(victims)} 条超过 {older} 天的 done/skipped 任务", file=sys.stderr)
             return 0
 
         if action == "migrate":
@@ -972,6 +1118,11 @@ def run(args: argparse.Namespace) -> int:
     except (sqlite3.Error, OSError) as e:
         print(f"tasks: 写入失败（{type(e).__name__}: {e}）", file=sys.stderr)
         return 3
+    finally:
+        # --now 只作用于本次调用；进程内连续调用不能污染后续命令/测试。
+        if froze_test_now:
+            prev_iso = prev_test_now.isoformat() if prev_test_now is not None else None
+            rtc_clock.set_test_now(prev_iso, force=True)
 
 
 def register(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -979,7 +1130,19 @@ def register(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     st = sub.add_parser("tasks", help="任务清单：DB 为唯一真相，tasks.md 为导出视图")
     st.add_argument(
         "tasks_action",
-        choices=["list", "export", "show", "add", "done", "undo", "edit", "delete", "prep", "migrate"],
+        choices=[
+            "list",
+            "export",
+            "show",
+            "add",
+            "done",
+            "undo",
+            "edit",
+            "delete",
+            "prep",
+            "migrate",
+            "prune",
+        ],
         help="子动作",
     )
     st.add_argument("pos_id", nargs="?", default=None, help="任务 id（位置参数）")
@@ -993,9 +1156,21 @@ def register(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     st.add_argument("--at", help="done：事后补/更正准确完成时间（HH:MM、YYYY-MM-DD HH:MM 或 ISO 8601）")
     st.add_argument("--daily", action="store_true", help="新增为每日固定模板（td-daily-slug）")
     st.add_argument("--date", help="prep：生成哪一天 YYYY-MM-DD（默认今天）")
+    st.add_argument("--days", type=int, default=1, help="prep：从当天起预生成未来 N 天（默认 1；2 = 含明天）")
+    st.add_argument(
+        "--older-than", dest="older_than", type=int, help="prune：清理多少天前的 done/skipped（天，≥1）"
+    )
     st.add_argument("--now", help="覆盖当前时刻（ISO 8601，测试 / 回溯用；缺省取本机时钟）")
     st.add_argument("--dry-run", action="store_true", help="只预演，不落盘")
     st.add_argument("--json", action="store_true", help="list/show 输出 JSON")
+    st.add_argument(
+        "--ics",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="路径",
+        help="export：导出 VTODO .ics；给路径写文件，省略路径写 stdout",
+    )
     st.set_defaults(func=run)
 
 

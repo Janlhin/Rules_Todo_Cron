@@ -60,6 +60,7 @@ zip 里是这些文件（缺哪个说明那天那个文件还不存在，不是�
 
 每个目标盘保留最近 `keep` 份（默认 14，见 `rules/backup.json`），更早的靠 `state/schedule/` 里的快照本身留住。
 Git 主账本则在仓库根目录每天 commit，历史本身不会因为 zip 轮换而丢失。
+`state/backups/` 里的 `routines.handedit-*.json` / `routines.corrupt-*.json` 与 `tasks.*.md` 底稿同样按 `keep` 份保留；工作区里残留超过 24 小时的 `*.tmp` 临时文件会在每日 `plan`（daily_backup）或手动 `backup` 时清掉（#255）。
 
 ### `state/installed.json`：装的是哪个版本
 

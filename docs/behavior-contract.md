@@ -440,12 +440,17 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 - **完成时间（#294）**：定时定点待办（`due_date` + 约定时刻，`start_time` 优先、缺省取 `end_time`）调 `done` 且不传 `--at` 时，若约定时刻已到，`done_ts` 记该约定时刻（工作区时区）；约定时刻未到或没有约定时刻则记当前时刻。`done --at <时间>` 接受 `HH:MM`（补当天）、`YYYY-MM-DD HH:MM` 与 ISO 8601，不能晚于当前时刻；已 `done` 任务带 `--at` 可更正 `done_ts`，不带 `--at` 重复 `done` 保持幂等。`edit --status done` 首次转完成沿用同一默认口径；`updated_ts` 始终记实际修改时刻。
 - **放置（B 方案）**：模板只写在每日固定区；日切由 `rtc tasks prep`（兼容旧名 `tasks-prep`）生成为当天实例，**计入 Today 的 12 条建议上限**，超了只告警不截断。
 - **身份**：模板 `td-daily-<slug>` 跨日稳定；当天实例 `td-YYYYMMDD-daily-<slug>`。模板不带日期、不直接执行；`contract/task.schema.json` 的任务 ID 正则同时接受两种形态。
+- **ID 规范（#256）**：`td-` 开头，只允许小写字母、数字和单个连字符，slug ≤30、禁中文；`tasks add --id` 不合规退出 `3`，自动生成也按同一规则（超长截断、中文标题回退 `task-<hex>`），旧库迁移不做校验。
 - **同日重试幂等**：`prep` 在库里查实例 ID；已存在（含当天已勾完归档）就不再生成。`done` / `skipped` 的模板视为对模板本身的处置，不生成当天实例。
 - **漏日**：只生成“当天”实例，不补昨天或更早；`prep --date` 只用于显式补当天/测试，不批量回填。
+- **预生成未来（#254）**：`rtc tasks prep --days N`（默认 1；`tasks-prep --days N` 兼容入口同）从当天起连续生成未来 N 天的每日固定实例（`N=2` 即今天 + 明天），每天幂等；与 `--date` 互斥（`--date` 只接受 `--days 1`）。
 - **写入原子与审计**：一次写操作一个 `BEGIN IMMEDIATE` 事务，失败整体回滚；审计走 `state/audit.jsonl` 只追加流（按既有契约审计失败只打 stderr，不阻断主操作）。原子边界是 DB 事务提交：先提交库，再补审计。
 - **迁移导入**：`rtc tasks migrate [--dry-run]` 把旧 `tasks.md` 里缺失的条目幂等导入 DB；同 id 保留 DB 行（尤其已完成项不被覆盖），重复执行不重复插入，不删除任何既有宿主数据。
 - **删除**：`delete` 硬删除（不保留墓碑）；想留痕就用 `skipped`，别抹掉已有的进展记录。
 - **不是提醒**：每日固定项只进任务清单，不建 `routines.json` 窗口；需要固定时刻响铃的，仍走 `add-window`。
+- **done 增量导出（#246）**：`tasks done` 优先在现有 `tasks.md` 上移除该任务行（分区空了补「（无）」），不重读全表；文件缺失或 Today 标题过期时回退全量 `export_markdown()`；已是完成态不再重写视图。
+- **定期清理（#249）**：`rtc tasks prune --older-than N [--dry-run]` 删除 N 天前完成/跳过的任务（按 `done_ts` / `updated_ts` 日期），**open 一律不动**；`--dry-run` 只列 id 不删；删除行摘要记入审计 `tasks-prune`；`list --status open` / `--json` 用于只看未完成。
+- **VTODO 导出（#275）**：`rtc tasks export --ics [路径]` 只读导出全 `VTODO` 的 `.ics`（带路径写文件，省略路径写 stdout；不带 `--ics` 的 `export` 仍生成 `tasks.md`）。映射：`open→NEEDS-ACTION`、`done→COMPLETED`（带 `COMPLETED` 时间）、`skipped→CANCELLED`；`UID:<id>@rtc-kit`、`DUE;VALUE=DATE`、`CATEGORIES`、`DTSTAMP`；`td-daily-*` 模板输出 `RRULE:FREQ=DAILY`，已有模板的 `td-YYYYMMDD-daily-*` 实例不重复导出。只读派生出口：不写库、不回导、不碰 `calendar/*.ics`。
 
 ## 6. 三条硬规矩（跨类型）
 

@@ -32,7 +32,7 @@ import sys
 import tempfile
 from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -246,10 +246,13 @@ def _render_dt(prefix: str, dt: datetime, zi: ZoneInfo | None, tzid: str | None)
 
 def export_calendar(workspace: Path) -> str:
     """读当天状态，产出标准 VCALENDAR。源真相仍在 routines.json + alarms.json。"""
-    state = None
-    sp = workspace / "state" / "alarms.json"
-    if sp.exists():
-        state = json_load(sp)
+    try:
+        import rtc_db as state_db  # 延迟导入，避免旧只读导出的导入期耦合
+
+        raw = state_db.read_alarm_state(workspace, "current")
+        state = raw if isinstance(raw, dict) else None
+    except (OSError, ValueError, UnicodeDecodeError):
+        state = None
 
     label = str((state or {}).get("timezone") or "").strip()
     zi = core._load_zoneinfo(label) if label else None
@@ -322,11 +325,6 @@ def export_calendar(workspace: Path) -> str:
 
     lines.append("END:VCALENDAR")
     return "\r\n".join(lines) + "\r\n"
-
-
-def json_load(path: Path) -> dict[str, Any]:
-    # json.loads 的返回类型是 Any；这里只读自己写出的 alarms.json，形状由 schema 保证
-    return cast("dict[str, Any]", json.loads(path.read_text(encoding="utf-8")))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -961,6 +959,63 @@ def load_all_events_with_snapshot(workspace: Path) -> tuple[list[dict[str, Any]]
         snapshot = calendar_snapshot(workspace)
         events = load_all_events(workspace)
     return events, snapshot
+
+
+# ---------------------------------------------------------------- 待办 VTODO 导出（#275）
+
+
+def _vtodo_stamp(iso: Any) -> str:
+    """RFC 5545 UTC 时间戳；解析失败退回当前 UTC（只影响 DTSTAMP）。"""
+    try:
+        dt = datetime.fromisoformat(str(iso))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return dt.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
+    except (ValueError, TypeError):
+        return datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+
+
+def task_to_vtodo(row: dict[str, Any]) -> list[str]:
+    """把一条待办行（state/tasks.db 口径）转成 VTODO 行（只读派生，#275）。"""
+    lines = [
+        "BEGIN:VTODO",
+        f"UID:{row['id']}@rtc-kit",
+        f"SUMMARY:{escape_text(row.get('title') or '')}",
+        f"DTSTAMP:{_vtodo_stamp(row.get('updated_ts'))}",
+    ]
+    status = row.get("status")
+    if status == "done":
+        lines.append("STATUS:COMPLETED")
+        if row.get("done_ts"):
+            lines.append(f"COMPLETED:{_vtodo_stamp(row['done_ts'])}")
+    elif status == "skipped":
+        lines.append("STATUS:CANCELLED")
+    else:
+        lines.append("STATUS:NEEDS-ACTION")
+    if row.get("due_date"):
+        lines.append("DUE;VALUE=DATE:" + str(row["due_date"]).replace("-", ""))
+    if row.get("category"):
+        lines.append(f"CATEGORIES:{escape_text(row['category'])}")
+    if str(row.get("id", "")).startswith("td-daily-"):
+        lines.append("RRULE:FREQ=DAILY")
+    lines.append("END:VTODO")
+    return lines
+
+
+def render_tasks_calendar(rows: list[dict[str, Any]]) -> str:
+    """把待办行渲染成完整 VCALENDAR（全 VTODO，CRLF、75 octet 折行、UTF-8 无 BOM）。"""
+    lines = [
+        "BEGIN:VCALENDAR",
+        "VERSION:2.0",
+        f"PRODID:{PRODID}",
+        "CALSCALE:GREGORIAN",
+        "METHOD:PUBLISH",
+    ]
+    for row in rows:
+        lines.extend(task_to_vtodo(row))
+    lines.append("END:VCALENDAR")
+    folded = [fold(x) for x in lines]
+    return "\r\n".join(folded) + "\r\n"
 
 
 if __name__ == "__main__":
