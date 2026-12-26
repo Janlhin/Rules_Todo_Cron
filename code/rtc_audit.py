@@ -34,6 +34,7 @@ from typing import Any
 
 import rtc_clock
 import rtc_core as core
+import rtc_logcontract as logcontract
 
 __all__ = [
     "AUDIT_NAME",
@@ -115,12 +116,13 @@ def record(
     ``target``：逻辑作用对象（窗口 id；账本级事件用 ``"-"``）。
     ``old`` / ``new``：变更前后的关键值（窗口定义 / 窗口运行时字段 / 账本摘要）。
     ``reason``：可空备注（如撤销打勾、冲突回滚），不写投递正文与个人信息。
+
+    新记录走统一信封（见 ``docs/logging-contract.md``）：域字段落在 ``attributes``，
+    同时投影到旧顶层键；既有读取路径不受影响。
     """
     try:
-        stamp = (ts or rtc_clock.now().astimezone()).isoformat()
-        payload: dict[str, Any] = {
-            "ts": stamp,
-            "action": action,
+        stamp = ts or rtc_clock.now().astimezone()
+        attributes: dict[str, Any] = {
             "target": target,
             "actor": _normalize_actor(actor),
             "source": source,
@@ -128,6 +130,17 @@ def record(
             "new": deepcopy(new),
             "reason": reason,
         }
+        payload = logcontract.build_record(
+            component=logcontract.COMPONENT_AUDIT,
+            body=action,
+            attributes=attributes,
+            at=stamp,
+        )
+        # 旧顶层键投影到磁盘：既有读取路径直接取 action/target/...；域字段权威落点在
+        # attributes（投影键的契约说明见 docs/logging-contract.md §4）。
+        payload.update(logcontract.project_legacy(payload["component"], payload["attributes"]))
+        payload["action"] = action
+        payload["ts"] = payload["timestamp"]
         _append_line(payload)
     except (OSError, ValueError, TypeError, core.Conflict) as e:
         print(f"audit: 写入失败（{type(e).__name__}: {e}），本轮审计可能少一条", file=sys.stderr)
@@ -136,20 +149,23 @@ def record(
 def read_events(path: Path | None = None) -> list[dict[str, Any]]:
     """读回全部审计记录，按落盘顺序返回。空文件 / 不存在返回空列表。
 
-    坏行（半截行 / 非法 JSON）抛 ``ValueError``——回放前应先确认日志完整；
-    调用方需要容错扫描时自行逐行解析。
+    容错读取：坏行 / 半截行 / 非对象跳过，不让一条坏记录拖垮回放；严格结构校验
+    走 ``rtc.py logs verify``（见 ``docs/logging-contract.md``）。
     """
     p = path or audit_path()
     if not p.exists():
         return []
     out: list[dict[str, Any]] = []
-    for lineno, raw in enumerate(p.read_text(encoding="utf-8").splitlines(), start=1):
+    for raw in p.read_text(encoding="utf-8").splitlines():
         if not raw.strip():
             continue
         try:
-            out.append(json.loads(raw))
-        except json.JSONDecodeError as e:
-            raise ValueError(f"audit.jsonl 第 {lineno} 行不是合法 JSON：{e}") from None
+            row: Any = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        normalized = logcontract.normalize(row, component=logcontract.COMPONENT_AUDIT)
+        if normalized is not None:
+            out.append(normalized)
     return out
 
 
@@ -185,7 +201,7 @@ def _events_up_to(events: list[dict[str, Any]], at: datetime | str | None) -> It
         if cutoff is None:
             yield event
             continue
-        ts = _as_datetime(event.get("ts"))
+        ts = _as_datetime(event.get("ts") or event.get("timestamp"))
         if ts is not None and ts <= cutoff:
             yield event
 

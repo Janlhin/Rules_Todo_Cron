@@ -9,6 +9,7 @@
 | 架构说明 | 分层架构、职责边界与可移植性 | [architecture.md](architecture.md) |
 | 架构流程与复杂度风险 | 引擎主流程、模型介入边界、共享写热点与故障注入清单 | [architecture-flow.md](architecture-flow.md) |
 | 业务契约 | plan → due → ack → rollover 的状态转换、输出与退出码 | [behavior-contract.md](behavior-contract.md) |
+| 只追加日志契约 | audit / time-read / delivery 三流统一信封、时间戳、兼容读取与 `logs verify` 校验 | [logging-contract.md](logging-contract.md) |
 | 意图旁路账本 | intents.json 结构、幂等键、TTL、告警节流与人工确认路径 | [intent-ledger.md](intent-ledger.md) |
 | 时区模型 | IANA 时区、旧固定偏移回退、DST 与双时区换算口径 | [timezone.md](timezone.md) |
 | 时间模型（JSCalendar） | JSCalendar 对象 / RFC 9557 字符串 / ICS 出口三层分工、单向生成、冲突与 DST 策略、默认值不写回 | [time-model.md](time-model.md) |
