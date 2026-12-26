@@ -106,7 +106,7 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} tasks done <id>
 
 ## §7 禁止
 
-- ❌ 建/删/改 cron（提醒归 `routines.md` + `alarm-clock`）
+- ❌ 建/删/改 cron（提醒归 `rules/routines.json` + `alarm-clock`）
 - ❌ 每天重建任务清单
 - ❌ 直接编辑 `tasks.md` 这个导出视图（增删改一律走 `rtc tasks` 命令）
 - ❌ 往任务库⾥塞"今日总结""备注"这类非任务内容（那是播报的事）
