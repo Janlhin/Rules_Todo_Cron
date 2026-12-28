@@ -617,7 +617,8 @@ def _capture_five(ws: Path) -> dict[str, dict[str, str]]:
             payload = _status_compat(out)
         elif name == "report":
             payload = _report_compat(out)
-        else:/n            payload = out
+        else:
+            payload = out
         snap[name] = {"rc": str(rc), "stdout": _sha(payload), "stderr": _sha(err)}
     return snap
 
@@ -696,7 +697,8 @@ class TestOldCommandsByteIdentical(unittest.TestCase):
                     payload = _status_compat(out)
                 elif name == "report":
                     payload = _report_compat(out)
-                else:/n                    payload = out
+                else:
+                    payload = out
                 base_snap[name] = {"rc": str(rc), "stdout": _sha(payload), "stderr": _sha(err)}
 
             mine_snap = _capture_five(ws_mine)
