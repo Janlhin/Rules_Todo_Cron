@@ -432,7 +432,8 @@ def _five(rtc: Path, report: Path, ws: Path) -> dict[str, dict[str, str]]:
             payload = _status_compat(out)
         elif name == "report":
             payload = _report_compat(out)
-        else:/n            payload = out
+        else:
+            payload = out
         snap[name] = {
             "rc": hashlib.sha256(str(rc).encode("utf-8")).hexdigest(),
             "stdout": hashlib.sha256(payload.encode("utf-8")).hexdigest(),
