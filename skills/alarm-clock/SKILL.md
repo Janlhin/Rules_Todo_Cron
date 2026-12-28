@@ -421,7 +421,7 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} delivery-record --windo
 python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} delivery --date <今天的日期>
 ```
 
-三态口径——**只按回执说，不按文件存在与否说**：
+四态口径以 `docs/notify-gateway.md` §1 为单一权威定义（`sent` / `delivered` / `undelivered` / `acked`）——**只按回执说，不按文件存在与否说**；下表是模型话术：
 
 | 状态 | 证据 | 怎么说 |
 |---|---|---|
@@ -429,6 +429,7 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} delivery --date <今天
 | 已送达 | 回执 `--result ok` | 「已送达（回执 ok）」——用户真的收到的唯一证据 |
 | 未送达 | 回执 `--result fail`，或 `delivery` 报「还没有投递回执」 | fail → 「未送达，原因是 …」；**没回执 → 如实说「不知道有没有送到」，不许说「已送达」** |
 
+- `acked`（用户回「起了 / 好了」这类确认，由 `ack` 写账）与 `delivered` 相互独立：`acked` 不代表消息送达过，`delivered` 也不代表用户确认。
 - `rtc-due` 只把文本交给宿主，投递发生在它退出之后，它看不到结果——所以「已发出」和「已送达」之间必须有回执才算数。
 - 未送达（回执 `fail` 或无回执）→ 按 `../../docs/troubleshooting.md` §2.2 查投递回执、§2.1 配第二渠道（`--failure-deliver`）；别把「任务 completed」当成送达。
 - 宿主投递成功后写回执（失败写 `--result fail --error "原因"`）：

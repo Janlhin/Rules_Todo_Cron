@@ -118,6 +118,8 @@ hermes cron create "0 6 * * *" --name rtc-plan --no-agent --script rtc_plan.py \
 
 ### 2.2 投递回执：昨天那一条到底发出去没有
 
+> 四态（`sent` / `delivered` / `undelivered` / `acked`）与不可推导关系以 [notify-gateway.md](notify-gateway.md) §1 为单一权威定义；本节只讲投递回执的操作。
+
 主渠道投完一条，让宿主（或包装脚本）补一行回执，之后就有账可查：
 
 ```bash
