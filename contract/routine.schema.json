@@ -35,6 +35,11 @@
       "properties": {
         "workday": { "type": "array", "items": { "type": "integer", "minimum": 0, "maximum": 6 }, "description": "星期几算工作日，0=周日" },
         "weekend": { "type": "array", "items": { "type": "integer", "minimum": 0, "maximum": 6 } },
+        "chinaHolidays": {
+          "type": "boolean",
+          "default": true,
+          "description": "是否启用内置中国法定节假日表（含调休补班，当前内置 2026 年）；false = 只按周几与 holidayOverrides 判定"
+        },
         "holidayOverrides": {
           "type": "array",
           "description": "手工维护的覆盖表，不联网抓取（网络失败会造成静默）",

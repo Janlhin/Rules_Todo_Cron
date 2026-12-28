@@ -9,6 +9,7 @@
 | 架构说明 | 分层架构、职责边界与可移植性 | [architecture.md](architecture.md) |
 | 架构流程与复杂度风险 | 引擎主流程、模型介入边界、共享写热点与故障注入清单 | [architecture-flow.md](architecture-flow.md) |
 | 业务契约 | plan → due → ack → rollover 的状态转换、输出与退出码 | [behavior-contract.md](behavior-contract.md) |
+| 只追加日志契约 | audit / time-read / delivery 三流统一信封、时间戳、兼容读取与 `logs verify` 校验 | [logging-contract.md](logging-contract.md) |
 | 意图旁路账本 | intents.json 结构、幂等键、TTL、告警节流与人工确认路径 | [intent-ledger.md](intent-ledger.md) |
 | 时区模型 | IANA 时区、旧固定偏移回退、DST 与双时区换算口径 | [timezone.md](timezone.md) |
 | 时间模型（JSCalendar） | JSCalendar 对象 / RFC 9557 字符串 / ICS 出口三层分工、单向生成、冲突与 DST 策略、默认值不写回 | [time-model.md](time-model.md) |
@@ -32,6 +33,7 @@
 | 恢复流程 | 备份与还原步骤 | [RESTORE.md](RESTORE.md) |
 | 远端私有仓库同步 | GitHub / GitLab / HuggingFace 私有库的第三层备份：配置、token、dry-run、恢复 | [remote-sync.md](remote-sync.md) |
 | 重启唤醒 | 开机/登录钩子生成、wake 素材口径、零系统设置 rtc-due 唤醒 + 费用护栏、NTP 故障不误报/静默（issue #94/#104） | [boot-wake.md](boot-wake.md) |
+| Hermes 宿主 shell hooks 注入探测 | `pre_llm_call` / `on_session_prompt` 实测结论、注入时机与只读探针环境（issue #183） | [host-hermes-hooks.md](host-hermes-hooks.md) |
 
 ## 记录与实测
 

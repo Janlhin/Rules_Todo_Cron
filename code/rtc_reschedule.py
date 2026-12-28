@@ -54,6 +54,9 @@ _LEAD_CONNECTORS = "到至为成了在"
 _TRAIL_PARTICLES = "吧啊呢嘛哈呀噢哦呗啦吗么"
 _PUNCT_RE = re.compile(r"[。.！!？?；;，,、~～]")
 # Check numeric separators before punctuation removal can join their digits.
+# An HH:MM clock is a complete time token, so punctuation after it is a clause
+# boundary (e.g.「改到9:30，5分钟后」), not a decimal separator.
+_CLOCK_RE = re.compile(r"\d{1,2}\s*[:：]\s*\d{2}")
 _DECIMAL_RE = re.compile(rf"\d(?:\s*(?:{_PUNCT_RE.pattern}|．))+\s*\d|(?<!\d)[.．]\s*\d")
 
 _INTENT_RE = re.compile(
@@ -104,7 +107,7 @@ def parse_reply(text: str | None, now: datetime, tz: tzinfo) -> RescheduleParse:
     if not m:
         return RescheduleParse(intent=False)
 
-    if _DECIMAL_RE.search(text):
+    if _DECIMAL_RE.search(_CLOCK_RE.sub(" ", text)):
         return RescheduleParse(
             intent=True,
             reason="现有契约不支持小数或分隔的数字；请使用整数分钟或「半小时」",

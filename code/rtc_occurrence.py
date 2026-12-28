@@ -13,7 +13,7 @@
 - ``COUNT`` / ``UNTIL`` 是引擎全局预算（从 DTSTART 起数）；本模块只截当天窗口，
   不重新计数。
 - ``events.json`` 缺失 / 损坏 / 空信封 → 返回 ``[]``，旧链路输出逐字节不变。
-- 事件级时区沿用事件 ``start`` 自带偏移；朴素时刻回退工作区时区。所有产出时刻
+- 周期事件优先按 ``tzid`` 展开，否则沿用 ``start`` 自带偏移；朴素时刻回退工作区时区。所有产出时刻
   一律带偏移，不写裸 naive。
 """
 
@@ -155,6 +155,7 @@ def occurrence_windows(
                 continue
 
             parsed = rrule.parse_rrule(str(text))
+            dtstart = events.recurrence_start(dtstart, ev.get("tzid"))
             occs = rrule.expand_occurrences(dtstart, parsed, day_start, day_end)
 
             for occ in occs:

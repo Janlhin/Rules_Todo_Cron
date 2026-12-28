@@ -1,0 +1,126 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/rtc/log.schema.json",
+  "title": "RTC 只追加日志信封 v1",
+  "description": "audit.jsonl / time-read.jsonl / delivery.log 三条只追加流共用的统一信封。字段语义对齐 OpenTelemetry 日志数据模型，但不引入 OTel SDK 或第三方依赖。域字段权威落点在 attributes；旧顶层键（见 allOf 条件）是读取投影，随记录一起落盘，不属于信封形状。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "id",
+    "timestamp",
+    "severityText",
+    "severityNumber",
+    "body",
+    "component",
+    "attributes"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "type": "integer",
+      "const": 1,
+      "description": "契约版本；新写入一律 1。旧格式行无此字段，由读取端归一化。"
+    },
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "本流内稳定记录身份，供重复 id / 顺序校验。"
+    },
+    "timestamp": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,9})?(Z|[+-]\\d{2}:\\d{2})(?:\\[[^\\[\\]/\\s]+(?:/[^\\[\\]\\s]+)?\\])?$",
+      "description": "RFC 3339 偏移 + 可选 RFC 9557 [IANA] 时区注解，如 2026-12-21T08:00:00+08:00[Asia/Shanghai]。"
+    },
+    "severityText": {
+      "enum": ["TRACE", "DEBUG", "INFO", "WARN", "ERROR", "FATAL"],
+      "description": "OTel SeverityText。"
+    },
+    "severityNumber": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 24,
+      "description": "OTel SeverityNumber，与 severityText 一一对应：TRACE 1 / DEBUG 5 / INFO 9 / WARN 13 / ERROR 17 / FATAL 21。"
+    },
+    "body": {
+      "type": "string",
+      "description": "人读事件名或摘要（audit 为 action，delivery 为 delivery.<result>，time-read 为 time-read）。"
+    },
+    "component": {
+      "enum": ["audit", "time-read", "delivery"],
+      "description": "来源组件。"
+    },
+    "attributes": {
+      "type": "object",
+      "description": "流内域字段，按 component 分组见 allOf 约束。",
+      "additionalProperties": true
+    },
+    "ts": {
+      "description": "audit 旧时间键投影，别名 timestamp。",
+      "type": ["string", "null"]
+    },
+    "at": {
+      "description": "time-read / delivery 旧时间键投影，别名 timestamp。",
+      "type": ["string", "null"]
+    },
+    "action": { "type": "string" },
+    "target": { "type": ["string", "null"] },
+    "actor": { "type": ["string", "null"] },
+    "source": { "type": ["string", "null"] },
+    "old": { "type": ["object", "null"] },
+    "new": { "type": ["object", "null"] },
+    "reason": { "type": ["string", "null"] },
+    "value": { "type": ["string", "null"] },
+    "stale_ms": { "type": ["integer", "null"] },
+    "caller": { "type": ["string", "null"] },
+    "window": { "type": ["string", "null"] },
+    "result": { "type": ["string", "null"] },
+    "error": { "type": ["string", "null"] }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "component": { "const": "audit" } },
+        "required": ["component"]
+      },
+      "then": {
+        "properties": {
+          "attributes": {
+            "type": "object",
+            "required": ["target", "actor", "source", "old", "new", "reason"],
+            "additionalProperties": true
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "component": { "const": "time-read" } },
+        "required": ["component"]
+      },
+      "then": {
+        "properties": {
+          "attributes": {
+            "type": "object",
+            "required": ["source", "value", "stale_ms", "caller"],
+            "additionalProperties": true
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "component": { "const": "delivery" } },
+        "required": ["component"]
+      },
+      "then": {
+        "properties": {
+          "attributes": {
+            "type": "object",
+            "required": ["window", "target", "result", "error"],
+            "additionalProperties": true
+          }
+        }
+      }
+    }
+  ]
+}

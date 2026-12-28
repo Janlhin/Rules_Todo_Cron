@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -358,6 +359,193 @@ class TestIdempotency(TasksCase):
         self.assertIsNone(row["done_ts"])
 
 
+class TestDoneTime(TasksCase):
+    NOW_AFTERNOON = "2026-12-21T15:00:00+08:00"
+
+    def _done_row(self, tid: str) -> dict:
+        return next(r for r in self.rows() if r["id"] == tid)
+
+    def test_done_defaults_to_past_scheduled_start(self):
+        self.cli(
+            "tasks",
+            "add",
+            "--id",
+            "td-20261221-meet",
+            "--title",
+            "开会",
+            "--due",
+            "2026-12-21",
+            "--start",
+            "13:00",
+            "--end",
+            "14:00",
+        )
+        rc, _, err = self.cli("tasks", "done", "td-20261221-meet", "--now", "2026-12-21T15:30:00+08:00")
+        self.assertEqual(rc, 0, err)
+        row = self._done_row("td-20261221-meet")
+        self.assertEqual(row["status"], "done")
+        self.assertEqual(row["done_ts"], "2026-12-21T13:00:00+08:00")
+        self.assertEqual(row["updated_ts"], "2026-12-21T15:30:00+08:00")
+
+    def test_done_uses_end_time_when_start_missing(self):
+        self.cli(
+            "tasks",
+            "add",
+            "--id",
+            "td-20261221-deadline",
+            "--title",
+            "交材料",
+            "--due",
+            "2026-12-21",
+            "--end",
+            "14:00",
+        )
+        rc, _, err = self.cli("tasks", "done", "td-20261221-deadline", "--now", "2026-12-21T15:00:00+08:00")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self._done_row("td-20261221-deadline")["done_ts"], "2026-12-21T14:00:00+08:00")
+
+    def test_done_falls_back_to_now_when_schedule_is_future_or_absent(self):
+        self.cli(
+            "tasks",
+            "add",
+            "--id",
+            "td-20261221-later",
+            "--title",
+            "下午的事",
+            "--due",
+            "2026-12-21",
+            "--start",
+            "16:00",
+        )
+        self.cli(
+            "tasks",
+            "add",
+            "--id",
+            "td-20261221-untimed",
+            "--title",
+            "没时刻",
+            "--due",
+            "2026-12-21",
+        )
+        for tid in ("td-20261221-later", "td-20261221-untimed"):
+            rc, _, err = self.cli("tasks", "done", tid, "--now", self.NOW_AFTERNOON)
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(self._done_row(tid)["done_ts"], self.NOW_AFTERNOON)
+
+    def test_done_at_accepts_hhmm_full_datetime_and_iso_offset(self):
+        self.cli(
+            "tasks",
+            "add",
+            "--id",
+            "td-20261221-hhmm",
+            "--title",
+            "补时间",
+            "--due",
+            "2026-12-21",
+            "--start",
+            "13:00",
+        )
+        self.cli(
+            "tasks",
+            "add",
+            "--id",
+            "td-20261221-full",
+            "--title",
+            "补日期时间",
+            "--due",
+            "2026-12-21",
+            "--start",
+            "13:00",
+        )
+        self.cli(
+            "tasks",
+            "add",
+            "--id",
+            "td-20261221-offset",
+            "--title",
+            "带偏移",
+            "--due",
+            "2026-12-21",
+            "--start",
+            "13:00",
+        )
+        cases = [
+            ("td-20261221-hhmm", "14:20", "2026-12-21T14:20:00+08:00"),
+            ("td-20261221-full", "2026-12-20 16:05", "2026-12-20T16:05:00+08:00"),
+            ("td-20261221-offset", "2026-12-20T16:05:30+00:00", "2026-12-21T00:05:30+08:00"),
+        ]
+        for tid, at, expected in cases:
+            rc, _, err = self.cli("tasks", "done", tid, "--at", at, "--now", self.NOW_AFTERNOON)
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(self._done_row(tid)["done_ts"], expected)
+
+    def test_done_at_rejects_future_and_invalid_without_writing(self):
+        self.cli("tasks", "add", "--id", "td-20261221-bad", "--title", "拒绝")
+        for at in ("23:59", "25:99", "not-a-time"):
+            rc, out, err = self.cli(
+                "tasks", "done", "td-20261221-bad", "--at", at, "--now", self.NOW_AFTERNOON
+            )
+            self.assertEqual(rc, 3, out + err)
+            self.assertNotIn("Traceback", out + err)
+        row = self._done_row("td-20261221-bad")
+        self.assertEqual(row["status"], "open")
+        self.assertIsNone(row["done_ts"])
+
+    def test_done_at_amends_done_task_while_plain_done_stays_idempotent(self):
+        self.cli("tasks", "add", "--id", "td-20261221-amend", "--title", "更正")
+        rc, _, err = self.cli("tasks", "done", "td-20261221-amend", "--now", self.NOW_AFTERNOON)
+        self.assertEqual(rc, 0, err)
+        rc, _, err = self.cli("tasks", "done", "td-20261221-amend", "--now", "2026-12-21T16:00:00+08:00")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self._done_row("td-20261221-amend")["done_ts"], self.NOW_AFTERNOON)
+
+        rc, _, err = self.cli(
+            "tasks", "done", "td-20261221-amend", "--at", "14:35", "--now", "2026-12-21T16:10:00+08:00"
+        )
+        self.assertEqual(rc, 0, err)
+        row = self._done_row("td-20261221-amend")
+        self.assertEqual(row["done_ts"], "2026-12-21T14:35:00+08:00")
+        self.assertEqual(row["updated_ts"], "2026-12-21T16:10:00+08:00")
+
+        rc, _, err = self.cli(
+            "tasks", "done", "td-20261221-amend", "--at", "14:35", "--now", "2026-12-21T17:00:00+08:00"
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertIn("已是完成态", err)
+        row = self._done_row("td-20261221-amend")
+        self.assertEqual(row["updated_ts"], "2026-12-21T16:10:00+08:00")
+
+        events = [
+            json.loads(x)
+            for x in (self.ws / "state" / "audit.jsonl").read_text(encoding="utf-8").splitlines()
+            if x.strip()
+        ]
+        done_events = [e for e in events if e["action"] == "tasks-done"]
+        self.assertGreaterEqual(len(done_events), 2)
+        self.assertEqual(done_events[-1]["new"]["done_ts_source"], "explicit")
+
+    def test_edit_status_done_uses_same_default(self):
+        self.cli(
+            "tasks",
+            "add",
+            "--id",
+            "td-20261221-edit",
+            "--title",
+            "编辑完成",
+            "--due",
+            "2026-12-21",
+            "--start",
+            "13:00",
+        )
+        rc, _, err = self.cli(
+            "tasks", "edit", "td-20261221-edit", "--status", "done", "--now", self.NOW_AFTERNOON
+        )
+        self.assertEqual(rc, 0, err)
+        row = self._done_row("td-20261221-edit")
+        self.assertEqual(row["status"], "done")
+        self.assertEqual(row["done_ts"], "2026-12-21T13:00:00+08:00")
+
+
 class TestAudit(TasksCase):
     def _audit(self) -> list[dict]:
         p = self.ws / "state" / "audit.jsonl"
@@ -377,6 +565,44 @@ class TestAudit(TasksCase):
         for e in events:
             self.assertEqual(e["source"], "tasks")
             self.assertTrue(e["ts"])
+
+
+class TestWorkspaceTaskDate(TasksCase):
+    """同一瞬时在两个工作区跨年，宿主无论在哪个时区都能检出日期漂移。"""
+
+    def check_day(self, zone, local_now):
+        routine = {
+            "version": 1,
+            "alarmWindows": [],
+            "dateTypes": {"workday": [1, 2, 3, 4, 5], "weekend": [0, 6], "holidayOverrides": []},
+            **zone,
+        }
+        (self.ws / "rules" / "routines.json").write_text(json.dumps(routine), encoding="utf-8")
+        instant = "2026-12-31T15:30:00Z"
+        day = local_now[:10]
+        compact = day.replace("-", "")
+        for args in (
+            ("add", "--title", "backlog"),
+            ("add", "--title", "check", "--daily"),
+            ("prep",),
+        ):
+            rc, _, err = self.cli("tasks", *args, "--now", instant)
+            self.assertEqual(rc, 0, err)
+
+        rows = {r["id"]: r["due_date"] for r in self.rows()}
+        self.assertIn(f"td-{compact}-backlog", rows)
+        self.assertIsNone(rows[f"td-{compact}-backlog"])
+        self.assertEqual(rows[f"td-{compact}-daily-check"], day)
+        self.assertIn(f"## Today（{day}）", (self.ws / "tasks.md").read_text(encoding="utf-8"))
+        rc, out, err = self.cli("status", "--context", "--now", local_now)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("今天 1 条", out)
+
+    def test_iana_zone(self):
+        self.check_day({"timezone": "Asia/Tokyo"}, "2027-01-01T00:30:00+09:00")
+
+    def test_legacy_fixed_offset(self):
+        self.check_day({"tzOffset": "-05:00"}, "2026-12-31T10:30:00-05:00")
 
 
 class TestExportView(TasksCase):
@@ -429,6 +655,121 @@ class TestExportView(TasksCase):
         self.cli("tasks", "export")
         self.assertEqual(len([r for r in self.rows() if r["id"] == "td-20261219-handedit"]), 1)
 
+    def test_done_removes_line_incrementally_and_marks_empty_section(self):
+        self.cli(
+            "tasks", "add", "--id", "td-today", "--title", "唯一今天", "--due", "2026-11-17", "--now", NOW
+        )
+        md_before = (self.ws / "tasks.md").read_text(encoding="utf-8")
+        self.assertIn("td-today", md_before)
+        rc, _, err = self.cli("tasks", "done", "td-today", "--now", NOW)
+        self.assertEqual(rc, 0, err)
+        md = (self.ws / "tasks.md").read_text(encoding="utf-8")
+        self.assertNotIn("td-today", md)
+        today_section = md.split("## Today（2026-11-17）")[1].split("## 遗留")[0]
+        self.assertIn("（无）", today_section)
+
+    def test_done_falls_back_when_tasks_md_missing(self):
+        self.cli("tasks", "add", "--id", "td-today", "--title", "今天", "--due", "2026-11-17", "--now", NOW)
+        (self.ws / "tasks.md").unlink()
+        rc, _, err = self.cli("tasks", "done", "td-today", "--now", NOW)
+        self.assertEqual(rc, 0, err)
+        md = (self.ws / "tasks.md").read_text(encoding="utf-8")
+        self.assertNotIn("td-today", md)
+        self.assertIn("## Today（2026-11-17）", md)
+
+    def test_done_falls_back_when_task_line_has_no_preceding_heading(self):
+        self.cli("tasks", "add", "--id", "td-today", "--title", "今天", "--due", "2026-11-17", "--now", NOW)
+        (self.ws / "tasks.md").write_text(
+            "# tasks\n"
+            "\n"
+            "- [ ] td-orphan 标题前的游离任务行\n"
+            "\n"
+            "## Today（2026-11-17）\n"
+            "\n"
+            "- [ ] td-today 今天\n",
+            encoding="utf-8",
+        )
+        rc, _, err = self.cli("tasks", "done", "td-today", "--now", NOW)
+        self.assertEqual(rc, 0, err)
+        md = (self.ws / "tasks.md").read_text(encoding="utf-8")
+        self.assertIn("## Today（2026-11-17）", md)
+        self.assertNotIn("td-today", md)
+        self.assertIn("（无）", md.split("## Today（2026-11-17）")[1])
+
+    def test_export_view_writers_are_serialized_and_use_distinct_temp_files(self):
+        import contextlib
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+
+        import rtc_clock
+        import rtc_core as core
+        import rtc_tasks as tasks
+
+        self.cli("tasks", "add", "--id", "td-a", "--title", "A", "--due", "2026-11-17", "--now", NOW)
+        self.cli("tasks", "add", "--id", "td-b", "--title", "B", "--due", "2026-11-17", "--now", NOW)
+        md = self.ws / "tasks.md"
+
+        orig_ws = core.WORKSPACE
+        orig_now = rtc_clock._TEST_NOW
+        orig_lock = core._exclusive_file_lock
+        orig_replace = tasks.os.replace
+        gate = threading.Event()
+        locked = threading.Event()
+        holding = threading.Event()
+        inner_done = threading.Event()
+        claim = threading.Lock()
+        tmp_names: list[str] = []
+
+        def record_replace(src, dst):
+            tmp_names.append(Path(src).name)
+            return orig_replace(src, dst)
+
+        @contextlib.contextmanager
+        def gated_lock(path):
+            with claim:
+                first = not locked.is_set()
+                if first:
+                    locked.set()
+            with orig_lock(path):
+                if first:
+                    holding.set()
+                    gate.wait(timeout=5)
+                yield
+
+        core.set_workspace(self.ws)
+        rtc_clock.set_test_now(NOW, force=True)
+        self.assertEqual(tasks.set_done("td-a"), "done")
+        core._exclusive_file_lock = gated_lock
+        tasks.os.replace = record_replace
+
+        def inner():
+            tasks.export_markdown()
+            inner_done.set()
+
+        expected = ""
+        try:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                outer = pool.submit(tasks._remove_export_line, "td-a")
+                self.assertTrue(holding.wait(timeout=5))
+                pool.submit(inner)
+                self.assertFalse(inner_done.wait(timeout=0.05), "全量导出必须等增量写释放锁")
+                gate.set()
+                self.assertTrue(outer.result(timeout=5))
+                self.assertTrue(inner_done.wait(timeout=5))
+            expected = tasks.render_markdown()
+        finally:
+            gate.set()
+            tasks.os.replace = orig_replace
+            core._exclusive_file_lock = orig_lock
+            rtc_clock._TEST_NOW = orig_now
+            core.set_workspace(orig_ws)
+
+        self.assertEqual(len(tmp_names), 2)
+        self.assertEqual(len(set(tmp_names)), 2, "两次写不能共用临时文件名")
+        self.assertTrue(all(name != "tasks.md.tmp" for name in tmp_names))
+        self.assertEqual(list(self.ws.glob("*.tmp")), [])
+        self.assertEqual(md.read_text(encoding="utf-8"), expected)
+
 
 class TestPrep(TasksCase):
     def test_prep_idempotent_same_day_new_instance_next_day(self):
@@ -448,6 +789,32 @@ class TestPrep(TasksCase):
         rc, _, err = self.cli("tasks-prep", "--date", "2026-12-05")
         self.assertEqual(rc, 0, err)
         self.assertNotIn("td-20261205-daily-meds", {r["id"] for r in self.rows()})
+
+    def test_prep_days_pre_generates_today_and_tomorrow(self):
+        self.cli("tasks", "add", "--id", "td-daily-meds", "--title", "吃药", "--daily")
+        rc, _, err = self.cli("tasks", "prep", "--days", "2", "--now", NOW)
+        self.assertEqual(rc, 0, err)
+        ids = {r["id"] for r in self.rows()}
+        self.assertIn("td-20261117-daily-meds", ids)
+        self.assertIn("td-20261118-daily-meds", ids)
+        # 幂等：重复 prep --days 2 不产生重复实例
+        rc, _, err = self.cli("tasks", "prep", "--days", "2", "--now", NOW)
+        self.assertEqual(rc, 0, err)
+        daily_ids = [
+            r["id"] for r in self.rows() if r["id"].startswith("td-2026") and "daily-meds" in r["id"]
+        ]
+        self.assertEqual(len(daily_ids), 2)
+        # 兼容旧入口 tasks-prep 也支持 --days
+        rc, _, err = self.cli("tasks-prep", "--days", "2")
+        self.assertEqual(rc, 0, err)
+
+    def test_prep_days_validation(self):
+        rc, _, err = self.cli("tasks", "prep", "--days", "0", "--now", NOW)
+        self.assertEqual(rc, 3, err)
+        self.assertIn("--days", err)
+        rc, _, err = self.cli("tasks", "prep", "--date", "2026-12-05", "--days", "2")
+        self.assertEqual(rc, 3, err)
+        self.assertIn("--date 与 --days", err)
 
 
 class TestContextSummary(TasksCase):
@@ -479,6 +846,269 @@ class TestContextSummary(TasksCase):
         rc, out, err = self.cli("status", "--context")
         self.assertEqual(rc, 0, err)
         self.assertIn("任务库未初始化", out)
+
+
+class TestTaskIdValidation(TasksCase):
+    def test_bad_explicit_ids_rejected_exit_3(self):
+        bad_ids = [
+            "TD-20261221-upper",
+            "td-20261221-中文",
+            "td-20261221-under_score",
+            "td-20261221-double--hyphen",
+            "td-20261221-" + "a" * 31,
+            "other-20261221-x",
+        ]
+        for tid in bad_ids:
+            with self.subTest(task_id=tid):
+                rc, _, err = self.cli("tasks", "add", "--id", tid, "--title", "坏 id")
+                self.assertEqual(rc, 3, err)
+                self.assertIn("任务 id", err)
+                self.assertEqual(self.rows(), [], "校验失败不得留半行")
+
+    def test_valid_ids_accepted(self):
+        good_ids = ["td-20261221-ok", "td-20261221-1300-meet", "td-daily-meds", "td-legacy"]
+        for tid in good_ids:
+            with self.subTest(task_id=tid):
+                rc, _, err = self.cli("tasks", "add", "--id", tid, "--title", "合规", "--now", NOW)
+                self.assertEqual(rc, 0, err)
+
+    def test_generated_id_from_slug_is_within_limit_and_fallback_valid(self):
+        rc, _, err = self.cli("tasks", "add", "--title", "A" * 80, "--now", NOW)
+        self.assertEqual(rc, 0, err)
+        rows = self.rows()
+        self.assertEqual(len(rows), 1)
+        self.assertRegex(rows[0]["id"], r"^td-\d{8}-a{30}$")
+        rc, _, err = self.cli("tasks", "add", "--title", "中文标题", "--now", NOW)
+        self.assertEqual(rc, 0, err)
+        ids = [r["id"] for r in self.rows()]
+        self.assertTrue(any(re.fullmatch(r"td-\d{8}-task-[0-9a-f]{6}", tid) for tid in ids), ids)
+
+
+class TestPrune(TasksCase):
+    def test_prune_removes_old_done_and_skipped_keeps_recent_and_open(self):
+        old = "2026-01-01T10:00:00+08:00"
+        recent = "2026-11-10T10:00:00+08:00"
+        self.cli("tasks", "add", "--id", "td-old-done", "--title", "旧完成", "--now", old)
+        self.cli("tasks", "done", "td-old-done", "--now", old)
+        self.cli("tasks", "add", "--id", "td-recent-done", "--title", "新完成", "--now", recent)
+        self.cli("tasks", "done", "td-recent-done", "--now", recent)
+        self.cli("tasks", "add", "--id", "td-old-open", "--title", "旧未完成", "--now", old)
+        self.cli("tasks", "add", "--id", "td-old-skip", "--title", "旧跳过", "--now", old)
+        self.cli("tasks", "edit", "td-old-skip", "--status", "skipped", "--now", old)
+
+        rc, out, err = self.cli("tasks", "prune", "--older-than", "30", "--dry-run", "--now", NOW)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("td-old-done", out)
+        self.assertIn("td-old-skip", out)
+        self.assertNotIn("td-recent-done", out)
+        self.assertEqual(len(self.rows()), 4, "dry-run 不得删行")
+
+        rc, _, err = self.cli("tasks", "prune", "--older-than", "30", "--now", NOW)
+        self.assertEqual(rc, 0, err)
+        ids = {r["id"] for r in self.rows()}
+        self.assertNotIn("td-old-done", ids)
+        self.assertNotIn("td-old-skip", ids)
+        self.assertIn("td-recent-done", ids)
+        self.assertIn("td-old-open", ids, "open 任务再旧也不能被 prune 删")
+        actions = [
+            json.loads(x)["action"]
+            for x in (self.ws / "state" / "audit.jsonl").read_text(encoding="utf-8").splitlines()
+            if x.strip()
+        ]
+        self.assertIn("tasks-prune", actions)
+
+    def test_prune_requires_positive_older_than(self):
+        rc, _, err = self.cli("tasks", "prune")
+        self.assertEqual(rc, 3, err)
+        rc, _, err = self.cli("tasks", "prune", "--older-than", "0")
+        self.assertEqual(rc, 3, err)
+
+    def test_prune_audit_lines_bounded_for_many_victims(self):
+        stamp = "2026-01-01T10:00:00+08:00"
+        expected = {f"td-old-{i:04d}" for i in range(1500)}
+        con = self.db()
+        con.execute(
+            """CREATE TABLE IF NOT EXISTS tasks (
+                 id TEXT PRIMARY KEY, title TEXT NOT NULL, due_date TEXT,
+                 start_time TEXT, end_time TEXT, category TEXT NOT NULL DEFAULT '',
+                 status TEXT NOT NULL CHECK (status IN ('open', 'done', 'skipped')),
+                 done_ts TEXT, source TEXT NOT NULL DEFAULT 'tasks.md',
+                 created_ts TEXT NOT NULL, updated_ts TEXT NOT NULL)"""
+        )
+        con.executemany(
+            """INSERT INTO tasks (id,title,due_date,start_time,end_time,category,status,
+                 done_ts,source,created_ts,updated_ts) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            [
+                (tid, "旧完成", "2026-01-01", None, None, "", "done", stamp, "tasks.md", stamp, stamp)
+                for tid in sorted(expected)
+            ],
+        )
+        con.commit()
+        con.close()
+
+        rc, _, err = self.cli("tasks", "prune", "--older-than", "30", "--now", NOW)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.rows(), [])
+
+        raw_lines = (self.ws / "state" / "audit.jsonl").read_bytes().splitlines()
+        self.assertTrue(raw_lines)
+        self.assertLessEqual(max(len(line) for line in raw_lines), 16384, "单条审计行必须有大小上界")
+        events = [json.loads(line) for line in raw_lines if line.strip()]
+        prune_events = [e for e in events if e["action"] == "tasks-prune"]
+        self.assertTrue(prune_events)
+        recorded = {task["id"] for e in prune_events for task in (e.get("old") or {}).get("tasks") or []}
+        self.assertEqual(recorded, expected, "清理的每条任务都必须留下可追溯记录")
+        self.assertEqual(sum(e["old"]["count"] for e in prune_events), len(expected))
+
+    def test_prune_rechecks_status_after_write_lock(self):
+        from unittest import mock  # noqa: PLC0415
+
+        import rtc_clock  # noqa: PLC0415
+        import rtc_core  # noqa: PLC0415
+        import rtc_db  # noqa: PLC0415
+        import rtc_tasks  # noqa: PLC0415
+
+        old = "2026-01-01T10:00:00+08:00"
+        self.cli("tasks", "add", "--id", "td-old-done", "--title", "旧完成", "--now", old)
+        self.cli("tasks", "done", "td-old-done", "--now", old)
+        self.cli("tasks", "add", "--id", "td-old-skip", "--title", "旧跳过", "--now", old)
+        self.cli("tasks", "edit", "td-old-skip", "--status", "skipped", "--now", old)
+
+        prev_workspace = rtc_core.WORKSPACE
+        rtc_core.set_workspace(self.ws)
+        rtc_clock.set_test_now(NOW, force=True)
+        try:
+            orig_connect = rtc_tasks._connect_write
+
+            def racing_connect():
+                # 模拟并发 tasks undo 先拿到写锁，把旧 done 恢复成 open。
+                other = rtc_db.tasks_write_connection(rtc_core.WORKSPACE)
+                try:
+                    other.execute("BEGIN IMMEDIATE")
+                    other.execute(
+                        "UPDATE tasks SET status = 'open', done_ts = NULL WHERE id = ?",
+                        ("td-old-done",),
+                    )
+                    other.commit()
+                finally:
+                    other.close()
+                return orig_connect()
+
+            with mock.patch.object(rtc_tasks, "_connect_write", side_effect=racing_connect):
+                victims = rtc_tasks.prune_tasks(30)
+            self.assertEqual([v["id"] for v in victims], ["td-old-skip"])
+            ids = {r["id"] for r in self.rows()}
+            self.assertIn("td-old-done", ids, "写锁前恢复 open 的任务不得被删除")
+            self.assertNotIn("td-old-skip", ids)
+        finally:
+            rtc_clock.set_test_now(None, force=True)
+            rtc_core.set_workspace(prev_workspace)
+
+    def test_prune_audit_failure_is_visible(self):
+        from unittest import mock  # noqa: PLC0415
+
+        import rtc_audit  # noqa: PLC0415
+        import rtc_clock  # noqa: PLC0415
+        import rtc_core  # noqa: PLC0415
+        import rtc_tasks  # noqa: PLC0415
+
+        old = "2026-01-01T10:00:00+08:00"
+        self.cli("tasks", "add", "--id", "td-old-done", "--title", "旧完成", "--now", old)
+        self.cli("tasks", "done", "td-old-done", "--now", old)
+
+        prev_workspace = rtc_core.WORKSPACE
+        rtc_core.set_workspace(self.ws)
+        rtc_clock.set_test_now(NOW, force=True)
+        try:
+            with (
+                mock.patch.object(rtc_audit, "_append_line", side_effect=OSError("audit down")),
+                self.assertRaises(rtc_core.Validation),
+            ):
+                rtc_tasks.prune_tasks(30)
+        finally:
+            rtc_clock.set_test_now(None, force=True)
+            rtc_core.set_workspace(prev_workspace)
+
+
+class TestVtodoExport(TasksCase):
+    def _seed(self):
+        self.cli(
+            "tasks",
+            "add",
+            "--id",
+            "td-meet",
+            "--title",
+            "交周报",
+            "--due",
+            "2026-12-21",
+            "--category",
+            "工作",
+            "--now",
+            NOW,
+        )
+        self.cli("tasks", "add", "--id", "td-done-task", "--title", "已完成", "--now", NOW)
+        self.cli("tasks", "done", "td-done-task", "--now", NOW)
+        self.cli("tasks", "add", "--id", "td-skip-task", "--title", "跳过项", "--now", NOW)
+        self.cli("tasks", "edit", "td-skip-task", "--status", "skipped", "--now", NOW)
+        self.cli("tasks", "add", "--id", "td-daily-meds", "--title", "吃药", "--daily", "--now", NOW)
+        self.cli("tasks", "prep", "--date", "2026-12-21", "--now", NOW)
+
+    def test_export_ics_writes_vtodo_file(self):
+        self._seed()
+        out_path = self.ws / "out-tasks.ics"
+        rc, _, err = self.cli("tasks", "export", "--ics", str(out_path))
+        self.assertEqual(rc, 0, err)
+        raw = out_path.read_bytes()
+        self.assertTrue(raw.endswith(b"\r\n"))
+        text = raw.decode("utf-8")
+        self.assertIn("BEGIN:VCALENDAR\r\n", text)
+        self.assertIn("BEGIN:VTODO\r\n", text)
+        self.assertIn("UID:td-meet@rtc-kit\r\n", text)
+        self.assertIn("SUMMARY:交周报\r\n", text)
+        self.assertIn("STATUS:NEEDS-ACTION\r\n", text)
+        self.assertIn("DUE;VALUE=DATE:20261221\r\n", text)
+        self.assertIn("CATEGORIES:工作\r\n", text)
+        self.assertIn("UID:td-done-task@rtc-kit\r\n", text)
+        self.assertIn("STATUS:COMPLETED\r\n", text)
+        self.assertIn("COMPLETED:20261117T040000Z\r\n", text)
+        self.assertIn("UID:td-skip-task@rtc-kit\r\n", text)
+        self.assertIn("STATUS:CANCELLED\r\n", text)
+        self.assertIn("UID:td-daily-meds@rtc-kit\r\n", text)
+        self.assertIn("RRULE:FREQ=DAILY\r\n", text)
+        self.assertNotIn("td-20261221-daily-meds", text, "已有模板的当天实例不重复导出")
+        for line in text.split("\r\n"):
+            self.assertLessEqual(len(line.encode("utf-8")), 75, "RFC 5545 75 octet 折行")
+
+    def test_export_ics_stdout_when_no_path(self):
+        self._seed()
+        cmd = [sys.executable, str(RTC), "--workspace", str(self.ws), "tasks", "export", "--ics"]
+        p = subprocess.run(cmd, capture_output=True, env=ENV)
+        self.assertEqual(p.returncode, 0, p.stderr.decode("utf-8", "replace"))
+        self.assertNotIn(b"\r\r\n", p.stdout, "Windows 文本层不得把 CRLF 再翻译成 \\r\\r\\n")
+        self.assertTrue(p.stdout.endswith(b"\r\n"))
+        text = p.stdout.decode("utf-8")
+        self.assertIn("BEGIN:VCALENDAR\r\n", text)
+        self.assertIn("BEGIN:VTODO\r\n", text)
+        self.assertIn("SUMMARY:交周报\r\n", text)
+
+    def test_export_ics_escapes_control_chars_in_title(self):
+        self.cli("tasks", "add", "--id", "td-cr", "--title", "第一行\r第二行", "--now", NOW)
+        out_path = self.ws / "cr.ics"
+        rc, _, err = self.cli("tasks", "export", "--ics", str(out_path))
+        self.assertEqual(rc, 0, err)
+        raw = out_path.read_bytes()
+        self.assertIn(
+            b"SUMMARY:\xe7\xac\xac\xe4\xb8\x80\xe8\xa1\x8c\\n\xe7\xac\xac\xe4\xba\x8c\xe8\xa1\x8c\r\n", raw
+        )
+        self.assertNotIn(b"\r\r\n", raw)
+
+    def test_export_without_ics_still_writes_tasks_md(self):
+        self._seed()
+        out_path = self.ws / "out-tasks.ics"
+        rc, _, err = self.cli("tasks", "export")
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(out_path.exists())
+        self.assertIn("交周报", (self.ws / "tasks.md").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

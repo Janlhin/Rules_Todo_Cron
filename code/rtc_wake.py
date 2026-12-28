@@ -182,7 +182,7 @@ def build_material(workspace: Path, now: datetime) -> list[str]:
 
     lines.append("")
     lines.append("## 未完成主动汇报")
-    tasks = brief._tasks_today()
+    tasks = brief._tasks_today(now.date())
     lines.extend(f"  - {t}" for t in tasks)
     if not tasks:
         lines.append("  （Today 段没有未完成待办）")

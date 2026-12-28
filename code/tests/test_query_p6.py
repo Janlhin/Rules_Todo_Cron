@@ -567,6 +567,17 @@ class TestExport(_WorkspaceCase):
         self.assertTrue(out.rstrip().endswith("END:VCALENDAR"))
         self.assertTrue(ics.parse_events(out))
 
+    def test_export_stdout_has_no_double_cr(self):
+        self.seed_export_fixture()
+        p = subprocess.run(
+            [sys.executable, str(RTC), "--workspace", str(self.ws), "export", "--ics"],
+            capture_output=True,
+            env=ENV,
+        )
+        self.assertEqual(p.returncode, 0, p.stderr.decode("utf-8", errors="replace"))
+        self.assertTrue(p.stdout.startswith(b"BEGIN:VCALENDAR\r\n"), p.stdout[:30])
+        self.assertNotIn(b"\r\r\n", p.stdout, "stdout 不得输出双 CR")
+
     def test_export_empty_workspace_rc4(self):
         rc, out, err = self.cli("export", "--ics", str(self.ws / "empty"))
         self.assertEqual(rc, 4)

@@ -275,16 +275,64 @@ class TestCostGuards(DueWakeCase):
     def test_lock_prevents_overlap(self):
         self._plan("2026-11-10")
         self._set_heartbeat("2026-11-10T09:00:00+08:00")
-        # 伪造一个旧停摆（未恢复）：rtc_wake 直连会出素材，但锁未过期必须跳过
-        lock = self.ws / "state" / ".due-wake.lock"
-        lock.write_text(json.dumps({"pid": 999999}), encoding="utf-8")
-        reply = self._call_maybe_wake("2026-11-11T09:00:00+08:00")
-        self.assertEqual(reply, "")
-        self.assertEqual(self._fake_calls(), [])
-        self.assertIn(
-            "skipped_locked",
-            [r.get("result") for r in self._wake_logs() if r.get("event") == "gate"],
+        # 另一个进程实际持有内核文件锁（.due-wake.lock sidecar）：本次必须跳过。
+        holder_code = (
+            "import sys\n"
+            "from pathlib import Path\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import rtc_core as core\n"
+            "with core._exclusive_file_lock(Path(sys.argv[2]), wait_s=1):\n"
+            "    print('locked', flush=True)\n"
+            "    sys.stdin.readline()\n"
         )
+        holder = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                holder_code,
+                str(REPO / "code"),
+                str(self.ws / "state" / ".due-wake"),
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+        )
+        try:
+            assert holder.stdout is not None and holder.stdin is not None
+            self.assertEqual(holder.stdout.readline().strip(), "locked")
+            reply = self._call_maybe_wake("2026-11-11T09:00:00+08:00")
+            self.assertEqual(reply, "")
+            self.assertEqual(self._fake_calls(), [])
+            self.assertIn(
+                "skipped_locked",
+                [r.get("result") for r in self._wake_logs() if r.get("event") == "gate"],
+            )
+        finally:
+            if holder.stdin is not None:
+                holder.stdin.write("\n")
+                holder.stdin.flush()
+                holder.stdin.close()
+            try:
+                holder.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                holder.kill()
+                holder.wait(timeout=5)
+            for stream in (holder.stdout, holder.stderr):
+                if stream is not None:
+                    stream.close()
+        self.assertTrue((self.ws / "state" / due_wake.LOCK_NAME).exists(), "持久 sidecar 不删除")
+
+    def test_stale_lock_file_without_os_lock_does_not_block(self):
+        self._plan("2026-11-10")
+        self._set_heartbeat("2026-11-10T09:00:00+08:00")
+        lock = self.ws / "state" / due_wake.LOCK_NAME
+        lock.write_text(json.dumps({"pid": 999999}), encoding="utf-8")
+        os.utime(lock, (1_000_000_000, 1_000_000_000))
+        reply = self._call_maybe_wake("2026-11-11T09:00:00+08:00")
+        self.assertTrue(reply, "无进程持锁的陈旧锁文件不得阻挡唤醒")
+        self.assertEqual(len(self._fake_calls()), 1)
 
     def test_prompt_and_reply_not_leaked_to_logs(self):
         self._plan("2026-11-10")

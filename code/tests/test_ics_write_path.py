@@ -21,6 +21,9 @@
 
 from __future__ import annotations
 
+import argparse
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -28,6 +31,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import date
 from pathlib import Path
 from unittest import mock
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -40,6 +44,8 @@ import rtc_core as core  # noqa: E402
 import rtc_events as events  # noqa: E402
 import rtc_ics as ics  # noqa: E402
 import rtc_ics_sync as sync  # noqa: E402
+import rtc_jscalendar_migrate as jsc_migrate  # noqa: E402
+import rtc_jscalendar_store as store  # noqa: E402
 import rtc_migrate as migrate  # noqa: E402
 
 RTC = REPO / "code" / "rtc.py"
@@ -249,6 +255,28 @@ class TestEventDoubleWrite(_WorkspaceCase):
         self.assertEqual(stored[0]["uid"], uid)
         self.assertEqual(stored[0]["summary"], "拔牙")
         self.assertIn("2026-12-02", stored[0]["start"])
+
+    def test_move_to_next_year_removes_stale_year_file(self):
+        rc, _, err, uid = self.create_once()
+        self.assertEqual(rc, 0, err)
+        cal = ics.calendar_dir(self.ws)
+        self.assertTrue((cal / "2026.ics").exists())
+
+        rc, _, err = self.cli(
+            "edit",
+            "--uid",
+            uid,
+            "--start",
+            "2027-01-05T09:00:00+08:00",
+            "--end",
+            "2027-01-05T09:30:00+08:00",
+            "--now",
+            NOW,
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertFalse((cal / "2026.ics").exists(), "旧年份不得残留幽灵事件")
+        self.assertTrue((cal / "2027.ics").exists())
+        self.assertEqual(len(self.ics_events()), 1)
 
     def test_complete_reflects_done(self):
         rc, _, err, uid = self.create_once()
@@ -468,6 +496,218 @@ class TestWindowDoubleWrite(_WorkspaceCase):
         self.assertEqual(rc, 0, err)
         stored = next(e for e in self.ics_events() if e["uid"] == old["uid"])
         self.assertEqual(stored["status"], "cancelled")
+
+    def test_window_sync_removes_stale_year_file(self):
+        routine = _fixture_routine()
+        routine["alarmWindows"] = [
+            {
+                "id": "wake",
+                "label": "起床",
+                "start": "07:00",
+                "end": "07:25",
+                "intervalMin": 5,
+                "expectFires": 6,
+                "ackHints": ["起了"],
+                "dateTypes": ["workday"],
+                "oneOff": True,
+                "validFrom": "2026-12-01",
+                "validUntil": "2026-12-01",
+            }
+        ]
+        self.write_routine(routine)
+        cal = ics.calendar_dir(self.ws)
+        cal.mkdir()
+        sync.sync_routine_windows_to_ics(self.ws, as_of=date(2026, 12, 1))
+        self.assertTrue((cal / "2026.ics").exists())
+        first = self.ics_events()
+        self.assertEqual(len(first), 1)
+        self.assertIn("2026-12-01", first[0]["start"])
+
+        routine["alarmWindows"][0]["validFrom"] = "2027-01-05"
+        routine["alarmWindows"][0]["validUntil"] = "2027-01-05"
+        self.write_routine(routine)
+        sync.sync_routine_windows_to_ics(self.ws, as_of=date(2027, 1, 5))
+        self.assertFalse((cal / "2026.ics").exists(), "旧年份不得残留幽灵事件")
+        self.assertTrue((cal / "2027.ics").exists())
+        stored = self.ics_events()
+        self.assertEqual(len(stored), 1)
+        self.assertEqual(stored[0]["uid"], first[0]["uid"])
+        self.assertIn("2027-01-05", stored[0]["start"])
+
+
+class TestMigratedWindowWrites(_WorkspaceCase):
+    """#248：窗口写入不能用旧 ICS 覆盖迁移后的日历。"""
+
+    def test_add_window_preserves_calendar_only_events(self):
+        self.write_routine()
+        migrate.apply_migration_to_ics(self.ws, self.ws / "_bak")
+        old_uid = self.ics_events()[0]["uid"]
+        jsc_migrate.apply_migration(self.ws)
+        rc, _, err = self.cli("set-time", "--window", "wake", "--start", "08:05", "--end", "08:30")
+        self.assertEqual(rc, 0, err)
+        calendar = self.ws / "calendar"
+        before = {p.name: p.read_bytes() for p in calendar.glob("*.ics")}
+
+        for title, extra in [("看牙", []), ("周会", ["--rrule", "FREQ=WEEKLY"])]:
+            rc, _, err = self.cli(
+                "create", "--title", title, "--start", START, "--end", END, "--now", NOW, *extra
+            )
+            self.assertEqual(rc, 0, err)
+        env = store.load_store(self.ws)
+        created = [e for e in store.all_events(env) if e["uid"] != old_uid]
+        self.assertEqual(len(created), 2)
+        created[0]["x-rtc:note"] = "保留原始扩展"
+        store.save_store(self.ws, env)
+
+        rc, _, err = self.cli(
+            "add-window",
+            "--id",
+            "once",
+            "--label",
+            "提醒",
+            "--start",
+            "10:00",
+            "--end",
+            "10:10",
+            "--interval",
+            "5",
+            "--oneoff",
+            "--date",
+            "2027-01-20",
+            "--ack",
+            "知道了",
+        )
+        self.assertEqual(rc, 0, err)
+        after = store.load_store(self.ws)
+        for event in created:
+            self.assertEqual(store.get_event(after, event["uid"]), event)
+        self.assertEqual(store.find_uid(after, "wake"), old_uid)
+        self.assertIsNotNone(store.find_uid(after, "once"))
+        self.assertEqual(len(store.all_events(after)), 4)
+        self.assertEqual(calindex.diff_with_source(self.ws), [])
+        self.assertEqual({p.name: p.read_bytes() for p in calendar.glob("*.ics")}, before)
+
+    def test_window_update_without_legacy_files_keeps_uid(self):
+        self.write_routine()
+        jsc_migrate.apply_migration(self.ws)
+        rc, _, err, uid = self.create_once()
+        self.assertEqual(rc, 0, err)
+        wake_uids = []
+        for start in ("08:05", "08:10"):
+            rc, _, err = self.cli("set-time", "--window", "wake", "--start", start, "--end", "08:30")
+            self.assertEqual(rc, 0, err)
+            env = store.load_store(self.ws)
+            self.assertEqual(len(store.all_events(env)), 2)
+            self.assertIsNotNone(store.get_event(env, uid))
+            wake_uid = store.find_uid(env, "wake")
+            self.assertIsNotNone(wake_uid)
+            wake_uids.append(wake_uid)
+            self.assertIn(start, store.get_event(env, wake_uid)["start"])
+        self.assertEqual(wake_uids[0], wake_uids[1])
+        self.assertFalse((self.ws / "calendar").exists())
+
+    def test_invalid_calendar_cannot_be_replaced_by_partial_view(self):
+        self.write_routine()
+        jsc_migrate.apply_migration(self.ws)
+        path = store.store_path(self.ws)
+        path.write_bytes(b'{"events":[{"uid":"missing-start"}]}')
+        before = path.read_bytes()
+        with self.assertRaises(ics.IcsError):
+            sync.sync_routine_windows_to_ics(self.ws)
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_failed_projection_keeps_previous_event(self):
+        self.write_routine()
+        jsc_migrate.apply_migration(self.ws)
+        sync.sync_routine_windows_to_ics(self.ws)
+        before = store.load_store(self.ws)
+        routine = _fixture_routine()
+        routine["timezone"] = "America/New_York"
+        routine["alarmWindows"][0].update(
+            oneOff=True, validFrom="2027-11-07", validUntil="2027-11-07", start="01:30", end="01:40"
+        )
+        self.write_routine(routine)
+        with mock.patch("sys.stderr") as err:
+            sync.sync_routine_windows_to_ics(self.ws)
+        err.write.assert_called()
+        after = store.load_store(self.ws)
+        self.assertEqual(after["events"], before["events"])
+        self.assertEqual(after["aliases"], before["aliases"])
+
+    def test_concurrent_event_write_between_read_and_save_raises_conflict(self):
+        self.write_routine()
+        jsc_migrate.apply_migration(self.ws)
+        rc, _, err, uid = self.create_once()
+        self.assertEqual(rc, 0, err)
+        env = store.load_store(self.ws)
+        concurrent = store.get_event(env, uid)
+        self.assertIsNotNone(concurrent)
+        # 回退到并发 create 之前，再由注入点在读取之后把这条事件落盘。
+        env["events"] = [e for e in store.all_events(env) if e["uid"] != uid]
+        env["aliases"] = {a: u for a, u in (env.get("aliases") or {}).items() if u != uid}
+        store.save_store(self.ws, env)
+        before = store.load_store(self.ws)
+
+        real_routine_events = sync._routine_events
+
+        def inject_concurrent_write(*args, **kwargs):
+            later = store.load_store(self.ws)
+            store.upsert_event(later, concurrent)
+            store.save_store(self.ws, later)
+            return real_routine_events(*args, **kwargs)
+
+        with (
+            mock.patch.object(sync, "_routine_events", side_effect=inject_concurrent_write),
+            self.assertRaises(core.Conflict),
+        ):
+            sync.sync_routine_windows_to_ics(self.ws)
+        after = store.load_store(self.ws)
+        self.assertEqual(store.get_event(after, uid), concurrent)
+        self.assertEqual(
+            [e["uid"] for e in store.all_events(after)],
+            [e["uid"] for e in store.all_events(before)] + [uid],
+        )
+
+        # 时刻表写命令的同步兜底必须把冲突报出来，且不能抹掉并发事件。
+        with (
+            mock.patch.object(sync, "_routine_events", side_effect=inject_concurrent_write),
+            contextlib.redirect_stderr(io.StringIO()) as err,
+        ):
+            core._sync_routine_truth_if_writer(core.cmd_add_window, argparse.Namespace())
+        self.assertIn("Conflict", err.getvalue())
+        self.assertEqual(store.get_event(store.load_store(self.ws), uid), concurrent)
+
+    def test_routine_sync_holds_exclusive_lock_across_read_and_save(self):
+        self.write_routine()
+        jsc_migrate.apply_migration(self.ws)
+        calls: list[str] = []
+        real_lock = core._exclusive_file_lock
+        real_read = sync._read_json
+        real_save = store.save_store
+
+        @contextlib.contextmanager
+        def tracking_lock(path: Path):
+            calls.append("lock")
+            with real_lock(path):
+                yield
+
+        def tracking_read(path: Path):
+            if path.name == "jscalendar.json":
+                calls.append("read")
+            return real_read(path)
+
+        def tracking_save(ws: Path, envelope: dict):
+            calls.append("save")
+            return real_save(ws, envelope)
+
+        with (
+            mock.patch.object(core, "_exclusive_file_lock", side_effect=tracking_lock),
+            mock.patch.object(sync, "_read_json", side_effect=tracking_read),
+            mock.patch.object(store, "save_store", side_effect=tracking_save),
+        ):
+            sync.sync_routine_windows_to_ics(self.ws)
+        self.assertLess(calls.index("lock"), calls.index("read"))
+        self.assertLess(calls.index("read"), calls.index("save"))
 
 
 class TestCalindexConsistency(_WorkspaceCase):

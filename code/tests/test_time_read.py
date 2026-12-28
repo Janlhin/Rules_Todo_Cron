@@ -49,12 +49,23 @@ class TestNowAppendsLog(RtcCase):
         self.assertEqual(rc2, 0, err2)
         rows = self._rows()
         self.assertEqual(len(rows), 2, "每次 rtc.py now 必须追加一条记录")
+        expected = {
+            "schemaVersion",
+            "id",
+            "timestamp",
+            "severityText",
+            "severityNumber",
+            "body",
+            "component",
+            "attributes",
+            "at",
+            "source",
+            "value",
+            "stale_ms",
+            "caller",
+        }
         for row in rows:
-            self.assertEqual(
-                set(row),
-                {"at", "source", "value", "stale_ms", "caller"},
-                "schema 字段必须恰好这五个",
-            )
+            self.assertEqual(set(row), expected, "schema 字段必须恰好信封 + 旧键投影")
             self.assertEqual(row["source"], "rtc_now")
             self.assertEqual(row["stale_ms"], 0)
             self.assertEqual(row["caller"], timeread.CALLER_ADHOC)

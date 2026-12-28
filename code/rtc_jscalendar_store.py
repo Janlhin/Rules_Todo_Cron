@@ -4,8 +4,9 @@
 三层分工（``docs/time-model.md``）：**JSCalendar 对象是唯一真相**，RFC 9557 只做
 单向展示，ICS(RFC 5545) 只做导出出口。本模块是事件定义在运行时的持久化账本：
 
-- 真相文件：``<workspace>/state/jscalendar.json``，信封里每条都是通过契约校验的
-  RFC 8984 Event 对象；
+- 真相账本：统一库 ``rtc.db`` 的 ``events`` 表（完整对象存 ``raw_json``）；
+  ``<workspace>/state/jscalendar.json`` 只是同步回写的兼容镜像，信封里每条都是
+  通过契约校验的 RFC 8984 Event 对象；
 - 旧影子账本（``state/events.json``）与旧导出层（``calendar/*.ics``）在迁移后归档到
   ``state/legacy/``，运行时不再读、不再双写；
 - 执行态（ack / missed / fireCount / 当天窗口）属运行账本与审计，不进事件定义对象，
@@ -17,14 +18,12 @@ tick 热路径上。
 
 from __future__ import annotations
 
-import json
-import os
-import tempfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
 import rtc_clock
+import rtc_db as state_db
 import rtc_jscalendar as jsc
 
 JSC_REL = Path("state") / "jscalendar.json"
@@ -81,49 +80,60 @@ def empty_envelope(now: datetime | None = None) -> dict[str, Any]:
     }
 
 
-def load_store(workspace: Path) -> dict[str, Any]:
-    """读 JSC 账本；缺失 / 损坏 / 形状不对时返回空信封，绝不抛栈给调用方。"""
+def load_store(workspace: Path, *, strict: bool = False) -> dict[str, Any]:
+    """读 JSC 账本：统一库 ``events`` 表为真相，旧 JSON 镜像作兜底/兼容。
+
+    ``strict=True`` 供写路径使用：文件存在但 JSON 损坏、形状不对或含非法事件时
+    抛 ``ValueError``，避免把损坏账本当成空账本随后落盘覆盖原文件。
+    """
     path = store_path(workspace)
-    if not path.exists():
-        return empty_envelope()
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
-        return empty_envelope()
+        raw = state_db.read_jsc_store(workspace)
+    except (OSError, ValueError, TypeError, UnicodeDecodeError) as e:
+        if strict:
+            raise ValueError(f"JSCalendar 账本 {path.name} 读取失败：{e}") from e
+        raw = None
     if not isinstance(raw, dict):
+        if strict:
+            raise ValueError(f"JSCalendar 账本 {path.name} 顶层不是对象")
+        return empty_envelope()
+    events_raw = raw.get("events", [])
+    aliases_raw = raw.get("aliases", {})
+    if not isinstance(events_raw, list) or not isinstance(aliases_raw, dict):
+        if strict:
+            raise ValueError(f"JSCalendar 账本 {path.name} 的 events/aliases 形状不对")
         return empty_envelope()
     raw.setdefault("version", 1)
     raw.setdefault("events", [])
     raw.setdefault("aliases", {})
-    # 逐条过契约校验；坏对象丢弃并留空信封，不让脏数据进真相层。
+    # 逐条过契约校验；默认读路径丢弃坏对象，严格写路径直接拒绝，不让脏数据进真相层。
     cleaned: list[dict[str, Any]] = []
-    for ev in raw["events"]:
+    for ev in events_raw:
+        if isinstance(ev, dict) and ev.get("x-rtc:unknown") == []:
+            # 旧 ICS 往返留下的空列表：schema 要求 object|null（#243），读时归一成 null
+            ev["x-rtc:unknown"] = None
         try:
             jsc.validate_event(ev)
             cleaned.append(ev)
-        except jsc.JSCalendarError:
+        except (jsc.JSCalendarError, AttributeError, TypeError, ValueError) as e:
+            if strict:
+                raise ValueError(f"JSCalendar 账本 {path.name} 含非法事件：{e}") from e
             continue
     raw["events"] = cleaned
     return raw
 
 
 def save_store(workspace: Path, envelope: dict[str, Any]) -> None:
-    """原子落盘：临时文件 + fsync + ``os.replace``。只碰自己的真相文件。"""
+    """落 JSC 账本：统一库 ``events`` 表为真相，同步回写旧 JSON 镜像兼容。
+
+    信封 ``generatedAt`` 刷新；原子性由 ``rtc_db.write_jsc_store`` 保证
+    （库内事务 + 临时文件 fsync + ``os.replace``）。
+    """
+    for ev in envelope.get("events") or []:
+        if isinstance(ev, dict) and ev.get("x-rtc:unknown") == []:
+            ev["x-rtc:unknown"] = None
     envelope["generatedAt"] = rtc_clock.now().astimezone().isoformat()
-    path = store_path(workspace)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(envelope, ensure_ascii=False, indent=2) + "\n"
-    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".jsc.", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(payload)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
-        raise
+    state_db.write_jsc_store(workspace, envelope)
 
 
 def all_events(envelope: dict[str, Any]) -> list[dict[str, Any]]:
@@ -164,17 +174,19 @@ def upsert_event(envelope: dict[str, Any], event: dict[str, Any]) -> None:
 
 
 def is_migrated(workspace: Path) -> bool:
-    """已迁移：JSC 真相账本存在，且归档 manifest 在位。"""
-    return store_path(workspace).exists() and manifest_path(workspace).exists()
+    """已迁移：归档 manifest 在位，且统一库（或旧 JSON 镜像）里有 JSC 账本。"""
+    if not manifest_path(workspace).exists():
+        return False
+    return state_db.jsc_store_exists(workspace) or store_path(workspace).exists()
 
 
-def load_catalog(workspace: Path) -> list[dict[str, Any]]:
+def load_catalog(workspace: Path, *, strict: bool = False) -> list[dict[str, Any]]:
     """目录事件统一读入口：已迁移读 JSC 账本（还原旧字典形状），未迁移回退旧目录。
 
     迁移后不再读 ``state/events.json`` 与 ``calendar/*.ics`` 旧真相文件。
     """
     if is_migrated(workspace):
-        env = load_store(workspace)
+        env = load_store(workspace, strict=strict)
         return [jsc_to_legacy(ev) for ev in all_events(env)]
     import rtc_events as events
     import rtc_ics as ics
@@ -328,6 +340,25 @@ def _rrule_string_to_rule(rrule_text: str) -> dict[str, Any] | None:
     return rule
 
 
+def _native_rrule(event: dict[str, Any]) -> str | None:
+    """只还原旧引擎能无损表达的单条规则，不能丢掉限制条件后扩大提醒范围。"""
+    rules = event.get("recurrenceRules")
+    if not isinstance(rules, list) or len(rules) != 1 or not isinstance(rules[0], dict):
+        return None
+    if event.get("recurrenceOverrides") or event.get("excludedRecurrenceRules"):
+        return None
+
+    import rtc_jscalendar_ics as bridge
+
+    rule = rules[0]
+    try:
+        text = bridge._rule_to_rrule(rule)
+        restored = bridge._rrule_to_rule(text)
+    except (ValueError, OverflowError):
+        return None
+    return text if {"interval": 1, **restored} == {"interval": 1, **rule} else None
+
+
 def jsc_to_legacy(event: dict[str, Any]) -> dict[str, Any]:
     """把 JSC 对象还原成旧 Event 字典形状（兼容既有读取 / 导出路径）。"""
     time_zone = str(event.get("timeZone") or "Etc/UTC")
@@ -341,15 +372,17 @@ def jsc_to_legacy(event: dict[str, Any]) -> dict[str, Any]:
         end_dt = datetime.fromisoformat(start_iso) + span
         end_iso = end_dt.isoformat()
 
+    rrule = _ext(event, "rrule") or _native_rrule(event)
     legacy: dict[str, Any] = {
         "uid": event["uid"],
-        "kind": _ext(event, "kind") or "once",
+        "kind": _ext(event, "kind") or ("recurring" if rrule else "once"),
         "start": start_iso,
         "end": end_iso,
-        "rrule": _ext(event, "rrule"),
+        "rrule": rrule,
         "owner": _ext(event, "owner") or "self",
         "deadline": _ext(event, "deadline"),
-        "status": _ext(event, "status") or "scheduled",
+        "status": _ext(event, "status")
+        or ("cancelled" if event.get("status") == "cancelled" else "scheduled"),
         "reminderPolicy": _ext(event, "reminderPolicy")
         or {"preRemind": None, "ddlLadder": None, "snooze": None},
         "aliases": _ext(event, "aliases") or [],

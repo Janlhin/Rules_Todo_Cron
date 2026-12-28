@@ -32,7 +32,7 @@ import sys
 import tempfile
 from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -246,10 +246,13 @@ def _render_dt(prefix: str, dt: datetime, zi: ZoneInfo | None, tzid: str | None)
 
 def export_calendar(workspace: Path) -> str:
     """读当天状态，产出标准 VCALENDAR。源真相仍在 routines.json + alarms.json。"""
-    state = None
-    sp = workspace / "state" / "alarms.json"
-    if sp.exists():
-        state = json_load(sp)
+    try:
+        import rtc_db as state_db  # 延迟导入，避免旧只读导出的导入期耦合
+
+        raw = state_db.read_alarm_state(workspace, "current")
+        state = raw if isinstance(raw, dict) else None
+    except (OSError, ValueError, UnicodeDecodeError):
+        state = None
 
     label = str((state or {}).get("timezone") or "").strip()
     zi = core._load_zoneinfo(label) if label else None
@@ -324,11 +327,6 @@ def export_calendar(workspace: Path) -> str:
     return "\r\n".join(lines) + "\r\n"
 
 
-def json_load(path: Path) -> dict[str, Any]:
-    # json.loads 的返回类型是 Any；这里只读自己写出的 alarms.json，形状由 schema 保证
-    return cast("dict[str, Any]", json.loads(path.read_text(encoding="utf-8")))
-
-
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="rtc_ics", description="导出标准 iCalendar")
     ap.add_argument("--workspace", default=str(core.WORKSPACE))
@@ -356,9 +354,6 @@ def main(argv: list[str] | None = None) -> int:
 CALENDAR_DIR = Path("calendar")
 PRODID = "-//Rules_Todo_Cron//CN"
 
-# Event status 枚举 → VEVENT STATUS（RFC 5545 §3.8.1.11 只认 TENTATIVE /
-# CONFIRMED / CANCELLED；COMPLETED 是 VTODO 语义，日历客户端对 VEVENT 多宽容，
-# 这里仅 done 映射 COMPLETED，其余终态留在 X-RTC-STATUS 保住原枚举）。
 # Event status 枚举 → VEVENT STATUS。RFC 5545 §3.8.1.11 只认 TENTATIVE /
 # CONFIRMED / CANCELLED；COMPLETED 是 VTODO 语义，写进 VEVENT 属非法值，
 # 严格客户端会当陌生值忽略甚至拒绝整个事件（issue #160）。
@@ -444,6 +439,31 @@ def unescape_text(value: str) -> str:
             out.append(nxt)
         i += 2
     return "".join(out)
+
+
+def split_text_list(value: str) -> list[str]:
+    """按 RFC 5545 TEXT 列表语义拆分：只认未转义逗号，逐项 unescape。"""
+    if not value:
+        return []
+    parts: list[str] = []
+    buf: list[str] = []
+    escaped = False
+    for ch in value:
+        if escaped:
+            buf.append("\\")
+            buf.append(ch)
+            escaped = False
+        elif ch == "\\":
+            escaped = True
+        elif ch == ",":
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    if escaped:
+        buf.append("\\")
+    parts.append("".join(buf))
+    return [unescape_text(part) for part in parts]
 
 
 def unfold(text: str) -> list[str]:
@@ -742,10 +762,10 @@ def event_from_vevent(vevent: dict[str, Any]) -> dict[str, Any]:
         status_raw = _ICS_TO_STATUS.get(_first(props, "STATUS") or "", "scheduled")
 
     aliases_raw = _first(props, "X-RTC-ALIASES")
-    aliases = [unescape_text(a) for a in aliases_raw.split(",")] if aliases_raw else []
+    aliases = split_text_list(aliases_raw) if aliases_raw else []
 
     categories_raw = _first(props, "CATEGORIES")
-    categories = [unescape_text(c) for c in categories_raw.split(",")] if categories_raw else []
+    categories = split_text_list(categories_raw) if categories_raw else []
 
     policy_raw = _first(props, "X-RTC-REMINDERPOLICY")
     policy: Any = None
@@ -760,12 +780,19 @@ def event_from_vevent(vevent: dict[str, Any]) -> dict[str, Any]:
 
     unknown = [line for line in vevent["raw"] if _split_property(line)[0] not in _KNOWN_PROPS]
 
+    rrule = _first(props, "RRULE")
+    # 普通日历没有 X-RTC-KIND；有例外或多条规则时不能只展开第一条。
+    simple_series = (
+        rrule
+        and len(props["RRULE"]) == 1
+        and not (props.keys() & {"EXDATE", "EXRULE", "RDATE", "RECURRENCE-ID"})
+    )
     event: dict[str, Any] = {
         "uid": _first(props, "UID") or "",
-        "kind": _first(props, "X-RTC-KIND") or "once",
+        "kind": _first(props, "X-RTC-KIND") or ("recurring" if simple_series else "once"),
         "start": start.isoformat(),
         "end": end.isoformat(),
-        "rrule": _first(props, "RRULE"),
+        "rrule": rrule,
         "owner": _first(props, "X-RTC-OWNER") or "self",
         "deadline": _first(props, "X-RTC-DEADLINE"),
         "status": status_raw or "scheduled",
@@ -932,6 +959,63 @@ def load_all_events_with_snapshot(workspace: Path) -> tuple[list[dict[str, Any]]
         snapshot = calendar_snapshot(workspace)
         events = load_all_events(workspace)
     return events, snapshot
+
+
+# ---------------------------------------------------------------- 待办 VTODO 导出（#275）
+
+
+def _vtodo_stamp(iso: Any) -> str:
+    """RFC 5545 UTC 时间戳；解析失败退回当前 UTC（只影响 DTSTAMP）。"""
+    try:
+        dt = datetime.fromisoformat(str(iso))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return dt.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
+    except (ValueError, TypeError):
+        return rtc_clock.now().astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
+
+
+def task_to_vtodo(row: dict[str, Any]) -> list[str]:
+    """把一条待办行（state/tasks.db 口径）转成 VTODO 行（只读派生，#275）。"""
+    lines = [
+        "BEGIN:VTODO",
+        f"UID:{row['id']}@rtc-kit",
+        f"SUMMARY:{escape_text(row.get('title') or '')}",
+        f"DTSTAMP:{_vtodo_stamp(row.get('updated_ts'))}",
+    ]
+    status = row.get("status")
+    if status == "done":
+        lines.append("STATUS:COMPLETED")
+        if row.get("done_ts"):
+            lines.append(f"COMPLETED:{_vtodo_stamp(row['done_ts'])}")
+    elif status == "skipped":
+        lines.append("STATUS:CANCELLED")
+    else:
+        lines.append("STATUS:NEEDS-ACTION")
+    if row.get("due_date"):
+        lines.append("DUE;VALUE=DATE:" + str(row["due_date"]).replace("-", ""))
+    if row.get("category"):
+        lines.append(f"CATEGORIES:{escape_text(row['category'])}")
+    if str(row.get("id", "")).startswith("td-daily-"):
+        lines.append("RRULE:FREQ=DAILY")
+    lines.append("END:VTODO")
+    return lines
+
+
+def render_tasks_calendar(rows: list[dict[str, Any]]) -> str:
+    """把待办行渲染成完整 VCALENDAR（全 VTODO，CRLF、75 octet 折行、UTF-8 无 BOM）。"""
+    lines = [
+        "BEGIN:VCALENDAR",
+        "VERSION:2.0",
+        f"PRODID:{PRODID}",
+        "CALSCALE:GREGORIAN",
+        "METHOD:PUBLISH",
+    ]
+    for row in rows:
+        lines.extend(task_to_vtodo(row))
+    lines.append("END:VCALENDAR")
+    folded = [fold(x) for x in lines]
+    return "\r\n".join(folded) + "\r\n"
 
 
 if __name__ == "__main__":

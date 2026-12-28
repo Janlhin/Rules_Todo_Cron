@@ -248,6 +248,33 @@ class TestWindowProjection(unittest.TestCase):
             events.rrule_for_window({"id": "x", "oneOff": True, "start": "09:00", "end": "09:15"})
         )
 
+    def test_rrule_month_rule_projects_monthly(self):
+        w = {"id": "monthly-nsc", "start": "10:00", "end": "10:10", "byMonthDay": [1, 15]}
+        self.assertEqual(events.rrule_for_window(w), "FREQ=MONTHLY;BYMONTHDAY=1,15")
+
+    def test_rrule_month_rule_keeps_until(self):
+        w = {
+            "id": "monthly-nsc",
+            "start": "10:00",
+            "end": "10:10",
+            "byMonthDay": [1],
+            "validUntil": "2027-01-31",
+        }
+        self.assertEqual(
+            events.rrule_for_window(w),
+            "FREQ=MONTHLY;BYMONTHDAY=1;UNTIL=20270131T235959+0800",
+        )
+
+    def test_rrule_month_rule_with_date_types_adds_byday(self):
+        w = {
+            "id": "monthly-nsc",
+            "start": "10:00",
+            "end": "10:10",
+            "byMonthDay": [1],
+            "dateTypes": ["workday"],
+        }
+        self.assertEqual(events.rrule_for_window(w), "FREQ=MONTHLY;BYMONTHDAY=1;BYDAY=MO,TU,WE,TH,FR")
+
     def test_rrule_carries_until(self):
         w = {
             "id": "wake",

@@ -22,8 +22,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from datetime import datetime, timedelta
 from pathlib import Path
+from unittest import mock
 from zoneinfo import ZoneInfo
 
 REPO = Path(__file__).resolve().parents[2]
@@ -757,6 +759,34 @@ class TestChecklist(RtcCase):
         self.assertIsNone(w["ackedAt"])
         rc, out, _ = self.cli("due", now="2026-05-12T20:10:00+08:00")
         self.assertIn("还剩 1 项", out, "没勾完的项应当继续提醒")
+
+    def test_undo_keeps_explicit_ack_but_reverts_checklist_ack(self):
+        """显式 ack --window 的窗口不能被撤销打勾重开；清单全勾完确认的仍要退回。"""
+        self.cli("plan", now="2026-05-12T06:00:00+08:00")
+        self.cli("check", "--window", "pack", "--item", "1", now="2026-05-12T20:05:00+08:00")
+        rc, _, _ = self.cli("ack", "--window", "pack", "--text", "好了", now="2026-05-12T20:06:00+08:00")
+        self.assertEqual(rc, 0)
+        acked_at = self.state()["windows"][0]["ackedAt"]
+        self.assertIsNotNone(acked_at)
+        rc, _, _ = self.cli(
+            "check", "--window", "pack", "--item", "1", "--undo", now="2026-05-12T20:07:00+08:00"
+        )
+        self.assertEqual(rc, 0)
+        w = self.state()["windows"][0]
+        self.assertEqual(w["state"], "acked", "显式确认过的窗口不该被撤销打勾重开")
+        self.assertEqual(w["ackedAt"], acked_at, "显式确认的时刻不得被清空")
+        rc, out, _ = self.cli("due", now="2026-05-12T20:10:00+08:00")
+        self.assertNotIn("还剩", out, "已确认窗口不该再次发出清单提醒")
+
+        for i in range(1, 5):
+            self.cli("check", "--window", "pack", "--item", str(i), now="2026-05-12T20:11:00+08:00")
+        rc, _, _ = self.cli(
+            "check", "--window", "pack", "--item", "4", "--undo", now="2026-05-12T20:12:00+08:00"
+        )
+        self.assertEqual(rc, 0)
+        w = self.state()["windows"][0]
+        self.assertEqual(w["state"], "pending", "清单全勾完确认的窗口撤销后仍要退回未完成")
+        self.assertIsNone(w["ackedAt"])
 
 
 class TestChecklistRepeat(RtcCase):
@@ -2117,6 +2147,91 @@ class TestPostponeRollbackPreservesConcurrentEdit(RtcCase):
         self.assertEqual(report["start"], "16:00", "临门再验必须拒绝把并发编辑覆盖掉")
 
 
+@unittest.skipUnless(os.name == "nt", "只有 Windows 的强制共享模式会让读写互相挡住")
+class TestLedgerSharingViolation(unittest.TestCase):
+    """别的进程正好开着 alarms.json 时，读写要等它放手，不能让整次 due 崩掉。
+
+    Windows 上 Python 打开的文件不允许被替换：`os.replace` 报 WinError 5；替换进行
+    的瞬间去读则报 EACCES。两者都只持续几毫秒。等的只是这一次文件操作，不重新判定，
+    所以 rev / 摘要冲突照旧拒绝，也不会多投一次。
+    """
+
+    def setUp(self):
+        d = tempfile.mkdtemp(prefix="rtc-share-")
+        self.addCleanup(shutil.rmtree, d, True)
+        self.path = Path(d) / "alarms.json"
+        self.path.write_text('{"rev": 1}', encoding="utf-8")
+
+    def _release_later(self, release, delay=0.2):
+        import threading
+
+        timer = threading.Timer(delay, release)
+        self.addCleanup(timer.join)
+        timer.start()
+
+    def _leftovers(self):
+        return list(self.path.parent.glob("*.tmp"))
+
+    def test_write_waits_for_a_reader(self):
+        reader = self.path.open(encoding="utf-8")
+        self.addCleanup(reader.close)
+        self._release_later(reader.close)
+        rtc.atomic_write(self.path, {"rev": 2}, expected_rev=1)
+        self.assertEqual(json.loads(self.path.read_text(encoding="utf-8")), {"rev": 2})
+        self.assertEqual(self._leftovers(), [])
+
+    def test_read_waits_for_an_exclusive_holder(self):
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateFileW.restype = ctypes.c_void_p
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        # GENERIC_READ、共享模式 0（谁都不许再开）、OPEN_EXISTING
+        handle = kernel32.CreateFileW(str(self.path), 0x80000000, 0, None, 3, 0, None)
+        self.assertNotEqual(handle, ctypes.c_void_p(-1).value, "没能独占打开")
+        self._release_later(lambda: kernel32.CloseHandle(handle))
+        self.assertEqual(rtc.load_json(self.path), {"rev": 1})
+
+    def test_change_made_while_waiting_is_not_overwritten(self):
+        """等待期间内容被不守锁的工具改了：必须按冲突拒绝，不能等到了就盖上去。"""
+        real_replace = rtc.os.replace
+        for guard in ("rev", "digest"):
+            with self.subTest(guard):
+                self.path.write_text('{"rev": 1}', encoding="utf-8")
+                rev = 1 if guard == "rev" else None
+                digest = rtc.file_digest(self.path) if guard == "digest" else None
+                state = {"failed": False, "edited": False}
+
+                def first_replace_fails(src, dst, *args, st=state, **kwargs):
+                    if not st["failed"]:
+                        st["failed"] = True
+                        # 第一次发布撞共享冲突，让写入进入重试等待窗口
+                        raise PermissionError(13, "被其他进程占用", str(dst))
+                    return real_replace(src, dst, *args, **kwargs)
+
+                def edit_during_wait(_seconds, st=state):
+                    if st["failed"] and not st["edited"]:
+                        # 在等待窗口内同步落盘外部改动，不依赖定时线程与句柄共享语义
+                        st["edited"] = True
+                        self.path.write_text('{"rev": 7}', encoding="utf-8")
+
+                with (
+                    unittest.mock.patch.object(rtc.os, "replace", first_replace_fails),
+                    unittest.mock.patch.object(rtc._time, "sleep", edit_during_wait),
+                    self.assertRaises(rtc.Conflict),
+                ):
+                    rtc.atomic_write(self.path, {"rev": 2}, expected_rev=rev, expected_digest=digest)
+                self.assertTrue(state["edited"], "外部改动必须在等待窗口内发生")
+                self.assertEqual(json.loads(self.path.read_text(encoding="utf-8")), {"rev": 7})
+                self.assertEqual(self._leftovers(), [])
+
+    def test_gives_up_when_the_file_stays_open(self):
+        with self.path.open(encoding="utf-8"), self.assertRaises(PermissionError):
+            rtc.atomic_write(self.path, {"rev": 2}, expected_rev=1)
+        self.assertEqual(json.loads(self.path.read_text(encoding="utf-8")), {"rev": 1})
+        self.assertEqual(self._leftovers(), [])
+
+
 class TestLockOwnership(unittest.TestCase):
     """锁协议：持久 sidecar + 操作系统持锁。
 
@@ -2293,6 +2408,65 @@ class TestLockOwnership(unittest.TestCase):
         self.assertLessEqual(conflicts["n"], n_threads * per, "冲突次数异常偏高，锁可能未正常串行化")
 
 
+class TestAlertOnceConcurrent(unittest.TestCase):
+    """并发 tick 也要守住「同一问题同一天只投递一次」。
+
+    `emit_alert_once` 以前在锁外「读 guard.json → 判重 → 写回」：两个 due 同时读到
+    旧名单就会各投一遍；两条不同告警同时落账，后写的会抹掉先写的，下一 tick 重报。
+    这里把两个写入者都按在「读完、还没写」的位置，让竞态每次必现。
+    """
+
+    NOW = datetime(2026, 5, 11, 0, 5, tzinfo=ZoneInfo("Asia/Shanghai"))
+
+    def setUp(self):
+        previous = rtc.WORKSPACE
+        self.addCleanup(rtc.set_workspace, previous)
+        ws = Path(tempfile.mkdtemp(prefix="rtc-alert-"))
+        self.addCleanup(shutil.rmtree, ws, True)
+        rtc.set_workspace(ws)
+        self.assertEqual(self.emit("earlier"), ["earlier"])
+
+    def emit(self, *keys, now=NOW):
+        """每个 key 一个线程，同时投递；返回实际投递出去的行。"""
+        import threading
+
+        barrier = threading.Barrier(len(keys))
+        orig = rtc.load_json
+
+        def held(path):
+            data = orig(path)
+            # 修复后第二个写入者还在等锁，走不到这里：超时放行即可，不会死等。
+            with contextlib.suppress(threading.BrokenBarrierError):
+                barrier.wait(timeout=0.5)
+            return data
+
+        out = io.StringIO()
+        rtc.load_json = held
+        try:
+            with contextlib.redirect_stdout(out):
+                threads = [threading.Thread(target=rtc.emit_alert_once, args=(key, key, now)) for key in keys]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
+        finally:
+            rtc.load_json = orig
+        return sorted(out.getvalue().split())
+
+    def test_same_alert_is_sent_once(self):
+        self.assertEqual(self.emit("same", "same"), ["same"])
+
+    def test_distinct_alerts_are_both_sent_and_remembered(self):
+        self.assertEqual(self.emit("a", "b"), ["a", "b"])
+        later = self.NOW + timedelta(minutes=5)
+        for key in ("earlier", "a", "b"):
+            self.assertEqual(self.emit(key, now=later), [], f"{key} 当天不该再报")
+
+    def test_next_day_is_unaffected(self):
+        self.emit("same", "same")
+        self.assertEqual(self.emit("same", "same", now=self.NOW + timedelta(days=1)), ["same"])
+
+
 class TestDueConflictSilent(RtcCase):
     """审计发现 ②：due 写入冲突必须保持静默（空 stdout、退出 0），
     诊断走 stderr，绝不重复投递文案（issue #4 §11）。"""
@@ -2329,6 +2503,63 @@ class TestDueConflictSilent(RtcCase):
         st = json.loads(rtc.STATE.read_text(encoding="utf-8"))
         wake = next(w for w in st["windows"] if w["id"] == "wake")
         self.assertEqual(wake["fireCount"], 0, "冲突那次不得记录 fire")
+
+    def test_rollover_plan_conflict_is_silent(self):
+        """跨日没有预排账本时 due 会现场 plan；这次写入撞锁同样按 due 口径静默退 0。"""
+        self.cli("plan", now="2026-05-10T06:00:00+08:00")
+        (self.ws / "state" / "alarms.next.json").unlink()
+        before = rtc.STATE.read_bytes()
+        orig = rtc.atomic_write
+
+        def fake(path, data, *args, **kwargs):
+            if path == rtc.STATE and data.get("planDate") == "2026-05-11":
+                raise rtc.Conflict("injected: rollover conflict")
+            return orig(path, data, *args, **kwargs)
+
+        rtc.atomic_write = fake
+        self.addCleanup(lambda: setattr(rtc, "atomic_write", orig))
+
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = rtc.cmd_due(argparse.Namespace(now="2026-05-11T00:00:00+08:00"))
+        self.assertEqual(rc, 0, "due 冲突应退出 0")
+        self.assertEqual(out.getvalue(), "", "due 冲突必须空 stdout（不投递）")
+        self.assertIn("写入冲突", err.getvalue(), "诊断必须留在 stderr")
+        self.assertEqual(rtc.STATE.read_bytes(), before, "旧账本原样保留，下一 tick 重试")
+
+
+class TestPlanConflictSilent(RtcCase):
+    """plan 写入冲突必须静默（空 stdout、退出 0、stderr 诊断）。"""
+
+    def setUp(self):
+        super().setUp()
+        self.write_routine(base_routine())
+        rtc.set_workspace(self.ws)
+
+    def test_plan_conflict_is_silent(self):
+        orig = rtc.atomic_write
+
+        def fake(path, data, expected_rev=None, expected_digest=None):
+            if path == rtc.STATE:
+                raise rtc.Conflict("injected: plan state conflict")
+            return orig(path, data, expected_rev, expected_digest)
+
+        rtc.atomic_write = fake
+        self.addCleanup(lambda: setattr(rtc, "atomic_write", orig))
+
+        out = io.StringIO()
+        err = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"RTC_TEST": "1"}),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
+            rc = rtc.main(["--workspace", str(self.ws), "plan", "--now", "2026-05-10T06:00:00+08:00"])
+        self.assertEqual(rc, 0, "plan 冲突应退出 0，不能触发失败投递")
+        self.assertEqual(out.getvalue(), "", "plan 冲突必须空 stdout")
+        self.assertIn("写入冲突", err.getvalue(), "诊断必须留在 stderr")
+        self.assertFalse(rtc.STATE.exists(), "冲突那次不得落盘账本")
 
 
 class TestSetTime(RtcCase):
@@ -3108,6 +3339,61 @@ class TestAddWindow(RtcCase):
         w = next(x for x in self._routine()["alarmWindows"] if x["id"] == "report-old")
         self.assertEqual(w["label"], "旧早报（改名）")
         self.assertTrue(w["disabled"], "禁用状态必须保留")
+
+
+class TestRemoveWindow(RtcCase):
+    """remove-window：彻底删除窗口定义，今日未响过的账本条目一并移除。"""
+
+    def setUp(self):
+        super().setUp()
+        r = base_routine()
+        r["alarmWindows"] = [
+            {
+                "id": "tea",
+                "label": "喝茶",
+                "start": "08:00",
+                "end": "08:25",
+                "intervalMin": 5,
+                "expectFires": 6,
+                "ackHints": ["好了"],
+            }
+        ]
+        self.write_routine(r)
+
+    def _routine(self):
+        return json.loads((self.ws / "rules" / "routines.json").read_text(encoding="utf-8"))
+
+    def test_removes_definition_and_pending_ledger_entry(self):
+        self.cli("plan", now="2026-11-13T06:00:00+08:00")
+        rc, out, err = self.cli("remove-window", "--window", "tea", now="2026-11-13T06:05:00+08:00")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out, "", "配置命令的 stdout 不该被投递出去")
+        self.assertFalse(any(w["id"] == "tea" for w in self._routine()["alarmWindows"]))
+        self.assertFalse(any(w.get("id") == "tea" for w in self.state().get("windows", [])))
+        self.assertIn("已删除", err)
+        self.assertEqual(rtc.audit_routine(self._routine()), [], "删除走正常印章，不留手改痕迹")
+
+    def test_missing_window_returns_4(self):
+        rc, _, err = self.cli("remove-window", "--window", "nope")
+        self.assertEqual(rc, 4, err)
+        self.assertIn("没有窗口", err)
+
+    def test_removes_cancelled_entry_from_ledger(self):
+        self.cli("plan", now="2026-11-13T06:00:00+08:00")
+        self.cli("cancel", "--window", "tea", now="2026-11-13T06:05:00+08:00")
+        rc, _, err = self.cli("remove-window", "--window", "tea", now="2026-11-13T06:10:00+08:00")
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(any(w.get("id") == "tea" for w in self.state().get("windows", [])))
+
+    def test_keeps_history_when_today_already_fired(self):
+        self.cli("plan", now="2026-11-13T06:00:00+08:00")
+        self.cli("due", now="2026-11-13T08:00:00+08:00")
+        self.assertEqual(self.window("tea")["fireCount"], 1)
+        rc, _, err = self.cli("remove-window", "--window", "tea", now="2026-11-13T08:01:00+08:00")
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(any(w["id"] == "tea" for w in self._routine()["alarmWindows"]))
+        self.assertEqual(self.window("tea")["fireCount"], 1, "已响过的账本历史不能被抹掉")
+        self.assertIn("保留历史", err)
 
 
 class TestAckGrace(RtcCase):

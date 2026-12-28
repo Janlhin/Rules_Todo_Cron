@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import json
 import os
+import sqlite3
 import sys
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
@@ -13,6 +14,7 @@ from typing import Any
 
 import rtc_clock
 import rtc_core as core
+import rtc_db as state_db
 import rtc_history as history
 import rtc_recovery as recovery
 import rtc_tasks as tasks
@@ -21,11 +23,21 @@ import rtc_timeread as timeread
 # ---------------------------------------------------------------- 历史日程查询
 
 
+def _snapshot_workspace(path: Path) -> Path | None:
+    if path.parent.name == "schedule" and path.parent.parent.name == "state":
+        return path.parent.parent.parent
+    return None
+
+
 def _read_snapshot(path: Path) -> dict[str, Any] | None:
-    """读每日快照；坏文件返回 None，不让一个坏文件毁掉整月查询。"""
+    """读每日快照（统一库优先）；坏文件返回 None，不让一个坏文件毁掉整月查询。"""
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        ws = _snapshot_workspace(path)
+        if ws is not None:
+            data = state_db.read_schedule_snapshot(ws, path.stem)
+        else:
+            data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
         return None
     if not isinstance(data, dict) or not data.get("date") or not data.get("planKind"):
         return None
@@ -189,14 +201,15 @@ def cmd_schedule(args: argparse.Namespace) -> int:
     active = _filter_active(args)
 
     if args.month:
-        files = sorted(core.SCHEDULE_DIR.glob(f"{args.month}-*.json"))
-        if not files:
+        days = state_db.schedule_dates(core.WORKSPACE, args.month)
+        if not days:
             print(f"schedule: 没有 {args.month} 的快照", file=sys.stderr)
             return 4
         snaps: list[dict[str, Any]] = []
         broken: list[str] = []
         readable = 0
-        for f in files:
+        for day_iso in days:
+            f = core.SCHEDULE_DIR / f"{day_iso}.json"
             s = _read_snapshot(f)
             if s is None:
                 broken.append(f.name)
@@ -234,12 +247,13 @@ def cmd_schedule(args: argparse.Namespace) -> int:
         print("用法：rtc.py schedule <YYYY-MM-DD> | --month YYYY-MM [--json]", file=sys.stderr)
         return 4
     path = core.SCHEDULE_DIR / f"{args.date}.json"
-    s = _read_snapshot(path) if path.exists() else None
+    snap_exists = state_db.schedule_snapshot_exists(core.WORKSPACE, args.date)
+    s = _read_snapshot(path) if snap_exists else None
     routine: dict[str, Any] | None = None
     if s is not None:
         source = "快照"
     else:
-        if path.exists():
+        if snap_exists:
             print(f"schedule: 快照 {path.name} 损坏，改按配置推算", file=sys.stderr)
         # 没有快照：该日期还没到（或那天没跑 plan）。按配置推算。
         errs: list[str] = []
@@ -348,18 +362,23 @@ def cmd_history(args: argparse.Namespace) -> int:
         if not rows and not active:
             print(f"history: {start}..{end} 没有执行结果", file=sys.stderr)
             return 4
-        days = sorted({r["date"] for r in rows})
+        # 一次区间查询已经把每天的 daily 行都取回来了；下面按天分桶直接整理，
+        # 不再对每一天回头调 results_for_day（那会每天新开一次 SQLite 连接 → N+1）。
+        rows_by_day: dict[str, list[dict[str, Any]]] = {}
+        for row in rows:
+            rows_by_day.setdefault(str(row["date"]), []).append(row)
+        days = sorted(rows_by_day)
         if args.json:
             out = []
             for d in days:
-                res = history.results_for_day(d, q, k)
+                res = history.results_from_rows(rows_by_day[d], q, k)
                 if res:
                     out.append({"date": d, "results": res})
             print(json.dumps(out, ensure_ascii=False, indent=2))
             return 0
         any_row = False
         for d in days:
-            res = history.results_for_day(d, q, k)
+            res = history.results_from_rows(rows_by_day[d], q, k)
             if active and not res:
                 continue
             any_row = True
@@ -368,15 +387,16 @@ def cmd_history(args: argparse.Namespace) -> int:
         return 0
 
     if args.month:
-        files = sorted(core.SCHEDULE_DIR.glob(f"{args.month}-*.json"))
+        days = state_db.schedule_dates(core.WORKSPACE, args.month)
         db_days = history.days_in_month(args.month)
-        if not files and not db_days:
+        if not days and not db_days:
             print(f"history: 没有 {args.month} 的快照", file=sys.stderr)
             return 4
         db_set = set(db_days)
         file_days = {}
         broken: list[str] = []
-        for f in files:
+        for day_iso in days:
+            f = core.SCHEDULE_DIR / f"{day_iso}.json"
             s = _read_snapshot(f)
             if s is None:
                 broken.append(f.name)
@@ -418,8 +438,8 @@ def cmd_history(args: argparse.Namespace) -> int:
             if not res:
                 continue
             any_row = True
-            d = date.fromisoformat(day_iso)
-            dow = "一二三四五六日"[d.weekday()]
+            day_obj = date.fromisoformat(day_iso)
+            dow = "一二三四五六日"[day_obj.weekday()]
             done = sum(1 for r in res.values() if r.get("state") in {"acked", "delivered"})
             print(f"{day_iso}（周{dow}）{len(res)} 项，完成 {done}，未成 {len(res) - done}")
             for wid, r in res.items():
@@ -433,7 +453,8 @@ def cmd_history(args: argparse.Namespace) -> int:
         return 4
     res = history.results_for_day(args.date, q, k)
     path = core.SCHEDULE_DIR / f"{args.date}.json"
-    if not res and (not active or not history.has_day(args.date)) and path.exists():
+    snap_exists = state_db.schedule_snapshot_exists(core.WORKSPACE, args.date)
+    if not res and (not active or not history.has_day(args.date)) and snap_exists:
         snap = _read_snapshot(path)
         if snap is not None:
             res = _filter_snapshot_results(snap, q, k) if active else (snap.get("results") or {})
@@ -447,7 +468,7 @@ def cmd_history(args: argparse.Namespace) -> int:
         if history.has_day(args.date):
             print(f"history: {args.date} 还没有归档的执行结果")
             return 0
-        if not path.exists():
+        if not snap_exists:
             print(f"history: 没有 {args.date} 的快照", file=sys.stderr)
             return 4
         print(f"history: {args.date} 还没有归档的执行结果（快照只有计划——结果在次日归档时回填）")
@@ -760,7 +781,7 @@ def now_context(args: argparse.Namespace) -> int:
     elif state is not None:
         print("[RTC 欠账] 无已过未确认窗口")
 
-    todo = tasks.summary()
+    todo = tasks.summary(today=now.date())
     if todo is None:
         print("[RTC 待办] 任务库未初始化（只读不建库）")
     else:
@@ -794,6 +815,8 @@ def now_context(args: argparse.Namespace) -> int:
         )
 
     print(_recovery_line(state, now))
+    for line in core.escalation_notices(state, now):
+        print(f"[RTC 告警] {line}")
 
     print("[RTC 权威] 本块为实时权威，与历史对话或长期记忆冲突时以本块为准。")
     print(
@@ -879,6 +902,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             missing = sorted(expected - {w.get("id") for w in state.get("windows", [])})
     stuck = core.pending_intents(state, now.date().isoformat())
     stuck_ids = [it["window"] for it in stuck]
+    escalations = core.escalation_notices(state, now, include_heartbeat=False)
     if args.json:
         # 告警只在 RTC_NOW 真存在时出现；时区字段始终随状态一起给出。
         payload = {
@@ -901,6 +925,8 @@ def cmd_status(args: argparse.Namespace) -> int:
         }
         if rtc_now:
             payload["rtc_now_warning"] = rtc_now
+        if escalations:
+            payload["escalation"] = escalations
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
     print(f"{state['planDate']}  {state['planKind']}  rev={state['rev']}")
@@ -946,8 +972,188 @@ def cmd_status(args: argparse.Namespace) -> int:
             first = delivery["failures"][0]
             line += f"（{str(first['at'])[11:16]} {first['window']}：{first['error'] or '没说原因'}）"
         print(line)
+    for esc in escalations:
+        print(f"  {esc}")
     for r in rows:
         print(f"  {r['label']:<8} {r['window']}  {r['state']:<8} {r['fireCount']}/{r['expectFires']}")
+    return 0
+
+
+_CHECKUP_DBS = ("history.db", "tasks.db", "metrics.db")
+
+
+def _db_health() -> list[dict[str, Any]]:
+    """数据库健康（只读）：存在性、大小与 SQLite quick_check。"""
+    out: list[dict[str, Any]] = []
+    for name in _CHECKUP_DBS:
+        p = core.WORKSPACE / "state" / name
+        if not p.exists():
+            out.append({"name": name, "status": "absent", "size_bytes": 0, "detail": "尚未创建"})
+            continue
+        try:
+            size = p.stat().st_size
+        except OSError as e:
+            out.append({"name": name, "status": "error", "size_bytes": 0, "detail": str(e)})
+            continue
+        try:
+            uri = p.resolve().as_uri() + "?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=1)
+            try:
+                row = conn.execute("PRAGMA quick_check").fetchone()
+            finally:
+                conn.close()
+            ok = bool(row) and str(row[0]).lower() == "ok"
+            out.append(
+                {
+                    "name": name,
+                    "status": "ok" if ok else "corrupt",
+                    "size_bytes": size,
+                    "detail": "ok" if ok else str(row[0] if row else "unknown"),
+                }
+            )
+        except sqlite3.Error as e:
+            out.append({"name": name, "status": "error", "size_bytes": size, "detail": str(e)})
+    return out
+
+
+def _fmt_bytes(n: int) -> str:
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024:.1f} KB"
+    return f"{n / (1024 * 1024):.1f} MB"
+
+
+def _checkup_payload(now_override: str | None) -> tuple[dict[str, Any], list[str]]:
+    routine, _tz, now, warnings = core.effective_now(now_override)
+    clock_info = _clock_info()
+    badge = core.zone_badge(routine, now)
+    violations_today = timeread.violation_count_today(now)
+    state: dict[str, Any] | None
+    try:
+        state = core.load_state()
+    except (core.Validation, OSError, ValueError, TypeError) as e:
+        state = None
+        warnings.append(core.ledger_unavailable_warning(e))
+
+    day = now.date().isoformat()
+    rows: list[dict[str, Any]] = []
+    counts: dict[str, int] = {}
+    missed: list[dict[str, Any]] = []
+    missing: list[str] = []
+    stuck_ids: list[str] = []
+    ledger_stale = False
+    if state:
+        for w in state.get("windows", []):
+            st = str(w.get("state") or "unknown")
+            counts[st] = counts.get(st, 0) + 1
+            start_s, end_s = _clock_pair(w)
+            item = {
+                "id": w.get("id"),
+                "label": w.get("label"),
+                "state": st,
+                "window": f"{start_s or '?'}-{end_s or '?'}",
+                "fireCount": w.get("fireCount", 0),
+                "expectFires": w.get("expectFires", 0),
+            }
+            rows.append(item)
+            if st in {"missed", "never_fired"}:
+                missed.append(item)
+        ledger_stale = str(state.get("planDate") or "") != day
+        paused = core.load_pause()
+        if not core.pause_covers(paused, now.date()):
+            expected = core.expected_today_ids(routine, now)
+            if expected is not None:
+                missing = sorted(expected - {w.get("id") for w in state.get("windows", [])})
+        stuck_ids = [it["window"] for it in core.pending_intents(state, day)]
+    else:
+        paused = None
+
+    delivery = core.delivery_summary(day)
+    backup = _backup_status()
+    dbs = _db_health()
+    if ledger_stale and state:
+        warnings.append(f"账本是 {state.get('planDate')} 的、不是今天 {day}——今天不会响；先跑一次 plan")
+    if missing:
+        warnings.append(f"时刻表有 {'、'.join(missing)} 但账本里没有——这些提醒今天不会响")
+    if stuck_ids:
+        warnings.append(f"未落地的意图：{len(stuck_ids)}（{'、'.join(stuck_ids)}）")
+    if delivery["failed"]:
+        warnings.append(f"今日投递失败 {delivery['failed']} 条")
+    bad_dbs = [d for d in dbs if d["status"] not in {"ok", "absent"}]
+    if bad_dbs:
+        warnings.append("数据库异常：" + "、".join(str(d["name"]) for d in bad_dbs))
+    warnings.extend(core.escalation_notices(state, now))
+
+    payload = {
+        "date": day,
+        "time": {
+            "now": now.isoformat(),
+            "timezone": core.zone_label(routine),
+            "timezone_badge": badge,
+            "tzdata": core.tzdata_version(),
+            "clock": clock_info,
+            "time_read_violations_today": violations_today,
+        },
+        "windows": {
+            "planDate": state.get("planDate") if state else None,
+            "counts": counts,
+            "items": rows,
+            "missing_ids": missing,
+            "pending_intent_ids": stuck_ids,
+            "paused": paused,
+        },
+        "missed": missed,
+        "delivery": delivery,
+        "backup": backup,
+        "databases": dbs,
+        "warnings": warnings,
+    }
+    return payload, warnings
+
+
+def cmd_checkup(args: argparse.Namespace) -> int:
+    """只读一屏全检查：时间源 / 今日窗口 / 漏响 / 回执 / 备份 / 数据库健康。"""
+    payload, warnings = _checkup_payload(getattr(args, "now", None))
+    if getattr(args, "json", False):
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+    t = payload["time"]
+    print(f"RTC 全检查  {payload['date']}  {str(t['now'])[11:16]}  {t['timezone_badge']}")
+    print(f"  时间源  {_clock_line(t['clock'])} · 时基违规 {t['time_read_violations_today']} 次")
+    w = payload["windows"]
+    if not w["planDate"]:
+        print("  今日窗口  尚无计划（先跑 python rtc.py plan）")
+    else:
+        c = w["counts"]
+        parts = [f"{k} {v}" for k, v in sorted(c.items())]
+        print(f"  今日窗口  {sum(c.values())} 个：{' · '.join(parts)}")
+    if payload["missed"]:
+        shown = "、".join(
+            f"{m['window']} {m['label'] or m['id']}（{m['state']}）" for m in payload["missed"][:5]
+        )
+        tail = f" 等 {len(payload['missed'])} 条" if len(payload["missed"]) > 5 else ""
+        print(f"  漏响  {shown}{tail}")
+    else:
+        print("  漏响  无")
+    d = payload["delivery"]
+    line = f"  回执  今日 {d['total']} 条：成功 {d['ok']} · 失败 {d['failed']}"
+    if d["failed"]:
+        first = d["failures"][0]
+        line += f"（{str(first['at'])[11:16]} {first['window']}：{first['error'] or '没说原因'}）"
+    print(line)
+    print(_backup_line(payload["backup"]))
+    db_parts = []
+    for db in payload["databases"]:
+        if db["status"] == "absent":
+            db_parts.append(f"{db['name']} 未创建")
+        elif db["status"] == "ok":
+            db_parts.append(f"{db['name']} ok ({_fmt_bytes(int(db['size_bytes']))})")
+        else:
+            db_parts.append(f"{db['name']} {db['status']}：{db['detail']}")
+    print(f"  数据库  {' · '.join(db_parts)}")
+    for msg in warnings:
+        print(f"  ⚠ {msg}")
     return 0
 
 
@@ -1343,12 +1549,12 @@ def cmd_brief(args: argparse.Namespace) -> int:
 # 不需要模型在线，也不会把实时性外包给用户。
 
 
-def _tasks_today(day: date | None = None) -> list[str]:
-    """读 DB 里指定日（默认今天）未完成的条目（tasks.md 只是导出视图）。
+def _tasks_today(day: date) -> list[str]:
+    """按调用方已确定的日期读 DB 里未完成的条目（tasks.md 只是导出视图）。
 
     库缺失 / 损坏 = 空列表，不算错误。
     """
-    target = (day or rtc_clock.now().astimezone().date()).isoformat()
+    target = day.isoformat()
     return [
         r["title"] for r in tasks.load_all() if r["status"] == tasks.STATUS_OPEN and r["due_date"] == target
     ]
@@ -1465,7 +1671,7 @@ def _static_report(routine: dict[str, Any], state: dict[str, Any], now: datetime
     entries = [h for h in (state.get("history") or []) if str(h.get("date")) == yesterday]
     done = [h for h in entries if str(h.get("state")) in ("acked", "delivered")]
     undone = [h for h in entries if str(h.get("state")) in ("missed", "never_fired")]
-    tasks = _tasks_today()
+    tasks = _tasks_today(now.date())
 
     lines = [f"📊 昨日汇报 — {yesterday}"]
     lines.append("✅ 已完成：")
@@ -1508,7 +1714,7 @@ def build_digest(
     """按 rules/formats.md 的「跟进」/「总结」/「汇报」版式现算文案。只读，不改任何文件。"""
     tally = _window_tally(state)
     stamp = _hhmm(hit.get("start")) or now.strftime("%H:%M")
-    tasks = _tasks_today()
+    tasks = _tasks_today(now.date())
 
     if hit["format"] == "report":
         # 单窗口模式：due 直接出稿，模型文件优先，读不到用静态汇报兜底（绝不允许因此不响）。

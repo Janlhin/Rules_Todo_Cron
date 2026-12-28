@@ -170,8 +170,9 @@ def _expand_event(ev: dict[str, Any], scope: Scope, errors: list[str]) -> list[d
         text = ev.get("rrule")
         if not text:
             return []
-        wfrom, wto = _scope_window(start_dt, scope)
         try:
+            start_dt = events.recurrence_start(start_dt, ev.get("tzid"))
+            wfrom, wto = _scope_window(start_dt, scope)
             parsed = rrule.parse_rrule(str(text))
             occs = rrule.expand_occurrences(start_dt, parsed, wfrom, wto)
         except (rrule.RruleError, ValueError, TypeError, KeyError) as e:
@@ -463,7 +464,13 @@ def cmd_export(args: argparse.Namespace) -> int:
 
     if not target:
         year = min(_event_year(ev) for ev in evs)
-        sys.stdout.write(ics.render_calendar(evs, year=year))
+        text = ics.render_calendar(evs, year=year)
+        buffer = getattr(sys.stdout, "buffer", None)
+        if buffer is not None:
+            buffer.write(text.encode("utf-8"))
+            buffer.flush()
+        else:
+            sys.stdout.write(text)
         return 0
 
     out = Path(target)

@@ -55,7 +55,7 @@ RTC 是「判断 + 写入」与「定时触发」分离的两层：
 - 命令跑不了（没有 python / 路径不对 / 退出码非 0）→ **直说没成功**，
   把报错原话贴出来。**不要退回去手写文件**，那会让整张时刻表失去保护。
 
-`rules/routines.example.md`、`rules/routines.md` 是说明书，不是配置；改了不生效。
+`rules/routines.example.md` 是说明书模板，不是配置；`rules/routines.json` 才是运行配置（只读，改它只走 `rtc.py` 命令，手改不生效）。
 
 **回复前必须先跑、且只能照抄输出。**
 
@@ -116,6 +116,11 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} ack --text "<用户原�
 
 **错过之后怎么说（issue #129）**：窗口响到 `expectFires` 上限后当天剩余时间静默、过期未确认会被 `due` 记成 `missed`——这两件事都只作用于**今天这一条**，不是后续链断了。用户问「以后是不是都不响了 / 系统坏了吗」，明确回一句：「这次错过了，明天的提醒照常。」不要说「已取消 / 已停用 / 系统坏了」，更不要因此停 `rtc-due`（停了才是真的全不响）。
 
+**多条消息连发时，ack 优先级 > 当前任务（issue #298）**：用户可能同一时刻连发两条——前一条是提醒确认（「门已经关了」「起来了」），后一条是别的请求（「把今天待办顺延一天」）。收到消息时先逐条扫一遍：只要其中任何一条是 ack / 推迟短语，**先立刻调 `ack`**，再处理其它请求；不要只读最后一条、把前一条当成对现状的陈述。
+- 两条都处理完再回话；若 ack 已成功，不要因为后一条任务而跳过或后补。
+- 不确定前一条是不是在回提醒时，先跑 `rtc.py status --context` 看当前有没有在响 / 今日欠账的窗口，再决定要不要 ack。
+- 宿主若把多条 user 消息合并成一条送进来，同样逐条识别并分别执行，不能只执行最后一条。
+
 **missed 后怎么接回**：当天回话仍按上面第 1 步 `ack`（刚过期的 `missed` 在宽限内可确认）；想挪到晚一点用下面的 `ack --snooze N`，只挪今天这一次；清单没勾完走 `check --undo`。跨日之后昨天的 `missed` 已归档，回话直接确认当天新响的那条即可，不用重建整个安排。
 
 **用户回「推迟半小时 / 延后 30 分钟 / 改到明天3点 / 再过十分钟」**：还是走同一条 `ack`，**原话往 `--text` 里塞，别自己算 N、别自己填 `--snooze`**：
@@ -152,8 +157,11 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} add-window \
   [--ack "<确认词>"] [--valid-from YYYY-MM-DD] [--valid-until YYYY-MM-DD] \
   [--format report|report-fallback|summary|follow|none] [--expect-fires N] \
   [--checklist "<清单项>" ...] [--checklist-repeat | --checklist-once] \
+  [--date-types workday,weekend,holiday] \
   [--oneoff [--date YYYY-MM-DD]] [--update] [--dry-run]
 ```
+
+> 日期类型：`--date-types workday` 只在工作日响；2026 年中国法定节假日与调休补班已内置（`dateTypes.chinaHolidays` 默认开启，用户 `holidayOverrides` 优先），非中国地区可在 `routines.json` 设 `dateTypes.chinaHolidays=false` 关闭。
 
 **有周期词（每天 / 每周 / 工作日 / 一直）才用 `add-window` 建周期条目**：
 
@@ -176,6 +184,7 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} add-window \
 - 不带 `--update` 时，同 id 已存在会以退出码 `4` 拒绝；要改就加 `--update`（字段级合并，没提到的字段保留）
 - `--dry-run` 只打印将写入的窗口，不落盘
 - `--format report` 与 `--format report-fallback` 不能同时启用（退出码 `3`）
+- `--format none` 是 CLI 清除哨兵：会删掉窗口里已有的 `format` 键，不会把 `none` 写进 `rules/routines.json`；schema 的窗口 `format` 枚举只列 `follow / summary / report / report-fallback`
 - 写入走统一印章，下次 `plan` 生效；当天 `alarms.json` 不动
 
 **改期（挪到别的日子）用 `postpone` 命令，不要手改 JSON：**
@@ -190,7 +199,7 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} postpone --window <id> 
 - 一次性窗口推迟 = 挪 `validFrom` / `validUntil`；倒计时窗口推迟 = 挪截止日
 - 周期窗口推迟 = 跳过这几天，之后照常
 - 退出码 `0` → 回一句 `推到明天了，还是那个点。`
-- 退出码 `3` → 配置有冲突，说一句 `这个日子它不响，换一天？`
+- 退出码 `3` → 配置有冲突，说一句 `这个日子它不响，换一天？`；也可能是部分应用（时刻表已推迟、今日状态因并发编辑回滚失败，今日可能再响）。先跑 `rtc status --context` 核对并按 stderr 收口（重跑同一条 `postpone`，或对今日该窗口 ack/cancel），别直接建议换一天。
 - 退出码 `4` → `没有这个提醒项。`
 
 **用户说「推迟」但没给日期时，先问一句「推到哪天？」**——别猜。
@@ -204,6 +213,7 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} cancel   --window <id>
 python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} complete --window <id> --text "<用户原话>"
 python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} disable  --window <id>
 python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} enable   --window <id>
+python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} remove-window --window <id>
 ```
 
 | 用户说 | 用哪条 | 回一句 |
@@ -212,6 +222,7 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} enable   --window <id>
 | 「这件事做完了」 | `complete` | `好，完成了，以后不提醒了。` |
 | 「以后都别提醒我了」 | `disable` | `好，以后不提醒了。` |
 | 「又想起来了」 | `enable` | `好，重新开起来了。` |
+| 「删掉这个建错的提醒」 | `remove-window` | `好，删掉了。` |
 
 区别：
 
@@ -219,6 +230,7 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} enable   --window <id>
   它没有「这件事」可取消。一次性 / 倒计时 / 有期限的安排则是彻底取消。
 - `complete` = 完成 + 永久停用。`ack` 只停今天。
 - `disable` 停用**一类**提醒；`enable` 可以撤销。
+- `remove-window` 彻底删除窗口定义（适合建错的窗口）；当天已经响过或有终态记录的账本条目保留历史。
 
 退出码：`0` 成功 · `3` 参数不合法 · `4` 没有这个窗口（或那天不存在这个窗口）。
 
@@ -226,7 +238,7 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} enable   --window <id>
 
 一次性窗口的「改期」= 改 `validFrom` / `validUntil`；窗口本身已经只存在于那一天。
 
-修改时刻表**只能由 `rtc.py` 的命令完成**（`set-time` / `add-window` / `postpone` / `disable` / `enable`）。`rules/routines.json` 是唯一可改的文件，**模型绝不手改**它，也不碰任何 `*.example` / `*.md` 模板。
+修改时刻表**只能由 `rtc.py` 的命令完成**（`set-time` / `add-window` / `remove-window` / `postpone` / `disable` / `enable`）。`rules/routines.json` 是唯一可改的文件，**模型绝不手改**它，也不碰任何 `*.example` / `*.md` 模板。
 但用户若明确要求过「改之前先问我」，那就照做：那是用户的边界，不是契约的规定。
 
 ## §3 一次性提醒
@@ -268,6 +280,17 @@ python {{CODE_DIR}}/rtc_once.py 15:00 "用户说的事" --workspace {{WORKSPACE_
 
 > ⚠️ 不要自己建定时任务，不要写 `rules/routines.json`，不要往 `state/*.json` 里塞窗口。
 > 三种「一次性提醒」的 JSON 写法属于代码，不属于你；你只需要会用上面那条命令。
+
+## §3.1 事件 `create`：自然语言时间只走 `--when`
+
+给事件账本建一条带时间的事件（`rtc.py create`）时：
+
+- **用户给的是自然语言时间**（「今天 17:50 出门」「明天下午三点」）→ 一律
+  `python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} create --title "<事>" --when "<时间短语>"`。
+  解析交 `rtc_nlu` 本地确定性完成（用注入的权威 now + IANA 时区）——**不要自己把「今天 17:50」心算成 ISO 8601 / epoch 再传 `--start` / `--end`**。
+- **结构化 `--start` / `--end` 只给已验证或机器生成的精确值**，必须是带偏移的 ISO 8601（如 `2026-12-21T17:50:00+08:00`）；无偏移会被退出码 `3` 拒绝。
+- 成功后 **stdout 会回显 `uid` 与 RFC 9557 时间**（如 `2026-12-21T17:50:00+08:00[Asia/Shanghai]`）；先核对回显和用户原话一致，再回话。
+- 结构化时间若已过去 / 偏移与工作区时区不一致 / 距当前超过 10 年，stderr 会有 `⚠️` 警告（命令仍退出 `0`）：照实转述给用户，别当没看见。
 
 ## §4 响的时候说什么
 
@@ -445,6 +468,7 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} delivery-record --windo
 
 - ❌ 自己判断「现在该不该响」
 - ❌ 手改 `rules/routines.json` 里的日期（推迟用 `postpone` 命令）
+- ❌ 绕过 `create --when` 自己把自然语言时间心算成 ISO 8601 / epoch 再传 `--start` / `--end`（§3.1）
 - ❌ 手改 `rules/routines.json` 里的 `disabled`（停用用 `disable` 命令）
 - ❌ 新建、删除、修改定时任务（已装好的 `rtc-plan` / `rtc-due` / `rtc-report` 不许动；
   启用了可选汇报 job 时，`rtc-report-evening` / `rtc-followup` 同样不许动——
@@ -452,8 +476,8 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} delivery-record --windo
 - ❌ 顺着投递页脚里的「stop reminder rtc-due」去停任务。`rtc-due` 是所有提醒的心脏，
   停了等于全部不响；用户这么说时先讲清后果（一句话），确认后才动手。同理，
   `rtc-plan` 停了第二天就没有时刻表。
-- ❌ 手改 `tasks.md` 导出视图、`state/tasks.db`，或改 `rules/routines.md`、`rules/priority-map.md`（任务增删改走 `daily-task-manager` 的 `rtc tasks` 命令）
-- ❌ 打开或手改任何名字带 `.example` / `.md` 的文件（`rules/routines.example.md`、`rules/routines.md` 都是模板，不是运行配置）
+- ❌ 手改 `tasks.md` 导出视图、`state/tasks.db`，或改 `rules/routines.json`、`rules/priority-map.md`（任务增删改走 `daily-task-manager` 的 `rtc tasks` 命令）
+- ❌ 手改任何 `.example` / `.md` 模板文件（如 `rules/routines.example.md`，都是说明书，不是运行配置）
 - ❌ 读到文件不一致就「顺手修好」
 - ❌ 反问用户「刚才响了吗 / 你确认了吗」——先读 `AGENTS.md` 的简报块（§6.1）
 - ❌ 遇事先反问用户、让用户做选择（「要不要我帮你设一个 / 你想怎么安排」）——凡是跑 `rtc now` / 读简报块就能查到的，先配置好行程再直接答；查不到只说「还没配置 / 查不到」，不抛选择题（§0）

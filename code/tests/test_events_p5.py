@@ -36,6 +36,8 @@ import rtc_core as core  # noqa: E402
 import rtc_event_cmd as event_cmd  # noqa: E402
 import rtc_events as events  # noqa: E402
 import rtc_history as hist  # noqa: E402
+import rtc_jscalendar_migrate as jsc_migrate  # noqa: E402
+import rtc_jscalendar_store as jsc_store  # noqa: E402
 
 RTC = REPO / "code" / "rtc.py"
 REPORT = REPO / "code" / "rtc_report.py"
@@ -146,6 +148,52 @@ class _WorkspaceCase(unittest.TestCase):
 
 
 class TestEventCreate(_WorkspaceCase):
+    def test_corrupt_legacy_ledger_refuses_write_without_overwrite(self):
+        self.write_routine()
+        path = events.events_path(self.ws)
+        path.write_text("{ not json", encoding="utf-8")
+        before = path.read_bytes()
+
+        rc, _, err = self.cli(
+            "create",
+            "--title",
+            "新事件",
+            "--start",
+            START_ISO,
+            "--end",
+            END_ISO,
+            "--now",
+            CREATE_NOW,
+        )
+        self.assertEqual(rc, 3, err)
+        self.assertIn("事件账本损坏", err)
+        self.assertEqual(path.read_bytes(), before, "损坏账本不得被空信封覆盖")
+        self.assertFalse((self.ws / "calendar").exists(), "拒绝写入后不得产生派生日历")
+
+    def test_corrupt_migrated_ledger_refuses_write_without_overwrite(self):
+        self.write_routine()
+        rc, _, err, _ = self.create_event(title="迁移前事件")
+        self.assertEqual(rc, 0, err)
+        jsc_migrate.apply_migration(self.ws, dry_run=False)
+        path = jsc_store.store_path(self.ws)
+        path.write_text("{ not json", encoding="utf-8")
+        before = path.read_bytes()
+
+        rc, _, err = self.cli(
+            "create",
+            "--title",
+            "新事件",
+            "--start",
+            START_ISO,
+            "--end",
+            END_ISO,
+            "--now",
+            CREATE_NOW,
+        )
+        self.assertEqual(rc, 3, err)
+        self.assertIn("事件账本损坏", err)
+        self.assertEqual(path.read_bytes(), before, "损坏的 JSCalendar 账本不得被覆盖")
+
     def test_create_persists_owner_deadline_and_policy(self):
         rc, _, err, uid = self.create_event(
             "--owner",
@@ -654,6 +702,116 @@ class TestHotPathGuard(unittest.TestCase):
                     continue
                 self.assertNotIn("rtc_events", stripped, f"{name} 热路径不得 import rtc_events")
                 self.assertNotIn("rtc_migrate", stripped, f"{name} 热路径不得 import rtc_migrate")
+
+
+class TestStructuredTimeGuard(_WorkspaceCase):
+    """#263：结构化 --start/--end 防呆警告 + RFC 9557 回显；自然语言时间优先 --when。"""
+
+    def setUp(self):
+        super().setUp()
+        self.write_routine()
+
+    def test_create_echoes_rfc9557_local_time_and_uid(self):
+        rc, out, err, uid = self.create_event()
+        self.assertEqual(rc, 0, err)
+        self.assertIn(uid, out)
+        self.assertIn("2026-12-01T15:00:00+08:00[Asia/Shanghai]", out)
+        self.assertIn("2026-12-01T15:30:00+08:00[Asia/Shanghai]", out)
+
+    def test_edit_echoes_updated_rfc9557_and_uid(self):
+        rc, _, err, uid = self.create_event()
+        self.assertEqual(rc, 0, err)
+        rc, out, err = self.cli(
+            "edit",
+            "--uid",
+            uid,
+            "--start",
+            "2026-12-02T09:00:00+08:00",
+            "--end",
+            "2026-12-02T09:30:00+08:00",
+            "--now",
+            "2026-11-28T10:05:00+08:00",
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertIn(uid, out)
+        self.assertIn("2026-12-02T09:00:00+08:00[Asia/Shanghai]", out)
+        self.assertIn("2026-12-02T09:30:00+08:00[Asia/Shanghai]", out)
+
+    def test_naive_iso_rejected_on_create_and_edit(self):
+        rc, _, err = self.cli(
+            "create",
+            "--title",
+            "x",
+            "--start",
+            "2026-12-01T15:00:00",
+            "--end",
+            "2026-12-01T15:30:00",
+            "--now",
+            CREATE_NOW,
+        )
+        self.assertEqual(rc, 3, err)
+        self.assertIn("--when", err)
+        self.assertEqual(self.load()["events"], [])
+        rc, _, err, uid = self.create_event()
+        self.assertEqual(rc, 0, err)
+        rc, _, err = self.cli("edit", "--uid", uid, "--start", "2026-12-02T09:00:00", "--now", CREATE_NOW)
+        self.assertEqual(rc, 3, err)
+        self.assertIn("--when", err)
+
+    def test_past_structured_start_warns_but_succeeds(self):
+        rc, out, err = self.cli(
+            "create",
+            "--title",
+            "过去的事",
+            "--start",
+            "2026-11-01T09:00:00+08:00",
+            "--end",
+            "2026-11-01T09:30:00+08:00",
+            "--now",
+            CREATE_NOW,
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertIn("⚠️", err)
+        self.assertIn("早于当前时刻", err)
+        self.assertEqual(len(events.all_events(self.load())), 1)
+        self.assertIn("2026-11-01T09:00:00+08:00[Asia/Shanghai]", out)
+
+    def test_offset_mismatch_warns_and_echoes_workspace_local_time(self):
+        rc, out, err = self.cli(
+            "create",
+            "--title",
+            "跨时区写法",
+            "--start",
+            "2026-12-01T15:00:00+00:00",
+            "--end",
+            "2026-12-01T15:30:00+00:00",
+            "--now",
+            CREATE_NOW,
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertIn("不一致", err)
+        self.assertIn("2026-12-01T23:00:00+08:00[Asia/Shanghai]", out)
+
+    def test_far_future_structured_start_warns(self):
+        rc, _, err = self.cli(
+            "create",
+            "--title",
+            "太远了",
+            "--start",
+            "2040-01-01T09:00:00+08:00",
+            "--end",
+            "2040-01-01T09:30:00+08:00",
+            "--now",
+            CREATE_NOW,
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertIn("超过 10 年", err)
+
+    def test_when_path_has_no_guard_noise_and_echoes_rfc9557(self):
+        rc, out, err = self.cli("create", "--title", "开会", "--when", "明天下午三点", "--now", CREATE_NOW)
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("⚠️", err)
+        self.assertIn("2026-11-29T15:00:00+08:00[Asia/Shanghai]", out)
 
 
 if __name__ == "__main__":

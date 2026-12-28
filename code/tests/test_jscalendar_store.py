@@ -71,8 +71,63 @@ class StoreRoundtripCase(unittest.TestCase):
         path.write_text("{not json", encoding="utf-8")
         self.assertEqual(store.all_events(store.load_store(self.ws)), [])
 
+    def test_strict_store_load_rejects_corrupt_and_bad_event(self) -> None:
+        path = store.store_path(self.ws)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{not json", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            store.load_store(self.ws, strict=True)
+
+        env = store.empty_envelope()
+        env["events"] = [{"uid": UID}]
+        path.write_text(json.dumps(env, ensure_ascii=False), encoding="utf-8")
+        with self.assertRaises(ValueError):
+            store.load_store(self.ws, strict=True)
+
+    def test_strict_events_load_rejects_corrupt_legacy_file(self) -> None:
+        path = ev.events_path(self.ws)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{not json", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            ev.load_events(self.ws, strict=True)
+        self.assertEqual(ev.all_events(ev.load_events(self.ws)), [])
+
+    def test_empty_unknown_list_is_normalized_to_null(self) -> None:
+        # #243：旧 ICS 往返留下的 x-rtc:unknown: [] 违反 event.schema（object|null）。
+        env = store.empty_envelope()
+        jsc_event = store.legacy_to_jsc(_legacy_event(), time_zone="Asia/Shanghai")
+        jsc_event["x-rtc:unknown"] = []
+        store.upsert_event(env, jsc_event)
+        store.save_store(self.ws, env)
+        loaded = store.load_store(self.ws)
+        ev = store.get_event(loaded, UID)
+        self.assertIsNotNone(ev)
+        self.assertIsNone(ev["x-rtc:unknown"])
+
 
 class BridgeRoundtripCase(unittest.TestCase):
+    def test_native_recurrence_preserves_limits_and_cancellation(self) -> None:
+        rule = {"frequency": "weekly", "interval": 1, "byDay": ["MO"], "count": 3}
+        native = {
+            "uid": UID,
+            "start": "2028-01-03T09:00:00",
+            "timeZone": "Etc/UTC",
+            "status": "cancelled",
+            "recurrenceRules": [rule],
+        }
+        back = store.jsc_to_legacy(native)
+        self.assertEqual(back["kind"], "recurring")
+        self.assertEqual(back["rrule"], "FREQ=WEEKLY;COUNT=3;BYDAY=MO")
+        self.assertEqual(back["status"], "cancelled")
+        for extra in (
+            {"recurrenceRules": [rule, rule]},
+            {"recurrenceRules": [dict(rule, bySetPosition=[1])]},
+            {"recurrenceRules": [{"frequency": "weekly", "until": "bad"}]},
+            {"recurrenceOverrides": {"2028-01-10T09:00:00": {"excluded": True}}},
+        ):
+            with self.subTest(extra=extra):
+                self.assertIsNone(store.jsc_to_legacy({**native, **extra})["rrule"])
+
     def test_legacy_to_jsc_to_legacy_preserves_fields(self) -> None:
         legacy = _legacy_event()
         jsc_event = store.legacy_to_jsc(legacy, time_zone="Asia/Shanghai")
@@ -188,6 +243,27 @@ class MigrationCase(unittest.TestCase):
         catalog = store.load_catalog(self.ws)
         self.assertEqual(len(catalog), 1)
         self.assertEqual(catalog[0]["uid"], UID)
+
+    def test_rerun_preserves_post_migration_edits_and_new_events(self) -> None:
+        migrate.apply_migration(self.ws, dry_run=False)
+
+        env = store.load_store(self.ws)
+        edited = store.get_event(env, UID)
+        assert edited is not None
+        edited["title"] = "迁移后新标题"
+        new_uid = "550e8400-e29b-41d4-a716-446655440001@rtc-kit"
+        store.upsert_event(
+            env,
+            store.legacy_to_jsc(_legacy_event(uid=new_uid, summary="迁移后新增"), time_zone="Asia/Shanghai"),
+        )
+        store.save_store(self.ws, env)
+
+        self.assertEqual(migrate.plan_migration(self.ws)["legacyEvents"], 2)
+        migrate.apply_migration(self.ws, dry_run=False)
+        catalog = {e["uid"]: e for e in store.load_catalog(self.ws)}
+        self.assertEqual(set(catalog), {UID, new_uid})
+        self.assertEqual(catalog[UID]["title"], "迁移后新标题")
+        self.assertEqual(catalog[new_uid]["title"], "迁移后新增")
 
     def test_after_migration_legacy_file_is_not_read(self) -> None:
         migrate.apply_migration(self.ws, dry_run=False)

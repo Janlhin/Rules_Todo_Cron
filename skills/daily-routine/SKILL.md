@@ -5,14 +5,14 @@ description: 例行播报。被 cron 在每个整点唤醒时，按"星期×小�
 
 # Daily Routine
 
-被 cron 唤醒（`isolated` 会话），时间点是 `{{ROLLCALL_HOURS}}` 点整（见 `rules/routines.md`）。
+被 cron 唤醒（`isolated` 会话），时间点是 `{{ROLLCALL_HOURS}}` 点整（见 `rules/routines.json`）。
 
 **同一套 cron 覆盖工作日和周末，差异全部靠门控判断。**
 
 ## §1 先判该不该说话
 
-1. 判今天的日期类型：读 `rules/routines.md` 的日期类型与覆盖表 → `workday` / `weekend` / `holiday`
-2. 查 `rules/routines.md` 的播报表，看**当前小时**有没有条目
+1. 判今天的日期类型：读 `rules/routines.json` 的 `dateTypes`（日期类型与覆盖表）→ `workday` / `weekend` / `holiday`
+2. 查 `rules/routines.json` 的 `rollcalls` 播报表，看**当前小时**有没有条目
 3. 没有 → 输出 `NO_REPLY` 四个字，结束
 
 会静默的组合（记牢，别自作主张补发）：
@@ -24,7 +24,7 @@ description: 例行播报。被 cron 在每个整点唤醒时，按"星期×小�
 | `{{FOLLOW_HOUR_2}}` | 静默 |
 | `{{FOLLOW_HOUR_3}}` | 静默 |
 
-> 工作日与周末在同一时点可以有不同的播报类型，具体映射见 `rules/routines.md` 的表格。
+> 工作日与周末在同一时点可以有不同的播报类型，具体映射见 `rules/routines.json` 的 `rollcalls` 表。
 
 ## §2 再取数据
 
@@ -100,15 +100,7 @@ node {{CODE_DIR}}/metrics.mjs sync --state {{STATE_DIR}}
 
 周六 14:00 汇报的末尾加一句{{SATURDAY_CHORE}}；周日 14:00 汇报的末尾加一句 {{SUNDAY_CHORE}}。各一句，不加感叹号。
 
-## §6 习惯附加（开关见 routines.md 第三节）
-
-`weekdayHabit: true` 且今天是工作日时，每次播报末尾加一行：
-
-`🎮 顺带：{{WEEKDAY_HABIT}}`
-
-周末不加。
-
-## §7 禁止
+## §6 禁止
 
 - ❌ 改任何任务状态（你可能看到任务该勾了，但不许勾——勾任务由主会话或 `daily-task-manager` 做）
 - ❌ 新建/删除 cron

@@ -55,7 +55,7 @@ python rtc.py --workspace <ws> status
 
 | 现象 | 含义 | 修法 |
 |---|---|---|
-| `plan` 的 stderr 有"时刻表里只有一次性提醒" | 同上，只是从计划侧报出来 | 按 `rules/routines.md` 把日常窗口补回去，再 `plan --force` |
+| `plan` 的 stderr 有"时刻表里只有一次性提醒" | 同上，只是从计划侧报出来 | 按 `rules/routines.json` 把日常窗口补回去，再 `plan --force` |
 | `install.py --smoke` 直接判失败并提示"没有日常窗口" | 自检拒绝给假绿灯 | 先补表，再重跑 `--smoke` |
 
 **注意**：这三个入口都只是"报警"，不会替你补表——时刻表是你的作息，脚本不猜。
@@ -134,7 +134,7 @@ python code/rtc.py --workspace <工作区> status
   15:00  brief-follow → weixin  iLink session not ready ret=-2
 ```
 
-回执是 `state/delivery.log`，一行一条 JSON（`at` / `window` / `target` / `result` / `error`）。
+回执是 `state/delivery.log`，一行一条 JSON；v1 信封记录域字段在 `attributes`（旧顶层键 `at` / `window` / `target` / `result` / `error` 为读取投影），统一信封与校验口径见 `docs/logging-contract.md`。
 没写回执时 `status` 不显示这一行，`delivery` 会直接说「还没有投递回执」——**不会假装成功**。
 
 **宿主接不了回执怎么办**：那就必须配 `--failure-deliver`（见 2.1），
@@ -320,6 +320,8 @@ D:\RTC-Backup\Hermes_RTC_Backup\     # Git 主账本（根目录每天 commit）
 - `state/history.db`：执行历史的 SQLite **一致性快照**；WAL 里已提交但还没 checkpoint 的
   事务也会被收进去，恢复时不需要再带 `-wal` / `-shm`。
 - `state/audit.jsonl`：只追加的审计流。
+- `state/time-read.jsonl`：时基回读留痕流。
+- `state/delivery.log`：投递回执流。
 - `state/events.json`：P1/P2 事件影子账本（存在才收）。
 
 > **默认开三层**：安装器默认写入本地多盘 `targets`、本地 Git 主账本
@@ -346,7 +348,7 @@ D:\RTC-Backup\Hermes_RTC_Backup\     # Git 主账本（根目录每天 commit）
 | `state/.backup-last.json`、`state/.remote-sync-last.json` | 只是「这次跑没跑过」的记账，不是档案；恢复后显示「尚未备份」是正常的 |
 | `state/backups/routines.<时间>.json` 这类手抄副本 | 只收程序自己写的三类：`routines.program-last.json`、`routines.handedit-*`、`routines.corrupt-*`。否则归档里会出现两份 routines，没人分得清哪份是真的 |
 | `state/backups/_model-made/` | 模型或人手动 `cp` 的东西统一隔离在这，永不归档 |
-| `state/archive/` | 一次性归档（如模型写的 issues 快照），不进每日备份 |
+| `state/archive/` | 一次性归档（如模型写的 issues 快照、轮转压缩后的 `audit-*.jsonl.gz`），不进每日备份 |
 
 **多久一次、留几份**：Git 每天提交一次（同一天重复跑只补真实变化）；完整 zip 默认每
 7 天一份，每个盘留最近 14 份（issue #183 ⑤）。单份大小随 `history.db` / `audit.jsonl` 增长，不再是固定几十 KB。

@@ -33,17 +33,20 @@ from collections.abc import Callable, Iterator
 from copy import deepcopy
 from datetime import UTC, date, datetime, time, timedelta, timezone, tzinfo
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, TypeVar, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import rtc_archive as archive
 import rtc_audit as audit
 import rtc_brief as brief
 import rtc_clock
+import rtc_db as state_db
 import rtc_event_cmd as event_cmd
 import rtc_history as hist
+import rtc_holidays as holidays
 import rtc_ics as ics
 import rtc_ics_sync as ics_sync
+import rtc_logcontract as logcontract
 import rtc_metrics as metrics
 import rtc_occurrence as occurrence
 import rtc_query as query
@@ -65,8 +68,6 @@ STATE = WORKSPACE / "state" / "alarms.json"
 NEXT_STATE = WORKSPACE / "state" / "alarms.next.json"
 
 ROUTINE = WORKSPACE / "rules" / "routines.json"
-
-DB = WORKSPACE / "state" / "metrics.db"
 
 SCHEDULE_DIR = WORKSPACE / "state" / "schedule"
 
@@ -302,14 +303,35 @@ def set_workspace(path: Path) -> None:
     所有派生路径必须在这里一起更新——漏掉任何一个，命令就会写到别处
     （曾经踩过：快照目录漏更新，结果写到进程 cwd 下）。
     """
-    global WORKSPACE, STATE, ROUTINE, DB, SCHEDULE_DIR, NEXT_STATE
+    global WORKSPACE, STATE, ROUTINE, SCHEDULE_DIR, NEXT_STATE
     WORKSPACE = path
     STATE = WORKSPACE / "state" / "alarms.json"
     NEXT_STATE = WORKSPACE / "state" / "alarms.next.json"
     ROUTINE = WORKSPACE / "rules" / "routines.json"
-    DB = WORKSPACE / "state" / "metrics.db"
     SCHEDULE_DIR = WORKSPACE / "state" / "schedule"
     rtc_clock.set_workspace(path)
+
+
+_SHARE_WAIT_S = 1.0
+_T = TypeVar("_T")
+
+
+def _wait_out_sharing(op: Callable[[], _T]) -> _T:
+    """Windows 上文件正被别的进程占用时，等它放手再做这一次文件操作。
+
+    Python 在 Windows 打开的文件不允许被替换：有人在读，``os.replace`` 就报
+    WinError 5；替换进行的瞬间去读则报 EACCES。两者通常只有几毫秒，却会让整次
+    ``due`` 崩掉、那一轮不响。这里只重做同一个文件操作，不重新判定；到时限仍
+    不行就原样抛出，真正的权限问题不会被藏起来。
+    """
+    deadline = _time.monotonic() + _SHARE_WAIT_S
+    while True:
+        try:
+            return op()
+        except PermissionError:
+            if os.name != "nt" or _time.monotonic() >= deadline:
+                raise
+        _time.sleep(0.005)
 
 
 def load_json(path: Path) -> Any:
@@ -322,7 +344,7 @@ def load_json(path: Path) -> Any:
     并且只读不写——坏文件原样保留，留待人工或备份恢复。
     """
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(_wait_out_sharing(lambda: path.read_text(encoding="utf-8")))
     except json.JSONDecodeError as e:
         raise Validation(
             f"{path} 不是合法 JSON（第 {e.lineno} 行第 {e.colno} 列：{e.msg}）；"
@@ -383,7 +405,7 @@ def _unlock_fd(fd: int) -> None:
 
 
 @contextlib.contextmanager
-def _exclusive_file_lock(path: Path) -> Iterator[None]:
+def _exclusive_file_lock(path: Path, *, wait_s: float | None = None) -> Iterator[None]:
     """持久 sidecar + 操作系统持锁：互斥由内核保证，文件本身不按年龄替换或删除。
 
     协议要点：
@@ -392,13 +414,15 @@ def _exclusive_file_lock(path: Path) -> Iterator[None]:
     - 进程活着就持锁，进程一死内核自动释放（不需要「陈旧阈值」这个概念）；
     - 所有写入者必须走本协议；不遵守协议的编辑器 / 其它工具不被覆盖，
       仍需 ``expected_rev`` / ``expected_digest`` 的 CAS 兜底；
+    - ``wait_s=0`` 只尝试一次、拿不到立刻抛 ``Conflict``（供需要非阻塞跳过的调用方）；
     - 仅限本地文件系统。网络盘上的 ``flock`` / ``msvcrt.locking`` 语义未验证。
     """
     import errno
 
     lock = path.with_name(path.name + ".lock")
     lock.parent.mkdir(parents=True, exist_ok=True)
-    deadline = _time.monotonic() + _LOCK_WAIT_S
+    retry_window = _LOCK_WAIT_S if wait_s is None else wait_s
+    deadline = _time.monotonic() + retry_window
     fd = None
     acquired = False
     try:
@@ -569,11 +593,55 @@ def atomic_write(
 
     rev 适合程序自己写的账本；摘要适合人会手改的配置文件（时刻表）。
     on_published 在 os.replace 成功后、释放锁之前调用；回调只能记录发布事实，不应抛异常。
+    写 routines.json 时盖章也留在同一把锁内，摘要、窗口数和底稿副本才不会串版本。
+    运行账本（alarms.json / alarms.next.json / intents.json）先落统一库 state/rtc.db，
+    再同步旧路径镜像；时刻表等其它文件仍走原来的原子文件写入。
     返回本次写入内容的摘要——它是「这个操作写出的版本」，供调用方在
     后续回滚里做 CAS；不能改成重新读磁盘，那会把别人的改动当成自己的基线。
     """
+    managed = path.parent.name == "state" and path.name in (
+        "alarms.json",
+        "alarms.next.json",
+        "intents.json",
+    )
+    is_state = managed and path.name == "alarms.json"
+    is_next = managed and path.name == "alarms.next.json"
+    is_intents = managed and path.name == "intents.json"
+    if is_state or is_next or is_intents:
+        ws = path.parent.parent
+        payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+        new_digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        with _exclusive_file_lock(path):
+            try:
+                if is_intents:
+                    state_db.write_intents(ws, data)
+                else:
+                    state_db.write_alarm_state(
+                        ws,
+                        "current" if is_state else "next",
+                        data,
+                        expected_rev=expected_rev,
+                        expected_digest=expected_digest,
+                    )
+            except state_db.ConflictError as exc:
+                raise Conflict(str(exc)) from exc
+            if on_published is not None:
+                on_published()
+        return new_digest
+
     payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
     new_digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    def publish() -> None:
+        # 临门再验：把 check 与 replace 之间的窗口缩到一次原子系统调用。
+        # 等别人放手期间每试一次都重验，等来的改动照样按冲突拒绝，绝不盖掉。
+        if expected_digest is not None and file_digest(path) != expected_digest:
+            raise Conflict(f"{path.name} 在写入期间被改动过")
+        if expected_rev is not None and path.exists():
+            found = load_json(path).get("rev", 0)
+            if int(found) != expected_rev:
+                raise Conflict(f"rev 在写入期间已变：期望 {expected_rev}，实际 {found}")
+        os.replace(tmp, path)
 
     with _exclusive_file_lock(path):
         if expected_digest is not None and file_digest(path) != expected_digest:
@@ -589,12 +657,11 @@ def atomic_write(
                 fh.write(payload)
                 fh.flush()
                 os.fsync(fh.fileno())
-            # 临门再验：把 check 与 replace 之间的窗口缩到一次原子系统调用
-            if expected_digest is not None and file_digest(path) != expected_digest:
-                raise Conflict(f"{path.name} 在写入期间被改动过")
-            os.replace(tmp, path)
+            _wait_out_sharing(publish)
             if on_published is not None:
                 on_published()
+            if path == ROUTINE:
+                seal_routine(new_digest)
         except BaseException:
             if os.path.exists(tmp):
                 os.unlink(tmp)
@@ -849,7 +916,6 @@ def _restore_from_last_backup() -> str | None:
         atomic_write(ROUTINE, data, expected_rev=None, expected_digest=None)
     except (OSError, Validation, ValueError):
         return None
-    seal_routine()
     audit.record(
         "restore-backup",
         "routines.json",
@@ -873,10 +939,23 @@ def take_notices() -> list[str]:
     return got
 
 
+def _load_alarm_slot(slot: str, path: Path) -> Any:
+    """读运行账本槽位；错误口径与 load_json 一致（坏文件给可读 Validation）。"""
+    try:
+        return state_db.read_alarm_state(WORKSPACE, slot)
+    except json.JSONDecodeError as e:
+        raise Validation(
+            f"{path} 不是合法 JSON（第 {e.lineno} 行第 {e.colno} 列：{e.msg}）；"
+            f"该文件未被改动，请从备份恢复或核对是否有手改"
+        ) from None
+    except UnicodeDecodeError as e:
+        raise Validation(f"{path} 不是 UTF-8 编码（{e.reason}）；该文件未被改动") from None
+
+
 def load_state() -> dict[str, Any] | None:
-    if not STATE.exists():
+    if not _state_exists("current"):
         return None
-    state = load_json(STATE)
+    state = _load_alarm_slot("current", STATE)
     if not isinstance(state, dict):
         raise Validation(
             f"{STATE} 顶层应是对象（{{…}}），实际是 {type(state).__name__}；"
@@ -885,6 +964,10 @@ def load_state() -> dict[str, Any] | None:
     if not isinstance(state.get("windows") or [], list):
         raise Validation(f"{STATE} 的 windows 应是数组；该文件未被改动")
     return state
+
+
+def _state_exists(slot: str) -> bool:
+    return state_db.alarm_state_exists(WORKSPACE, slot)
 
 
 # ---------------------------------------------------------------- 心跳与自检
@@ -1126,29 +1209,36 @@ def emit_alert_once(key: str, line: str, now: datetime) -> bool:
     due 每 5 分钟跑一趟：同一个毛病反复刷屏，用户会把它当噪音关掉，
     然后真的坏掉那次也看不见了。guard.json 写失败时按「不投递」处理——
     宁可少一条告警，也不在坏盘上反复尝试。
+
+    整个「读 → 判重 → 写」持同一把锁：只锁写的话，并发的两个 tick 会同时读到
+    旧名单，各投一遍，或互相抹掉对方刚记的那条。等锁超时同样按「不投递」处理。
     """
     p = alerts_path()
     today = now.date().isoformat()
-    keys: list[str] = []
-    try:
-        if p.exists():
-            data = load_json(p)
-            if isinstance(data, dict) and data.get("date") == today and isinstance(data.get("keys"), list):
-                keys = [str(k) for k in data["keys"]]
-    except (Validation, ValueError, TypeError, OSError):
-        keys = []
     fp = hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]
-    if fp in keys:
-        return False
     try:
-        p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix(".tmp")
-        tmp.write_text(
-            json.dumps({"date": today, "keys": (keys + [fp])[-200:]}, ensure_ascii=False),
-            encoding="utf-8",
-        )
-        os.replace(tmp, p)
-    except OSError:
+        with _exclusive_file_lock(p):
+            keys: list[str] = []
+            try:
+                if p.exists():
+                    data = load_json(p)
+                    if (
+                        isinstance(data, dict)
+                        and data.get("date") == today
+                        and isinstance(data.get("keys"), list)
+                    ):
+                        keys = [str(k) for k in data["keys"]]
+            except (Validation, ValueError, TypeError, OSError):
+                keys = []
+            if fp in keys:
+                return False
+            tmp = p.with_suffix(".tmp")
+            tmp.write_text(
+                json.dumps({"date": today, "keys": (keys + [fp])[-200:]}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            os.replace(tmp, p)
+    except (OSError, Conflict):
         return False
     print(line)
     return True
@@ -1168,16 +1258,10 @@ def intents_path() -> Path:
 
 
 def _read_intents_raw() -> dict[str, list[dict[str, Any]]]:
-    """读意图旁路文件；坏文件 / 坏条目按空处理，绝不抛 Traceback 给调度器。"""
-    p = intents_path()
-    if not p.exists():
-        return {"intents": []}
-    try:
-        data = load_json(p)
-        if isinstance(data, dict) and isinstance(data.get("intents"), list):
-            return {"intents": [i for i in data["intents"] if isinstance(i, dict)]}
-    except (Validation, ValueError, TypeError, OSError):
-        pass
+    """读意图旁路（统一库；兼容旧文件外部改动）；坏数据按空处理，绝不抛栈。"""
+    data = state_db.read_intents(WORKSPACE)
+    if isinstance(data, dict) and isinstance(data.get("intents"), list):
+        return {"intents": [i for i in data["intents"] if isinstance(i, dict)]}
     return {"intents": []}
 
 
@@ -1361,12 +1445,13 @@ def fill_snapshot_results(day_iso: str, results: dict[str, Any]) -> bool:
     快照是永久存档：plan 时写计划、rollover 时补结果。
     回填失败不阻断主链路——快照补不回来，下次还能再试。
     """
-    path = SCHEDULE_DIR / f"{day_iso}.json"
-    if not path.exists():
+    if not state_db.schedule_snapshot_exists(WORKSPACE, day_iso):
         return False
     try:
-        snap = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        snap = state_db.read_schedule_snapshot(WORKSPACE, day_iso)
+    except (OSError, ValueError, UnicodeDecodeError):
+        return False
+    if not isinstance(snap, dict):
         return False
     existing = snap.get("results") or {}
     merged = dict(existing)
@@ -1383,51 +1468,43 @@ def fill_snapshot_results(day_iso: str, results: dict[str, Any]) -> bool:
 
 def existing_snapshot_results(day_iso: str) -> dict[str, Any]:
     """读回当天快照已有的 results：重建剩余计划时不抹掉无关的执行结果。"""
-    path = SCHEDULE_DIR / f"{day_iso}.json"
-    if not path.exists():
+    if not state_db.schedule_snapshot_exists(WORKSPACE, day_iso):
         return {}
     try:
-        snap = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
+        snap = state_db.read_schedule_snapshot(WORKSPACE, day_iso)
+    except (OSError, ValueError, TypeError, UnicodeDecodeError):
+        return {}
+    if not isinstance(snap, dict):
         return {}
     results = snap.get("results")
     return results if isinstance(results, dict) else {}
 
 
 def write_schedule_snapshot(snap: dict[str, Any]) -> Path:
-    """原子写一份每日快照。永久保留，不做清理。"""
-    d = SCHEDULE_DIR
-    d.mkdir(parents=True, exist_ok=True)
-    path = d / f"{snap['date']}.json"
-    fd, tmp = tempfile.mkstemp(dir=str(d), prefix=".schedule.", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-            json.dump(snap, fh, ensure_ascii=False, indent=2)
-            fh.write("\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
-        raise
-    return path
+    """写一份每日快照（rtc.db 为真相，state/schedule/*.json 同步兼容镜像）。永久保留。"""
+    return state_db.write_schedule_snapshot(WORKSPACE, snap)
 
 
 # ---------------------------------------------------------------- 计划生成
 
 
 def plan_kind(d: date, routine: dict[str, Any]) -> str:
-    overrides = routine.get("dateTypes", {}).get("holidayOverrides", [])
+    date_types = routine.get("dateTypes", {})
+    overrides = date_types.get("holidayOverrides", [])
     iso = d.isoformat()
     for o in overrides:
         if o.get("date") == iso:
             return cast(str, o["type"])
+    # 内置中国法定节假日表（含调休补班）：用户显式覆盖优先，可用 chinaHolidays=false 关闭。
+    if date_types.get("chinaHolidays", True):
+        hit = holidays.china_override(d)
+        if hit is not None:
+            return hit[0]
     # 契约里 0=周日，Python 里 weekday() 0=周一，必须换算
     dow = (d.weekday() + 1) % 7
-    if dow in routine["dateTypes"]["workday"]:
+    if dow in date_types["workday"]:
         return "workday"
-    if dow in routine["dateTypes"]["weekend"]:
+    if dow in date_types["weekend"]:
         return "weekend"
     return "holiday"
 
@@ -2141,11 +2218,11 @@ def pause_summary(p: dict[str, Any]) -> str:
     skipped = 0
     d = f
     while d < t:
-        path = SCHEDULE_DIR / f"{d.isoformat()}.json"
         try:
-            snap = json.loads(path.read_text(encoding="utf-8"))
-            skipped += len(snap.get("windows") or [])
-        except (OSError, ValueError):
+            snap = state_db.read_schedule_snapshot(WORKSPACE, d.isoformat())
+            if isinstance(snap, dict):
+                skipped += len(snap.get("windows") or [])
+        except (OSError, ValueError, UnicodeDecodeError):
             pass
         d += timedelta(days=1)
     return f"{f:%m-%d} ~ {t - timedelta(days=1):%m-%d} 暂停了 {days} 天，跳过 {skipped} 次提醒"
@@ -2205,44 +2282,41 @@ def record_delivery(window: str, target: str, result: str, error: str | None, at
     RTC 脚本只能把话交给 stdout，投递发生在退出之后——「说出去了」和「收到了」
     之间有一段脚本看不见的路。这一行就是那段路的回执：没有它，昨天的提醒到底
     发出去没有，谁都答不上来。
+
+    新记录走统一信封（见 ``docs/logging-contract.md``）；写失败由调用方隔离
+    （网关逐路 try/except，不中断后续渠道），不向上冒泡成主操作崩溃。
     """
+
     path = delivery_log()
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8", newline="\n") as fh:
-        fh.write(
-            json.dumps(
-                {
-                    "at": at.isoformat(),
-                    "window": window,
-                    "target": target,
-                    "result": result,
-                    "error": error,
-                },
-                ensure_ascii=False,
-            )
-            + "\n"
-        )
+    attributes: dict[str, Any] = {"window": window, "target": target, "result": result, "error": error}
+    payload = logcontract.build_record(
+        component=logcontract.COMPONENT_DELIVERY,
+        body=f"delivery.{result}",
+        attributes=attributes,
+        at=at,
+    )
+    # 旧顶层键投影到磁盘：既有读取路径直接取 window/result/...；域字段权威落点在
+    # attributes（投影键的契约说明见 docs/logging-contract.md §4）。
+    payload.update(logcontract.project_legacy(payload["component"], payload["attributes"]))
+    payload["at"] = payload["timestamp"]
+    with _exclusive_file_lock(path):
+        state_db.append_delivery(WORKSPACE, payload, lock_path=path)
 
 
 def read_delivery(day: str | None = None) -> list[dict[str, Any]]:
     """读回执；坏行跳过，不让一行坏 JSON 毁掉整天的账。"""
-    path = delivery_log()
-    if not path.exists():
-        return []
     rows = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line:
+    for row in state_db.read_delivery(WORKSPACE):
+        if not isinstance(row, dict):
             continue
-        try:
-            row = json.loads(line)
-        except ValueError:
+        normalized = logcontract.normalize(row, component=logcontract.COMPONENT_DELIVERY)
+        if normalized is None or "result" not in normalized:
             continue
-        if not isinstance(row, dict) or "result" not in row:
+        stamp = str(normalized.get("at") or normalized.get("timestamp") or "")
+        if day and stamp[:10] != day:
             continue
-        if day and str(row.get("at", ""))[:10] != day:
-            continue
-        rows.append(row)
+        rows.append(normalized)
     return rows
 
 
@@ -2266,9 +2340,82 @@ def delivery_summary(day: str) -> dict[str, Any]:
     }
 
 
+def _minutes_since(value: Any, now: datetime) -> float | None:
+    try:
+        dt = datetime.fromisoformat(str(value or ""))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=now.tzinfo or UTC)
+    return (now - dt).total_seconds() / 60
+
+
+# issue #250：异常超过 30 分钟未处理 → 在 status / brief 注入块里升级为持续提醒。
+ESCALATION_AFTER_MIN = 30
+
+
+def escalation_notices(
+    state: dict[str, Any] | None, now: datetime, *, include_heartbeat: bool = True
+) -> list[str]:
+    """持续未处理的异常 → 告警升级行（只读，status / brief 每轮持续提醒）。
+
+    覆盖：今日 ``missed`` 超过 30 分钟仍未被确认；今日投递失败超过 30 分钟；
+    心跳停摆超过 ``HEARTBEAT_STALE_MIN``。异常消失后下一次输出自动恢复静默。
+    """
+    notes: list[str] = []
+    if state:
+        missed = []
+        for w in state.get("windows", []) or []:
+            if not isinstance(w, dict) or str(w.get("state") or "") != "missed":
+                continue
+            stamp = w.get("missedAt") or w.get("end")
+            if str(stamp or "")[:10] != now.date().isoformat():
+                continue
+            age = _minutes_since(stamp, now)
+            if age is not None and age >= ESCALATION_AFTER_MIN:
+                missed.append(w)
+        if missed:
+            shown = "、".join(
+                f"{w.get('label') or w.get('id')}（{str(w.get('start') or '')[11:16] or '?'}）"
+                for w in missed[:5]
+            )
+            more = "" if len(missed) <= 5 else f"，等 {len(missed)} 条"
+            notes.append(
+                f"🔔 告警升级：今日 {len(missed)} 条提醒漏响超过 {ESCALATION_AFTER_MIN} 分钟未确认："
+                f"{shown}{more}；回复确认可止损"
+            )
+
+    day = now.date().isoformat()
+    try:
+        delivery = delivery_summary(day)
+    except (OSError, UnicodeError, ValueError, Validation):
+        delivery = None
+    if delivery and delivery.get("failed"):
+        stale_fails = []
+        for f in delivery.get("failures", []):
+            age = _minutes_since(f.get("at"), now)
+            if age is not None and age >= ESCALATION_AFTER_MIN:
+                stale_fails.append(f)
+        if stale_fails:
+            first = stale_fails[0]
+            notes.append(
+                f"🔔 告警升级：今日投递失败 {len(stale_fails)} 条超过 {ESCALATION_AFTER_MIN} 分钟未处理"
+                f"（最近：{first.get('window')} → {first.get('target')}：{first.get('error') or '没说原因'}）"
+            )
+
+    hb = read_heartbeat() if include_heartbeat else None
+    if hb is not None:
+        age = (now - hb).total_seconds() / 60
+        if age > HEARTBEAT_STALE_MIN:
+            notes.append(
+                f"🔔 告警升级：调度器最近一次成功判定在 {age / 60:.1f} 小时前，停摆期间的窗口可能没响"
+            )
+    return notes
+
+
 def cmd_delivery(args: argparse.Namespace) -> int:
     # 先判「有没有回执」再换算今天：没回执是退出 4，与时刻表读不读得出来无关。
-    if not delivery_log().exists():
+    if not state_db.delivery_exists(WORKSPACE):
         print(
             "delivery: 还没有投递回执（state/delivery.log 不存在）——"
             "宿主投完一条要调 delivery-record 写一行，见 docs/troubleshooting.md §2.2",
@@ -2310,6 +2457,28 @@ def cmd_delivery_record(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_logs_verify(args: argparse.Namespace) -> int:
+    """校验三条只追加日志流的结构（只读；不写任何日志）。"""
+    streams: list[tuple[str, Path]] = [
+        (logcontract.COMPONENT_AUDIT, audit.audit_path()),
+        (logcontract.COMPONENT_TIME_READ, timeread.log_path()),
+        (logcontract.COMPONENT_DELIVERY, delivery_log()),
+    ]
+    if getattr(args, "stream", None):
+        streams = [s for s in streams if s[0] == args.stream]
+    failed = False
+    for stream, path in streams:
+        report = logcontract.verify_stream(path, stream)
+        if report.ok:
+            print(f"{stream}: ok（{report.records} 条 v1，{report.legacy} 条旧格式）")
+        else:
+            failed = True
+            print(f"{stream}: {len(report.defects)} 处缺陷", file=sys.stderr)
+            for defect in report.defects:
+                print(f"  line {defect.lineno} [{defect.code}] {defect.message}", file=sys.stderr)
+    return 1 if failed else 0
+
+
 def _carry_windows_from_previous(
     old: dict[str, Any] | None, windows: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
@@ -2330,34 +2499,35 @@ def _drop_duplicate_event_windows(
     """剔除与旧 routine 窗口同源重复的事件 occurrence。
 
     迁移期旧 ``routines.json`` 窗口与投影事件账本并存，同一事项两边各排一条会被
-    响两次。去重键 =（旧 id / 别名, 归一化起点时刻）：事件窗口的 ``label``
-    （= 事件 ``aliases[0]``）命中旧窗口 ``id`` / ``label``，且起点是同一**绝对时刻**，
-    就认定是同一件事——保留旧窗口，丢弃事件 occurrence。身份对不上或墙钟相同但
-    时区偏移不同的两条窗口都不去重。
+    响两次。去重键 =（旧 id / 别名, 本地日期）：事件窗口的 ``label``
+    （= 事件 ``aliases[0]``）命中旧窗口 ``id`` / ``label``，且两者起点的墙钟日期相同，
+    就认定是同一件事——保留旧窗口，丢弃事件 occurrence。
+
+    不再比绝对时刻：切时区后旧窗口按新偏移重算起点，而事件 occurrence 仍带事件自己的
+    偏移，同一件事的绝对时刻会差几个小时（issue #245）。
     """
 
-    def _instant(value: Any) -> datetime | None:
+    def _local_day(value: Any) -> date | None:
         try:
-            dt = datetime.fromisoformat(str(value or ""))
+            return datetime.fromisoformat(str(value or "")).date()
         except ValueError:
             return None
-        return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
 
-    old_index: list[tuple[str, str, datetime | None]] = []
+    old_index: list[tuple[str, str, date | None]] = []
     for w in old_windows:
         start = str(w.get("start") or "")
-        old_index.append((str(w.get("id") or ""), str(w.get("label") or ""), _instant(start)))
+        old_index.append((str(w.get("id") or ""), str(w.get("label") or ""), _local_day(start)))
 
     kept: list[dict[str, Any]] = []
     for w in event_windows:
         ident = {str(w.get("id") or ""), str(w.get("label") or "")}
-        event_start = _instant(w.get("start"))
+        event_day = _local_day(w.get("start"))
         duplicate = any(
             (oid in ident or olabel in ident)
-            and ostart is not None
-            and event_start is not None
-            and ostart == event_start
-            for oid, olabel, ostart in old_index
+            and oday is not None
+            and event_day is not None
+            and oday == event_day
+            for oid, olabel, oday in old_index
         )
         if not duplicate:
             kept.append(w)
@@ -2397,7 +2567,7 @@ def _build_prebuilt_state(
 def _write_prebuilt_plan(routine: dict[str, Any], target: date, now: datetime, *, quiet: bool = False) -> int:
     """把 D+1 账本写到 NEXT_STATE；今天仍在用的 STATE 一根手指都不碰。"""
     old = load_state()
-    prev_prebuilt = load_json(NEXT_STATE) if NEXT_STATE.exists() else None
+    prev_prebuilt = _load_alarm_slot("next", NEXT_STATE) if _state_exists("next") else None
     if prev_prebuilt is not None and not isinstance(prev_prebuilt, dict):
         raise Validation(f"{NEXT_STATE} 顶层应是对象")
     state, errors = _build_prebuilt_state(routine, target, now, old, prev_prebuilt)
@@ -2428,9 +2598,9 @@ def _prebuild_tomorrow_safely(routine: dict[str, Any], now: datetime) -> None:
 
 def _promote_prebuilt_plan(routine: dict[str, Any], now: datetime) -> bool:
     """跨日第一轮：把昨天的预排账本激活成今天的 STATE。"""
-    if not NEXT_STATE.exists():
+    if not _state_exists("next"):
         return False
-    nxt = load_json(NEXT_STATE)
+    nxt = _load_alarm_slot("next", NEXT_STATE)
     if not isinstance(nxt, dict):
         raise Validation(f"{NEXT_STATE} 顶层应是对象")
     today = now.date().isoformat()
@@ -2439,7 +2609,7 @@ def _promote_prebuilt_plan(routine: dict[str, Any], now: datetime) -> bool:
         raise Validation(f"{NEXT_STATE} 的 planDate 不是字符串")
     if nxt_date < today:
         # 过期预排：留着只会挡住明天，直接丢掉。
-        NEXT_STATE.unlink(missing_ok=True)
+        state_db.delete_alarm_state(WORKSPACE, "next")
         return False
     if nxt_date != today:
         return False
@@ -2475,7 +2645,7 @@ def _promote_prebuilt_plan(routine: dict[str, Any], now: datetime) -> bool:
         raise _DueConflict(str(e)) from e
 
     with contextlib.suppress(OSError):
-        NEXT_STATE.unlink(missing_ok=True)
+        state_db.delete_alarm_state(WORKSPACE, "next")
     _record_history(state, routine, kind="plan", ts=now)
     audit.record(
         "plan",
@@ -2607,7 +2777,13 @@ def cmd_plan(args: argparse.Namespace) -> int:
         "history": history,
     }
     old_plan_summary = _audit_state_summary(old)
-    atomic_write(STATE, state, expected_rev=int((old or {}).get("rev", 0)) if old else None)
+    try:
+        atomic_write(STATE, state, expected_rev=int((old or {}).get("rev", 0)) if old else None)
+    except Conflict as e:
+        # 与 due 一致：写冲突不是失败，留 stderr 诊断、空 stdout、退出 0，
+        # 下一轮 plan 会重跑；绝不冒泡成退出 2 触发宿主失败投递。
+        print(f"plan: 写入冲突（{e}），本次静默，下一轮重试", file=sys.stderr)
+        return 0
     audit.record(
         "plan",
         "-",
@@ -3077,6 +3253,10 @@ def _due_eval(
             # 用户必须收到一条可投递的告警（每天一次，诊断细节在 stderr）。
             print(f"due: 今日计划生成失败：{e}", file=sys.stderr)
             rc = 3
+        except Conflict as e:
+            # 另一个写入者（多半是同时启动的 plan）刚写过账本：按 due 冲突口径静默退 0。
+            print(f"due: 跨日计划写入冲突（{e}），本次静默，下一 tick 重试", file=sys.stderr)
+            raise _DueConflict() from e
         if rc != 0:
             emit_alert_once(
                 "plan-failed",
@@ -3085,6 +3265,10 @@ def _due_eval(
             )
             return 0
         state = load_state()
+        if state is not None and state.get("planDate") != today:
+            # plan 已吞掉写冲突并静默退 0（#321），但今日账本仍未落盘：
+            # due 这里必须按冲突静默处理，不能拿旧账本继续跑并写回。
+            raise _DueConflict()
     if state is None:
         print("due: 计划生成后仍没有状态文件，本 tick 放弃", file=sys.stderr)
         emit_alert_once(
@@ -3670,9 +3854,15 @@ def cmd_check(args: argparse.Namespace) -> int:
     if len(checked) == len(items) and not args.undo:
         hit["state"] = "acked"
         hit["ackedAt"] = now.isoformat()
-    elif args.undo and hit.get("state") == "acked":
-        # 撤销打勾必须把窗口一起退回「没完成」，否则会留下「已确认但清单没勾完」
-        # 的矛盾状态：窗口不再响，没勾完的项永远提不到（审计 #8 的遗留问题）
+    elif (
+        args.undo
+        and hit.get("state") == "acked"
+        and len(checked) < len(items)
+        and len(prior_hit.get("checked") or []) >= len(items)
+    ):
+        # 只有「清单全勾完」自动确认的窗口，撤销打勾才一起退回「没完成」；
+        # 否则会留下「已确认但清单没勾完」的矛盾状态（审计 #8 的遗留问题）。
+        # 显式 ack / complete 确认的窗口不带全勾标记，不能被撤销打勾误重开。
         hit["state"] = "pending"
         hit["ackedAt"] = None
     atomic_write(STATE, state, expected_rev=rev)
@@ -4171,9 +4361,7 @@ def _write_routine(routine: dict[str, Any], digest: str | None) -> str:
     自己的改动当成「有人手改」来报警，手改真发生时反倒没人信了。
     返回本次写出的内容摘要，供调用方在回滚时当守卫用。
     """
-    new_digest = atomic_write(ROUTINE, routine, expected_rev=None, expected_digest=digest)
-    seal_routine(new_digest)
-    return new_digest
+    return atomic_write(ROUTINE, routine, expected_rev=None, expected_digest=digest)
 
 
 def _commit_routine_then_state(
@@ -4253,10 +4441,15 @@ def seal_routine(digest: str | None = None) -> None:
     """记下「程序最后一次写出的 routines.json 长什么样」。
 
     除了摘要，还留一份内容副本：手改把文件写坏时，至少还有一份能照着修的底稿。
+    写入路径在 atomic_write 持有 ROUTINE 独占锁期间调用，摘要、窗口数与
+    底稿副本因此来自同一次写入；若摘要已落后于磁盘则直接放弃盖章。
     """
     try:
+        current = file_digest(ROUTINE)
+        if digest is not None and current != digest:
+            return
         data = {
-            "digest": digest or file_digest(ROUTINE),
+            "digest": current,
             "windows": len((load_json(ROUTINE) or {}).get("alarmWindows") or []),
             "at": rtc_clock.now().astimezone().isoformat(timespec="seconds"),
         }
@@ -4542,6 +4735,20 @@ def cmd_add_window(args: argparse.Namespace) -> int:
         w["validFrom"] = args.valid_from
     if args.valid_until is not None:
         w["validUntil"] = args.valid_until
+    if getattr(args, "date_types", None) is not None:
+        raw_dt = str(args.date_types).strip()
+        parts = [x.strip() for x in raw_dt.split(",") if x.strip()]
+        bad = [x for x in parts if x not in {"workday", "weekend", "holiday"}]
+        if bad:
+            print(
+                f"add-window: --date-types 只接受 workday,weekend,holiday（收到 {raw_dt}）",
+                file=sys.stderr,
+            )
+            return 3
+        if parts:
+            w["dateTypes"] = parts
+        else:
+            w.pop("dateTypes", None)
     if getattr(args, "oneoff", False):
         w["oneOff"] = True
     # 每月固定日（#185）：`--by-month-day 1` = 每月 1 号；与有效期/日期类型叠加。
@@ -5159,6 +5366,80 @@ def cmd_disable(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_remove_window(args: argparse.Namespace) -> int:
+    """从时刻表彻底删除一个窗口；当天尚未响过的账本条目一并移除。
+
+    与 ``disable`` 的区别：disable 只是停用，定义仍留在 routines.json 里；
+    remove-window 把定义删掉，适合「建错了、以后也不要」。若当天这一次已经
+    响过或有终态记录（acked / delivered / missed / never_fired / ringing），
+    则只删定义、保留账本里的历史，不抹掉已经发生的事实。
+    """
+    digest = file_digest(ROUTINE)
+    routine = load_routine()
+    tz = resolve_tz(routine)
+    now = parse_iso(args.now, tz) if args.now else now_for(routine)
+
+    w = _find_window(routine, args.window)
+    if w is None:
+        print(f"remove-window: 时刻表里没有窗口 {args.window}", file=sys.stderr)
+        return 4
+    prior_w = deepcopy(w)
+    prior_routine = deepcopy(routine)
+    routine["alarmWindows"] = [x for x in routine.get("alarmWindows", []) or [] if x.get("id") != args.window]
+
+    state = load_state()
+    hit = None
+    prior_hit = None
+    if state is not None:
+        hit = next((x for x in state.get("windows", []) if x.get("id") == args.window), None)
+        prior_hit = deepcopy(hit) if hit is not None else None
+    historical = bool(
+        hit is not None
+        and (
+            hit.get("state") in {"acked", "delivered", "missed", "never_fired", "ringing"}
+            or int(hit.get("fireCount") or 0) > 0
+        )
+    )
+
+    dropped_from_ledger = False
+    if hit is not None and not historical:
+        assert state is not None
+        rev = int(state["rev"])
+        state["windows"] = [x for x in state.get("windows", []) if x.get("id") != args.window]
+        state["rev"] = rev + 1
+        rc = _commit_routine_then_state(prior_routine, routine, digest, state, rev, label="remove-window")
+        if rc is not None:
+            return rc
+        dropped_from_ledger = True
+    else:
+        try:
+            _write_routine(routine, digest)
+        except Conflict as e:
+            print(f"remove-window: 时刻表已被改动（{e}），未写入", file=sys.stderr)
+            return 2
+
+    audit.record(
+        "remove-window",
+        args.window,
+        actor=audit.ACTOR_USER,
+        source="remove-window",
+        old={"window": prior_w, "state": prior_hit},
+        new={"window": None, "state": None if dropped_from_ledger else prior_hit},
+        reason="删除窗口定义",
+        ts=now,
+    )
+    if historical:
+        print(
+            f"remove-window: {args.window} 已从时刻表删除；今天这次已有执行记录，账本保留历史",
+            file=sys.stderr,
+        )
+    elif dropped_from_ledger:
+        print(f"remove-window: {args.window} 已删除（时刻表与今日账本均已移除）", file=sys.stderr)
+    else:
+        print(f"remove-window: {args.window} 已删除", file=sys.stderr)
+    return 0
+
+
 def cmd_enable(args: argparse.Namespace) -> int:
     """重新启用一个被停用的窗口。"""
     digest = file_digest(ROUTINE)
@@ -5205,7 +5486,9 @@ _NOW_READ_ONLY_CMDS = frozenset(
         "export",
         "delivery",
         "brief",
+        "checkup",
         "time-read",
+        "logs",
     }
 )
 
@@ -5240,7 +5523,7 @@ def cmd_rebuild_ics(args: argparse.Namespace) -> int:
     """从影子账本幂等重建 ``calendar/<YYYY>.ics``；对账漂移或陈旧年份文件都用它收口。"""
     try:
         count = ics_sync.rebuild_ics_from_shadow(WORKSPACE)
-    except (ics.IcsError, ics.IcsConflict, OSError) as e:
+    except (ics.IcsError, ics.IcsConflict, OSError, ValueError) as e:
         print(f"rebuild-ics: 重建失败（{type(e).__name__}: {e}）", file=sys.stderr)
         return 3
     print(f"rebuild-ics: 已从影子账本重建 {count} 条事件到 calendar/*.ics")
@@ -5254,6 +5537,7 @@ _ROUTINE_TRUTH_WRITERS = (
     cmd_add_window,
     cmd_disable,
     cmd_enable,
+    cmd_remove_window,
     cmd_postpone,
     cmd_cancel,
     cmd_complete,
@@ -5272,7 +5556,7 @@ def _sync_routine_truth_if_writer(func: Callable[..., int], args: argparse.Names
         return
     try:
         ics_sync.sync_routine_windows_to_ics(WORKSPACE)
-    except (ics.IcsError, ics.IcsConflict, OSError) as e:
+    except (ics.IcsError, ics.IcsConflict, Conflict, OSError) as e:
         print(f"routine: .ics 同步失败（{type(e).__name__}: {e}），下次写命令自愈", file=sys.stderr)
 
 
@@ -5338,6 +5622,7 @@ def main(argv: list[str] | None = None) -> int:
         "tasks-prep", help="（兼容入口）每日固定模板落成当天实例；委托到 rtc_tasks 的 DB 路径"
     )
     stp.add_argument("--date", help="生成哪一天 YYYY-MM-DD（默认按运行时区取今天）")
+    stp.add_argument("--days", type=int, default=1, help="从当天起预生成未来 N 天（默认 1；2 = 含明天）")
     stp.add_argument("--dry-run", action="store_true", help="只打印将插入的行，不落盘")
     stp.set_defaults(func=tasks.run_prep)
 
@@ -5355,6 +5640,29 @@ def main(argv: list[str] | None = None) -> int:
     sdr.add_argument("--error", help="失败原因，一行话")
     sdr.add_argument("--at", help="投递时刻 ISO（默认现在；没带偏移时按工作区时区解释）")
     sdr.set_defaults(func=cmd_delivery_record)
+
+    slog = sub.add_parser("logs", help="日志流校验（只读）")
+    slog.add_argument(
+        "--stream",
+        choices=[
+            logcontract.COMPONENT_AUDIT,
+            logcontract.COMPONENT_TIME_READ,
+            logcontract.COMPONENT_DELIVERY,
+        ],
+        help="只校验指定流（默认三条全校验）",
+    )
+    slog_sub = slog.add_subparsers(dest="logs_cmd")
+    pverify = slog_sub.add_parser("verify", help="校验只追加日志流结构")
+    pverify.add_argument(
+        "--stream",
+        choices=[
+            logcontract.COMPONENT_AUDIT,
+            logcontract.COMPONENT_TIME_READ,
+            logcontract.COMPONENT_DELIVERY,
+        ],
+        help="只校验指定流（默认三条全校验）",
+    )
+    pverify.set_defaults(func=cmd_logs_verify)
 
     sa = sub.add_parser("ack")
     sa.add_argument("--window")
@@ -5461,6 +5769,11 @@ def main(argv: list[str] | None = None) -> int:
     sen.add_argument("--now")
     sen.set_defaults(func=cmd_enable)
 
+    srm = sub.add_parser("remove-window", help="彻底删除窗口定义；今日未响过的账本条目一并移除")
+    srm.add_argument("--window", required=True, help="窗口 id")
+    srm.add_argument("--now")
+    srm.set_defaults(func=cmd_remove_window)
+
     sst = sub.add_parser("set-time")
     sst.add_argument("--window", required=True, help="窗口 id")
     sst.add_argument("--start", required=True, help="新起始时刻 HH:MM")
@@ -5514,6 +5827,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     saw.add_argument("--valid-from", dest="valid_from", help="生效日期 YYYY-MM-DD")
     saw.add_argument("--valid-until", dest="valid_until", help="失效日期 YYYY-MM-DD")
+    saw.add_argument(
+        "--date-types",
+        dest="date_types",
+        help="只在这些日期类型生效：workday,weekend,holiday（逗号分隔；空串=清除限制）",
+    )
     saw.add_argument(
         "--by-month-day",
         "--byMonthDay",
@@ -5589,6 +5907,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     ss.add_argument("--now", help="按指定时刻作答（测试与回溯用；缺省取本机时钟）")
     ss.set_defaults(func=brief.cmd_status)
+
+    schk = sub.add_parser("checkup", help="只读一屏全检查（时间源 / 今日窗口 / 漏响 / 回执 / 备份 / 数据库）")
+    schk.add_argument("--now", help="按指定时刻检查（只读，测试用）")
+    schk.add_argument("--json", action="store_true")
+    schk.set_defaults(func=brief.cmd_checkup)
 
     sno = sub.add_parser("now", help="现在几点 / 今天几号 / 什么时区（回答「今天」只能信这里）")
     sno.add_argument("--now", help="覆盖当前时刻（ISO 8601，测试用）")
@@ -5703,6 +6026,8 @@ def main(argv: list[str] | None = None) -> int:
     sr.set_defaults(func=remote_sync.cmd_remote_sync)
 
     args = p.parse_args(argv)
+    prev_test_now: datetime | None = None
+    froze_test_now = False
     try:
         if args.workspace:
             set_workspace(Path(args.workspace))
@@ -5714,11 +6039,19 @@ def main(argv: list[str] | None = None) -> int:
             if not _now_allowed(args):
                 print(FAKE_TIME_DENIED_MSG, file=sys.stderr)
                 return 3
+            prev_test_now = rtc_clock._TEST_NOW
             rtc_clock.set_test_now(args.now, force=True)
-        rc = cast(int, args.func(args))
-        if rc == 0 and not getattr(args, "dry_run", False):
-            _sync_routine_truth_if_writer(args.func, args)
-        return rc
+            froze_test_now = True
+        try:
+            rc = cast(int, args.func(args))
+            if rc == 0 and not getattr(args, "dry_run", False):
+                _sync_routine_truth_if_writer(args.func, args)
+            return rc
+        finally:
+            # --now 只作用于本次进程内调用；进程内连续跑多个命令/测试时不能污染后续调用。
+            if froze_test_now:
+                prev_iso = prev_test_now.isoformat() if prev_test_now is not None else None
+                rtc_clock.set_test_now(prev_iso, force=True)
     except Validation as e:
         print(f"校验失败：{e}", file=sys.stderr)
         return 3

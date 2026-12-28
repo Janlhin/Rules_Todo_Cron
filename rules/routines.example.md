@@ -65,8 +65,6 @@ cron 只能给一套触发表达式，**日期类型差异由技能按「星期 
 
 周末专项挂在周末汇报末尾各一句，不单独发消息：周六 `{{SATURDAY_CHORE}}`，周日 `{{SUNDAY_CHORE}}`。
 
-开关：`weekdayHabit: false`（播报末尾是否附带 `{{WEEKDAY_HABIT}}`）。
-
 ---
 
 ## 四、一天里的相位
