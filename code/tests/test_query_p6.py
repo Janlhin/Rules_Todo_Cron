@@ -597,6 +597,11 @@ def _status_compat(out: str) -> str:
     return json.dumps(data, ensure_ascii=False, sort_keys=True, indent=2)
 
 
+def _report_compat(out: str) -> str:
+    """#240 有意将早报头由 📊 改为 🌅 早报 ·；归一回旧基线后再做逐字节比对。"""
+    return out.replace("`🌅 早报 · 昨日汇报 — ", "`📊 昨日汇报 — ")
+
+
 def _capture_five(ws: Path) -> dict[str, dict[str, str]]:
     commands: dict[str, list[str]] = {
         "status": [sys.executable, str(RTC), "--workspace", str(ws), "status", "--json"],
@@ -608,7 +613,11 @@ def _capture_five(ws: Path) -> dict[str, dict[str, str]]:
     snap: dict[str, dict[str, str]] = {}
     for name, cmd in commands.items():
         rc, out, err = _run(cmd)
-        payload = _status_compat(out) if name == "status" else out
+        if name == "status":
+            payload = _status_compat(out)
+        elif name == "report":
+            payload = _report_compat(out)
+        else:/n            payload = out
         snap[name] = {"rc": str(rc), "stdout": _sha(payload), "stderr": _sha(err)}
     return snap
 
@@ -683,7 +692,11 @@ class TestOldCommandsByteIdentical(unittest.TestCase):
             base_snap: dict[str, dict[str, str]] = {}
             for name, cmd in commands_base.items():
                 rc, out, err = _run(cmd)
-                payload = _status_compat(out) if name == "status" else out
+                if name == "status":
+                    payload = _status_compat(out)
+                elif name == "report":
+                    payload = _report_compat(out)
+                else:/n                    payload = out
                 base_snap[name] = {"rc": str(rc), "stdout": _sha(payload), "stderr": _sha(err)}
 
             mine_snap = _capture_five(ws_mine)
