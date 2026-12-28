@@ -489,6 +489,11 @@ def _status_compat(out: str) -> str:
     return json.dumps(data, ensure_ascii=False, sort_keys=True, indent=2)
 
 
+def _report_compat(out: str) -> str:
+    """#240 有意将早报头由 📊 改为 🌅 早报 ·；归一回旧基线后再做逐字节比对。"""
+    return out.replace("`🌅 早报 · 昨日汇报 — ", "`📊 昨日汇报 — ")
+
+
 def _five(rtc: Path, report: Path, ws: Path) -> dict[str, dict[str, str]]:
     """拍五条旧命令的退出码 / stdout / stderr 的 SHA256 快照。"""
     cmds: dict[str, list[str]] = {
@@ -501,7 +506,12 @@ def _five(rtc: Path, report: Path, ws: Path) -> dict[str, dict[str, str]]:
     snap: dict[str, dict[str, str]] = {}
     for name, cmd in cmds.items():
         rc, out, err = _run(cmd)
-        payload = _status_compat(out) if name == "status" else out
+        if name == "status":
+            payload = _status_compat(out)
+        elif name == "report":
+            payload = _report_compat(out)
+        else:
+            payload = out
         snap[name] = {
             "rc": hashlib.sha256(str(rc).encode("utf-8")).hexdigest(),
             "stdout": hashlib.sha256(payload.encode("utf-8")).hexdigest(),
