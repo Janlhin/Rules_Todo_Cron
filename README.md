@@ -216,7 +216,6 @@ $env:PYTHON = "C:\path\to\venv\Scripts\python.exe"
 | `contract/examples/tasks.example.json` | 可选 | 逻辑结构的机器可读示例 |
 | `contract/examples/routines.example.json` | 可选 | 时刻表结构的机器可读示例，与契约 schema 对齐；部署读的是 `rules/routines.json` |
 | `code/rtc.py` | `{{CODE_DIR}}/rtc.py` | 提醒主链路：plan / due / ack / status / metrics / backup |
-| `code/metrics.mjs` | `{{CODE_DIR}}/metrics.mjs` | 统计旁路，可选 |
 | `skills/*/SKILL.md` | `skills/<name>/SKILL.md` | 由运行时加载 |
 | `platform/jobs.example.json` | 不部署 | 只作参数参考，按平台文档建任务 |
 
@@ -226,7 +225,7 @@ $env:PYTHON = "C:\path\to\venv\Scripts\python.exe"
 
 - 这是一套**规格与模板**，不是开箱即用的产品：需要填配置、选运行时、建定时任务。
 - 提醒主链路的调度由 `code/rtc.py` 承担，但**投递**取决于宿主；不同宿主的 payload 与失败语义不同，本仓库只给示例。
-- `code/metrics.mjs` 是可选旁路统计，**不随主链路维护**；主链路统计走 `rtc.py metrics`。
+- 主链路统计走 `rtc.py metrics`；旧 Node 旁路 `code/metrics.mjs` 已按 Q-003 删除。
 - 覆盖率阈值已按实测基线收紧到语句 80% / 分支 70%（2026-11-20 实测 82% / 76%），但局部仍有空洞（`rtc_plan.py` 0%、`rtc_once.py` 62%），见 `TASKS.md` T-003。
 - `mypy` 已全量收紧到 `--strict`（`[tool.mypy]` 顶层开关，2026-11-21），`code/` 与 `install.py` 零错误。
 - 运行状态统一收在 `state/rtc.db`（唯一真相，表结构见 `docs/state-rtc-db.md`）；旧 `state/history.db`、`state/metrics.db`、`state/tasks.db`、`state/jscalendar.json`、`state/audit.jsonl` 等保留为兼容镜像。执行历史、统计、审计与任务查询命令保持不变；L2 行程本合并视图用 `rtc.py list --date|--year|--from/--to`（`--q` / `--kind` / `--owner`）、`show <uid|旧id>`，`.ics` 导出用 `rtc.py export --ics <目录或文件>`（复用 P2 序列化层）。
