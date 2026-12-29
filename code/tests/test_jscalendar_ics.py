@@ -199,6 +199,36 @@ class UtcCase(unittest.TestCase):
         self.assertNotIn("timeZone", back)
 
 
+class CreatedUpdatedCase(unittest.TestCase):
+    def test_created_updated_round_trip_and_idempotence(self):
+        ev = _event(
+            created="2026-01-01T00:00:00Z",
+            updated="2026-01-02T03:04:05Z",
+        )
+        text = conv.to_ics([ev])
+        # RFC 5545 ICS 出口：紧凑 UTC；JSCalendar 对象层：扩展 UTCDateTime。
+        self.assertIn("CREATED:20260101T000000Z", text)
+        self.assertIn("LAST-MODIFIED:20260102T030405Z", text)
+        self.assertIn("DTSTAMP:20260102T030405Z", text)
+        back = _parse_one(text)
+        self.assertEqual(back["created"], ev["created"])
+        self.assertEqual(back["updated"], ev["updated"])
+        self.assertEqual(conv.to_ics([back]), text)
+
+    def test_created_updated_read_from_external_ics(self):
+        text = (
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//R//C\r\nCALSCALE:GREGORIAN\r\n"
+            "BEGIN:VEVENT\r\nUID:ext-stamp@rtc-kit\r\nDTSTAMP:20260102T030405Z\r\n"
+            "DTSTART;TZID=Asia/Shanghai:20261207T070000\r\n"
+            "CREATED:20260101T000000Z\r\nLAST-MODIFIED:20260102T030405Z\r\n"
+            "END:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+        back = _parse_one(text)
+        self.assertEqual(back["created"], "2026-01-01T00:00:00Z")
+        self.assertEqual(back["updated"], "2026-01-02T03:04:05Z")
+        jsc.validate_event(back)
+
+
 class StatusMappingCase(unittest.TestCase):
     def test_status_to_ics_and_back(self):
         for status, ics_status in [
