@@ -2407,6 +2407,89 @@ class TestLockOwnership(unittest.TestCase):
         # 冲突重试只是环境兜底：正常情况下几乎不应触发，确保我们测的是锁本身
         self.assertLessEqual(conflicts["n"], n_threads * per, "冲突次数异常偏高，锁可能未正常串行化")
 
+    def test_dual_process_concurrent_write_same_alarms_json(self):
+        """T-012 实机验收：两个进程持同一基线并发写真实 state/alarms.json，一成一败且无静默丢写。"""
+        import time
+
+        d = tempfile.mkdtemp(prefix="rtc-lock-alarms-")
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        ws = Path(d)
+        (ws / "rules").mkdir()
+        (ws / "state").mkdir()
+        (ws / "rules" / "routines.json").write_text(
+            json.dumps(base_routine(), ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        plan = subprocess.run(
+            [sys.executable, str(RTC), "--workspace", str(ws), "plan", "--now", "2026-11-10T06:00:00+08:00"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=ENV,
+        )
+        self.assertEqual(plan.returncode, 0, plan.stderr)
+        alarms = ws / "state" / "alarms.json"
+        sidecar = ws / "state" / "alarms.json.lock"
+        base_rev = int(json.loads(alarms.read_text(encoding="utf-8"))["rev"])
+
+        child = Path(d) / "writer.py"
+        child.write_text(
+            "import json, os, sys, time\n"
+            "from pathlib import Path\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import rtc_core as core\n"
+            "alarms, tag, ready, go = Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4]), Path(sys.argv[5])\n"
+            "base = json.loads(alarms.read_text(encoding='utf-8'))\n"
+            "rev = int(base['rev'])\n"
+            "ready.write_text(str(os.getpid()), encoding='utf-8')\n"
+            "while not go.exists():\n"
+            "    time.sleep(0.005)\n"
+            "base['rev'] = rev + 1\n"
+            "base['writerTag'] = tag\n"
+            "try:\n"
+            "    core.atomic_write(alarms, base, expected_rev=rev)\n"
+            "except core.Conflict as exc:\n"
+            "    print(f'CONFLICT {tag}: {exc}', flush=True)\n"
+            "    raise SystemExit(2)\n"
+            "print(f'OK {tag}: rev {rev} -> {rev + 1}', flush=True)\n",
+            encoding="utf-8",
+        )
+        ready = [Path(d) / "ready-a", Path(d) / "ready-b"]
+        go = Path(d) / "go"
+        procs = [
+            subprocess.Popen(
+                [sys.executable, str(child), str(RTC.parent), str(alarms), tag, str(r), str(go)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                env=ENV,
+            )
+            for tag, r in zip(("A", "B"), ready, strict=True)
+        ]
+
+        def cleanup():
+            for proc in procs:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+                for stream in (proc.stdout, proc.stderr):
+                    if stream is not None:
+                        stream.close()
+
+        self.addCleanup(cleanup)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not all(p.exists() for p in ready):
+            time.sleep(0.01)
+        self.assertTrue(all(p.exists() for p in ready), "两个写入进程未能在同一基线上就绪")
+        go.write_text("go", encoding="utf-8")
+        outputs = [proc.communicate(timeout=30) for proc in procs]
+        self.assertEqual(sorted(p.returncode for p in procs), [0, 2], f"未出现一成一败：{outputs}")
+        self.assertTrue(any("CONFLICT" in out for out, _ in outputs), "失败方必须显式报冲突，不得静默丢写")
+        final = json.loads(alarms.read_text(encoding="utf-8"))
+        self.assertEqual(final["rev"], base_rev + 1, "两次并发写只能落地一次 rev 递增")
+        self.assertIn(final.get("writerTag"), ("A", "B"), "最终内容必须是某一方完整写入，不能是覆盖混合")
+        self.assertTrue(sidecar.exists(), "持久 sidecar 不得在释放后删除")
+
 
 class TestAlertOnceConcurrent(unittest.TestCase):
     """并发 tick 也要守住「同一问题同一天只投递一次」。
