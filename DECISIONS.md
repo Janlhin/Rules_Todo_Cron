@@ -338,7 +338,7 @@
 - **影响**：`code/rtc_core.py`（`_NOW_READ_ONLY_CMDS` + `fake_time_allowed` + `main` 入口门禁）、`code/rtc_wake.py`（独立入口复用 `fake_time_allowed`，写标记前拦截）、`code/rtc.py`（用法头）、`code/tests/` 各文件的测试环境标记 `RTC_TEST=1`（`dict(ENV)` 自动继承；进程内调 `rtc.main` 的两个 postpone 测试类用 `patch.dict`）。
 - **复审条件**：新增带 `--now` 的写命令时确认它默认被拒；新增只读命令若需 `--now` 回溯，加入白名单并补用例；宿主若提供隔离沙箱，再评估是否放宽 `RTC_TEST=1` 以外的放行条件。
 
-## D-026 一次性提醒登记时创建宿主原生 one-shot 任务，实现准点投递（方案 E）
+## D-028 一次性提醒登记时创建宿主原生 one-shot 任务，实现准点投递（方案 E）
 
 - **日期**：2026-12-29
 - **决策**：`rtc_once.py` 在 oneOff 窗口写入 / `plan --force` 成功后，按显式开关调用独立宿主适配层 `code/rtc_oneshot_host.py`，只读查重后创建一条宿主原生一次性定点任务（默认 `repeat=once`、执行完自灭、exact 不 jitter），准点跑 `rtc_due.py` 并投递 stdout；主 `rtc-due` 的 `*/5 * * * *` 一字不改，继续做 5 分钟 tick 兜底，不引入常驻进程。
