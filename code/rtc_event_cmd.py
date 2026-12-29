@@ -300,8 +300,8 @@ def _history(kind: str, target: str, now: datetime, note: str | None = None) -> 
 
 def _create_from_phrase(
     args: argparse.Namespace, now: datetime, tz: tzinfo
-) -> tuple[datetime, datetime, str | None]:
-    """``--when`` 中文短语 → (start, end, rrule)。
+) -> tuple[datetime, datetime, str | None, bool]:
+    """``--when`` 中文短语 → (start, end, rrule, used_default_clock)。
 
     映射口径（D-021 ⓪）：``event.start = parsed.dtstart.isoformat()``；``end`` 按
     默认窗口宽度派生；``rrule`` 原样存解析器产出的 RFC 5545 字符串，一次性为 None。
@@ -312,7 +312,7 @@ def _create_from_phrase(
     parsed = rtc_nlu.parse_phrase(args.when, now, tz, recurring=True)
     start = parsed.dtstart if parsed.dtstart is not None else parsed.moment
     end = start + timedelta(minutes=_NLU_WINDOW_MINUTES)
-    return start, end, parsed.rrule
+    return start, end, parsed.rrule, parsed.used_default_clock
 
 
 def cmd_event_create(args: argparse.Namespace) -> int:
@@ -332,7 +332,7 @@ def cmd_event_create(args: argparse.Namespace) -> int:
         import rtc_nlu
 
         try:
-            start, end, rrule = _create_from_phrase(args, now, tz)
+            start, end, rrule, used_default_clock = _create_from_phrase(args, now, tz)
         except rtc_nlu.UnsupportedExpression as exc:
             print(f"create: {exc.reason}", file=sys.stderr)
             return 2
@@ -350,6 +350,7 @@ def cmd_event_create(args: argparse.Namespace) -> int:
         rrule = args.rrule or None
         if rrule is not None and not rrule.strip():
             rrule = None
+        used_default_clock = False
 
     owner = _parse_owner(args.owner)
     deadline = _parse_date_arg(args.deadline, "deadline") if args.deadline else None
@@ -402,6 +403,11 @@ def cmd_event_create(args: argparse.Namespace) -> int:
     _history(ACTION_CREATE, uid, now, note=title)
     _audit_record(ACTION_CREATE, uid, None, {"event": event}, now, reason=title)
     _echo_times("create", uid, start, end, tz)
+    if used_default_clock:
+        print(
+            "提示：--when 未指定时刻，已按默认 09:00 登记；如需改时刻，请在短语中写明时刻"
+            "（如「下周三下午3点」），或改用 --start / --end。"
+        )
     print(f"create: 已记录「{title}」（{uid}）", file=sys.stderr)
     return 0
 

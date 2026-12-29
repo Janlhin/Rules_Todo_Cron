@@ -382,6 +382,20 @@ class TestEventCreateFromPhrase(_WorkspaceCase):
                 self.assertIsNone(ev["rrule"])
                 self._assert_offset_window(ev)
 
+    def test_default_time_notice_confirm_and_override(self):
+        # 确认路径：缺时刻短语显式提示默认 09:00，并照此落账。
+        rc, out, err, uid = self.create_when("下周三", title="周会")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("未指定时刻，已按默认 09:00", out)
+        self.assertIn("改时刻", out)
+        self.assertEqual(events.get_event(self.load(), uid)["start"], "2026-12-02T09:00:00+08:00")
+
+        # 改时刻路径：短语写明时刻后不再提示，start 采用新时刻。
+        rc, out, err, uid = self.create_when("下周三下午3点", title="周会")
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("未指定时刻，已按默认 09:00", out)
+        self.assertEqual(events.get_event(self.load(), uid)["start"], "2026-12-02T15:00:00+08:00")
+
     def test_when_conflicts_with_structured_args_exit_3(self):
         cases = [
             ["--start", START_ISO],

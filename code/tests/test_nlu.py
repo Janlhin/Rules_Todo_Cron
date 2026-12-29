@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from dataclasses import FrozenInstanceError
 from datetime import UTC, datetime, tzinfo
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -127,6 +128,31 @@ class FamilyExpressionsCase(unittest.TestCase):
         self.assertEqual(_parse("晚上十点半").hhmm, "22:30")
         self.assertEqual(_parse("晚上十一点").hhmm, "23:00")
         self.assertEqual(_parse("上午12点").hhmm, "00:00")
+
+
+class DefaultClockExplicitCase(unittest.TestCase):
+    """T-015：默认 09:00 打只读标记，入口可显式提示用户确认 / 改时刻。"""
+
+    def test_weekday_and_monthday_without_clock_are_marked(self):
+        for phrase in ("下周三", "周三", "下个月1号", "本月5号"):
+            with self.subTest(phrase=phrase):
+                r = _parse(phrase)
+                self.assertEqual(r.hhmm, "09:00")
+                self.assertTrue(r.used_default_clock)
+
+    def test_explicit_clock_and_inherited_now_not_marked(self):
+        for phrase in ("下周三下午3点", "明天下午三点", "明天", "3天后", "半小时后"):
+            with self.subTest(phrase=phrase):
+                self.assertFalse(_parse(phrase).used_default_clock)
+
+    def test_recurring_default_clock_marked_and_explicit_not(self):
+        self.assertTrue(rtc_nlu.parse_phrase("每周一三五", NOW, SH, recurring=True).used_default_clock)
+        self.assertFalse(rtc_nlu.parse_phrase("每周三晚上八点", NOW, SH, recurring=True).used_default_clock)
+
+    def test_flag_is_read_only(self):
+        r = _parse("下周三")
+        with self.assertRaises(FrozenInstanceError):
+            r.used_default_clock = False  # type: ignore[misc]
 
 
 class WeekdayAmbiguityCase(unittest.TestCase):
@@ -642,6 +668,28 @@ class OnceScriptNluCase(unittest.TestCase):
         proc = self._run("明天下午三点", "看牙", "--date", "2026-11-15")
         self.assertEqual(proc.returncode, 2)
         self.assertIn("不能同时指定", proc.stderr)
+
+    def test_default_clock_notice_and_confirm_path(self):
+        # 路径一：用户看到显式提示后确认默认 09:00，登记成功且 stdout 说明如何改写。
+        proc = self._run("下周三", "周会")
+        wins = self._registered_once_windows(proc)
+        self.assertEqual(len(wins), 1)
+        self.assertEqual(wins[0]["start"], "09:00")
+        self.assertIn("未指定时刻，已按默认 09:00", proc.stdout)
+        self.assertIn("改时刻", proc.stdout)
+
+    def test_default_clock_override_path(self):
+        # 路径二：用户按提示改写时刻，短语写明时刻后不再出现默认提示。
+        proc = self._run("下周三下午3点", "周会")
+        wins = self._registered_once_windows(proc)
+        self.assertEqual(len(wins), 1)
+        self.assertEqual(wins[0]["start"], "15:00")
+        self.assertNotIn("未指定时刻，已按默认 09:00", proc.stdout)
+        # HH:MM + --date 的结构化改写路径同样不提示。
+        proc2 = self._run("16:30", "周会", "--date", "2027-01-06")
+        wins2 = self._registered_once_windows(proc2)
+        self.assertEqual(wins2[-1]["start"], "16:30")
+        self.assertNotIn("未指定时刻，已按默认 09:00", proc2.stdout)
 
     def test_legacy_hhmm_path_unchanged(self):
         proc = self._run("15:00", "一次性-测试")
