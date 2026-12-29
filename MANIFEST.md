@@ -13,6 +13,7 @@
 | mypy | https://pypi.org/project/mypy/ | 2.4.1（开发依赖） | 由 pip 校验（`pip hash`） | 类型检查门禁 | MIT |
 | coverage | https://pypi.org/project/coverage/ | 7.17.3（开发依赖） | 由 pip 校验（`pip hash`） | 覆盖率度量与阈值 | Apache-2.0 |
 | vulture | https://pypi.org/project/vulture/ | 2.16（开发依赖） | 由 pip 校验（`pip hash`） | 死代码门禁：未被引用的函数、变量、属性 | MIT |
+| pylint | https://pypi.org/project/pylint/ | 4.2.1（开发依赖） | 由 pip 校验（`pip hash`） | 重复代码门禁：`duplicate-code` 重复率 < 3%（仅开发工具，不随包分发） | GPL-2.0-or-later |
 | tzdata | https://pypi.org/project/tzdata/ | 2026.6（测试依赖） | 由 pip 校验（`pip hash`） | 仅测试层在 Windows 上补 IANA 时区库；运行时不依赖 | Apache-2.0 |
 | Node.js | https://nodejs.org/ | 未固定（可选） | 不适用（运行时） | 仅 `code/metrics.mjs` 旁路统计使用；主链路不依赖 | MIT |
 
