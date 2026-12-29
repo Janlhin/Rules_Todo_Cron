@@ -262,7 +262,9 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} remove-window --window 
 python {{CODE_DIR}}/rtc_once.py 15:00 "用户说的事" --workspace {{WORKSPACE_DIR}}
 ```
 
-- 退出码 `0` → 回一句 `加好了，15:00 提醒你。`
+- 退出码 `0` → 按 stdout 的口径回复，**不要自己猜准点与否**：
+  - 出现「已安排宿主在 HH:MM 精确触发一次，主 rtc-due 每 5 分钟兜底」→ 回 `加好了，15:00 准点提醒你，主 rtc-due 每 5 分钟兜底。`
+  - 出现「窗口 HH:MM–HH:MM，最迟约 HH:MM 前发出（rtc-due 每 5 分钟一次）」→ 回 `加好了，窗口 15:00–15:05，最迟约 15:07 前发出（rtc-due 每 5 分钟一次）。`（stderr 若有「精确触发未登记」只说明宿主定点未安排，提醒本身已登记成功，照 stdout 口径说）
 - 非 `0` → 把 stderr 的原话告诉用户，并说「没加上」——**不许说「已设置」**。
 - 要指定别的日期：加 `--date YYYY-MM-DD`。
 
@@ -272,6 +274,9 @@ python {{CODE_DIR}}/rtc_once.py 15:00 "用户说的事" --workspace {{WORKSPACE_
 - 窗口默认 5 分钟（= 一个调度 tick；`--window-min` 最小 5，写 4 会被拒绝）：
   宿主每 5 分钟才检查一次，窗口窄于 5 分钟就可能整条错过；
   结束点另有 90 秒宽限（只对一次性生效），tick 晚半秒也不会漏
+- 宿主若启用了显式开关（`RTC_ONESHOT=1` 或 `rules/host.json` 的 `oneshot.enabled: true`，默认关闭），
+  登记成功后代码会按 IANA 时区额外安排一条宿主 one-shot 定点任务实现准点触发，主 `*/5` cron 不改；
+  创建失败时自动降级为 5 分钟 tick 兜底，不影响登记结果（详见 `docs/host-oneshot.md`）
 - 精确时刻的事（会议、航班）就写那个时刻；「那天做就行」的事（旅游、生日、还款）
   用 `--date` 指那天，并告诉用户「那天任何时候开机都能收到」
 

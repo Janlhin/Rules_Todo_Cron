@@ -19,6 +19,12 @@
 
 不会跑 due（跑一次就会把响铃消耗掉）；到点由 cron 的 rtc-due 投递。
 
+精确触发（方案 E，#296/#297；口径见 ``docs/host-oneshot.md``）:
+  - 登记成功后按显式开关（``RTC_ONESHOT=1`` 或 ``rules/host.json`` 的
+    ``oneshot.enabled: true``）调用 ``rtc_oneshot_host`` 安排宿主一次性定点任务；
+  - 默认关闭，未配置宿主时行为与原有逐字一致；宿主调用失败一律 fail-open，
+    不影响退出码 0，也不回滚已写入的 routines.json。
+
 延迟策略（issue #173；口径见 ``docs/behavior-contract.md`` §2.2）:
   - 窗口宽度最小 5 分钟（= 一个 due tick），比它窄的窗口会在 tick 抖动时整条错过；
   - 结束点另有 90 秒宽限（``rtc_core.ONCE_GRACE_SEC``），只对 ``oneOff`` 生效；
@@ -43,6 +49,7 @@ import rtc_clock
 import rtc_core as core
 import rtc_db as state_db
 import rtc_nlu
+import rtc_oneshot_host
 
 if hasattr(sys.stdout, "reconfigure"):
     # 标准库类型里 TextIO 没有 reconfigure；实际解释器上是 TextIOWrapper。
@@ -288,6 +295,22 @@ def _main() -> int:
 
     print(f"已登记：{iso} {start}–{end} 「{args.label}」一次性，id={wid}")
     print("到点由 cron 的 rtc-due 自动投递；此处不会手动触发 due。")
+
+    # 方案 E（#296/#297）：登记成功后按显式开关安排宿主一次性定点任务，
+    # 只做增强，不参与 plan / 账本写入，任何失败都 fail-open 且不影响退出码 0。
+    host = rtc_oneshot_host.schedule(ws, wid, date_iso, start, routine_data)
+    if host.status in ("created", "exists"):
+        print(f"已安排宿主在 {start} 精确触发一次，主 rtc-due 每 5 分钟兜底。")
+    else:
+        # 90 秒宽限向上取整到分钟，给出「最迟约」而非精确承诺。
+        latest_min = min(end_min + 2, 23 * 60 + 59)
+        latest = f"{latest_min // 60:02d}:{latest_min % 60:02d}"
+        print(f"窗口 {start}–{end}，最迟约 {latest} 前发出（rtc-due 每 5 分钟一次）。")
+        if host.status != "disabled":
+            print(
+                f"精确触发未登记，仍由 rtc-due 的 5 分钟 tick 兜底（{host.detail}）",
+                file=sys.stderr,
+            )
     return 0
 
 
