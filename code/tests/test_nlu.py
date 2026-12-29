@@ -12,13 +12,14 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from dataclasses import FrozenInstanceError
-from datetime import UTC, datetime, tzinfo
+from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -402,27 +403,120 @@ class RecurringExpressionCase(unittest.TestCase):
         self.assertEqual(r.hhmm, "08:00")
 
 
+class RecurringExtendedShapeCase(unittest.TestCase):
+    """T-014：隔周 / 每两周、每月最后一个工作日、每年第 N 周的周几与工作日形态。"""
+
+    def _parse(self, phrase: str, now: datetime = NOW) -> rtc_nlu.ParsedTime:
+        return rtc_nlu.parse_phrase(phrase, now, SH, recurring=True)
+
+    def _assert_expands(self, parsed: rtc_nlu.ParsedTime, *, days: int = 400) -> list[datetime]:
+        import rtc_rrule as rrule
+
+        assert parsed.rrule is not None and parsed.dtstart is not None
+        rule = rrule.parse_rrule(parsed.rrule)
+        hits = rrule.expand_occurrences(
+            parsed.dtstart, rule, parsed.dtstart, parsed.dtstart + timedelta(days=days)
+        )
+        self.assertEqual(hits[0], parsed.dtstart, "DTSTART 必须是 RRULE 展开的首个 occurrence")
+        self.assertGreaterEqual(len(hits), 2, "周期规则必须能重复响铃")
+        return hits
+
+    def test_biweekly_chinese_forms(self):
+        plain = self._parse("隔周锻炼")
+        self.assertEqual(plain.rrule, "FREQ=WEEKLY;INTERVAL=2")
+        self.assertEqual(plain.date_iso, "2026-12-05")
+        self.assertEqual(plain.hhmm, "09:00")
+        for alias in ("每两周", "每2周"):
+            with self.subTest(alias=alias):
+                other = self._parse(alias)
+                self.assertEqual(
+                    (other.rrule, other.date_iso, other.hhmm), (plain.rrule, plain.date_iso, plain.hhmm)
+                )
+        self.assertEqual(
+            [h.date().isoformat() for h in self._assert_expands(plain)[:3]],
+            ["2026-12-05", "2026-12-19", "2027-01-02"],
+        )
+
+        with_wd = self._parse("隔周周三下午三点")
+        self.assertEqual(with_wd.rrule, "FREQ=WEEKLY;INTERVAL=2;BYDAY=WE")
+        self.assertEqual(with_wd.date_iso, "2026-12-02")
+        self.assertEqual(with_wd.hhmm, "15:00")
+        self.assertEqual(
+            [h.date().isoformat() for h in self._assert_expands(with_wd)[:3]],
+            ["2026-12-02", "2026-12-16", "2026-12-30"],
+        )
+        fri = self._parse("每两周周五")
+        self.assertEqual(fri.rrule, "FREQ=WEEKLY;INTERVAL=2;BYDAY=FR")
+        self.assertEqual(fri.date_iso, "2026-12-04")
+
+    def test_workday_aliases_unchanged_rule(self):
+        for phrase in ("每个工作日", "每工作日"):
+            with self.subTest(phrase=phrase):
+                r = self._parse(phrase)
+                self.assertEqual(r.rrule, "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR")
+                self.assertEqual(r.date_iso, "2026-11-30")
+                self.assertEqual(r.hhmm, "09:00")
+                self.assertEqual(
+                    [h.date().isoformat() for h in self._assert_expands(r)[:3]],
+                    ["2026-11-30", "2026-12-01", "2026-12-02"],
+                )
+        self.assertEqual(self._parse("每个工作日早上八点").hhmm, "08:00")
+
+    def test_monthly_last_workday_and_china_calendar(self):
+        r = self._parse("每月最后一个工作日")
+        self.assertEqual(
+            r.rrule, "FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR,SA,SU;BYSETPOS=-1;X-RTC-CALENDAR=CN-WORKDAY"
+        )
+        self.assertEqual(r.date_iso, "2026-11-30")
+        self.assertEqual(r.hhmm, "09:00")
+        self.assertEqual(self._parse("每月最后一个工作日复盘").rrule, r.rrule)
+        self.assertEqual(self._parse("每月最后一个工作日早上九点半").hhmm, "09:30")
+        self.assertEqual(
+            [h.date().isoformat() for h in self._assert_expands(r)[:3]],
+            ["2026-11-30", "2026-12-31", "2027-01-29"],
+        )
+        # 2026-02-28 是春节调休补班（周六），按 rtc_holidays 口径即 2 月最后一个工作日。
+        jan = datetime(2026, 1, 15, 10, 0, tzinfo=SH)
+        rJan = self._parse("每月最后一个工作日", jan)
+        self.assertEqual(rJan.date_iso, "2026-01-30")
+        self.assertEqual(
+            [h.date().isoformat() for h in self._assert_expands(rJan)[:2]],
+            ["2026-01-30", "2026-02-28"],
+        )
+
+    def test_yearly_nth_week_weekday(self):
+        r = self._parse("每年第3周的周三")
+        self.assertEqual(r.rrule, "FREQ=YEARLY;BYDAY=WE;BYSETPOS=3")
+        self.assertEqual(r.date_iso, "2027-01-20")
+        self.assertEqual(r.hhmm, "09:00")
+        self.assertEqual(self._parse("每年第三周周三").rrule, r.rrule)
+        self.assertEqual(
+            [h.date().isoformat() for h in self._assert_expands(r, days=366 * 3)[:3]],
+            ["2027-01-20", "2028-01-19", "2029-01-17"],
+        )
+        with self.assertRaises(rtc_nlu.NluError):
+            self._parse("每年第54周的周三")
+
+    def test_extended_shapes_deterministic(self):
+        for phrase in ("隔周周三", "每月最后一个工作日", "每年第3周的周三"):
+            with self.subTest(phrase=phrase):
+                self.assertEqual(self._parse(phrase), self._parse(phrase))
+
+
 class RecurringRejectedShapeCase(unittest.TestCase):
-    """即使打开周期开关，需要工作日历 / BYSETPOS / 第 N 周定位的形状依旧明确拒绝。"""
+    """即使打开周期开关，无确定口径或词表外形状依旧明确拒绝。"""
 
     def _assert_unsupported(self, phrase: str) -> None:
         with self.assertRaises(rtc_nlu.UnsupportedExpression) as ctx:
             rtc_nlu.parse_phrase(phrase, NOW, SH, recurring=True)
         self.assertTrue(ctx.exception.reason.startswith("现有契约不支持："))
 
-    def test_monthly_last_workday(self):
-        self._assert_unsupported("每月最后一个工作日复盘")
-
-    def test_yearly_nth_weekday(self):
-        self._assert_unsupported("每年第3周的周三")
+    def test_monthly_last_named_weekday(self):
+        self._assert_unsupported("每月最后一个周五")
 
     def test_workday_and_holiday(self):
         self._assert_unsupported("工作日提醒")
         self._assert_unsupported("节假日")
-
-    def test_alternate_week_rejected(self):
-        self._assert_unsupported("隔周锻炼")
-        self._assert_unsupported("每两周")
 
     def test_alternatives_and_end_conditions_rejected(self):
         # 前半段能匹配也不能只生成“每周三”再丢掉后半句。
@@ -700,6 +794,81 @@ class OnceScriptNluCase(unittest.TestCase):
         # 不能用进程本地日期（UTC 运行机跨午夜会被误判过期清掉）。
         expected_today = datetime.now(SH).date().isoformat()
         self.assertEqual(wins[0]["validFrom"], expected_today)
+
+
+class RecurringEntryRegressionCase(unittest.TestCase):
+    """入口级回归：新形状经 ``create --when`` 登记后，``plan`` / ``due`` 可重复响铃。"""
+
+    ENV = dict(os.environ, PYTHONIOENCODING="utf-8", RTC_TEST="1")
+    RTC = CODE_DIR / "rtc.py"
+
+    def _fresh_ws(self) -> Path:
+        ws = Path(tempfile.mkdtemp(prefix="rtc-nlu-entry-"))
+        (ws / "rules").mkdir(parents=True)
+        (ws / "state").mkdir(parents=True)
+        routine = {
+            "version": 1,
+            "timezone": "Asia/Shanghai",
+            "tzOffset": "+08:00",
+            "dateTypes": {"workday": [1, 2, 3, 4, 5], "weekend": [0, 6], "holidayOverrides": []},
+            "alarmWindows": [],
+            "rollcalls": [],
+            "phases": [],
+        }
+        (ws / "rules" / "routines.json").write_text(
+            json.dumps(routine, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        self.addCleanup(shutil.rmtree, ws, ignore_errors=True)
+        return ws
+
+    def _cli(self, ws: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(self.RTC), "--workspace", str(ws), *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=self.ENV,
+        )
+
+    def _check_occurrence(self, ws: Path, title: str, day: str, clock: str, *, should_fire: bool) -> None:
+        plan = self._cli(ws, "plan", "--now", f"{day}T06:00:00+08:00")
+        self.assertEqual(plan.returncode, 0, plan.stderr)
+        state = json.loads((ws / "state" / "alarms.json").read_text(encoding="utf-8"))
+        wins = [w for w in state.get("windows", []) if w.get("label") == title]
+        due = self._cli(ws, "due", "--now", f"{day}T{clock}:00+08:00")
+        self.assertEqual(due.returncode, 0, due.stderr)
+        if not should_fire:
+            self.assertEqual(wins, [], f"{day} 不应生成 {title} 的 occurrence")
+            self.assertNotIn(title, due.stdout)
+            return
+        self.assertEqual([w["start"] for w in wins], [f"{day}T{clock}:00+08:00"])
+        self.assertIn(title, due.stdout, f"{day} {clock} 应正确响铃")
+
+    def test_extended_shapes_fire_repeatedly_through_entry(self):
+        cases = [
+            ("隔周周三下午三点", "隔周健身", "2026-12-02", "15:00", "2026-12-16", "15:00", "2026-12-09"),
+            ("每月最后一个工作日", "月末复盘", "2026-11-30", "09:00", "2026-12-31", "09:00", "2026-12-30"),
+            ("每年第3周的周三", "年度规划", "2027-01-20", "09:00", "2028-01-19", "09:00", "2027-01-27"),
+            ("每个工作日早上八点", "工作日站会", "2026-11-30", "08:00", "2026-12-01", "08:00", "2026-12-05"),
+        ]
+        for phrase, title, d1, t1, d2, t2, skip in cases:
+            with self.subTest(phrase=phrase):
+                ws = self._fresh_ws()
+                created = self._cli(
+                    ws,
+                    "create",
+                    "--title",
+                    title,
+                    "--when",
+                    phrase,
+                    "--now",
+                    "2026-11-28T10:15:00+08:00",
+                )
+                self.assertEqual(created.returncode, 0, created.stderr)
+                self._check_occurrence(ws, title, d1, t1, should_fire=True)
+                self._check_occurrence(ws, title, skip, t1, should_fire=False)
+                self._check_occurrence(ws, title, d2, t2, should_fire=True)
 
 
 if __name__ == "__main__":

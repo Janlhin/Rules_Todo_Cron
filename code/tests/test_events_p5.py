@@ -350,6 +350,14 @@ class TestEventCreateFromPhrase(_WorkspaceCase):
             ("每3天", "FREQ=DAILY;INTERVAL=3"),
             ("每2周", "FREQ=WEEKLY;INTERVAL=2"),
             ("每4个月", "FREQ=MONTHLY;INTERVAL=4"),
+            ("隔周锻炼", "FREQ=WEEKLY;INTERVAL=2"),
+            ("隔周周三下午三点", "FREQ=WEEKLY;INTERVAL=2;BYDAY=WE"),
+            ("每个工作日", "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR"),
+            (
+                "每月最后一个工作日",
+                "FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR,SA,SU;BYSETPOS=-1;X-RTC-CALENDAR=CN-WORKDAY",
+            ),
+            ("每年第3周的周三", "FREQ=YEARLY;BYDAY=WE;BYSETPOS=3"),
         ]
         for phrase, rrule in cases:
             with self.subTest(phrase=phrase):
@@ -418,7 +426,7 @@ class TestEventCreateFromPhrase(_WorkspaceCase):
                 self.assertEqual(self.load()["events"], [])
 
     def test_unsupported_phrases_exit_2_and_leave_ledger_empty(self):
-        phrases = ["每月最后一个工作日", "每年第3周的周三", "工作日", "节假日", "嘀嘀嗒嗒"]
+        phrases = ["每月最后一个周五", "工作日", "节假日", "嘀嘀嗒嗒"]
         for phrase in phrases:
             with self.subTest(phrase=phrase):
                 rc, _, err = self.cli("create", "--title", "x", "--when", phrase, "--now", CREATE_NOW)
