@@ -288,6 +288,11 @@ def _main() -> int:
 
     print(f"已登记：{iso} {start}–{end} 「{args.label}」一次性，id={wid}")
     print("到点由 cron 的 rtc-due 自动投递；此处不会手动触发 due。")
+    # 延迟口径透明化（#296 / #297 H）：90 秒宽限向上取整到分钟，给出「最迟约」而非精确承诺。
+    # 准点投递由软件版（#184）另行解决，本 Python 规则包不承诺分钟内的精确时刻。
+    latest_min = min(end_min + 2, 23 * 60 + 59)
+    latest = f"{latest_min // 60:02d}:{latest_min % 60:02d}"
+    print(f"窗口 {start}–{end}，最迟约 {latest} 前发出（rtc-due 每 5 分钟一次）。")
     return 0
 
 
