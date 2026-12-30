@@ -75,8 +75,10 @@ _RE_YEARLY = re.compile(r"每年(?P<mon>\d{1,2})\s*月(?P<day>\d{1,2})\s*(?:日|
 _RE_EVERY_N = re.compile(r"每(?P<n>\d+)\s*(?P<unit>个月|天|周|月)")
 
 # 周期短语里出现“或者 / 直到年底”这类附加条件时，封闭词表无法完整表达，
-# 必须整句拒绝，不能只认前半段再悄悄换成另一条规则。
-_RE_RECURRING_RESIDUE = re.compile(r"或者|或是|、|直到|截止|为止|之前|年底|月底|季末")
+# 必须整句拒绝，不能只认前半段再悄悄换成另一条规则（含单字连接词「或/和/及/与」）。
+_RE_RECURRING_RESIDUE = re.compile(
+    r"或|和|及|与|以及|或者|或是|、|直到|截止|为止|之前|年底|月底|季末"
+)
 
 # 纯相对天数偏移词 → 天数；按词长从长到短排，避免「后天」抢先吃掉「大后天」。
 _DAY_OFFSET_WORDS: list[tuple[str, int]] = [
@@ -124,7 +126,7 @@ _CN_DIGIT = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 
 
 def _cn_to_int(token: str) -> int:
     """阿拉伯 / 中文数字串转整数；无法识别抛 ValueError。"""
-    if token.isdigit():
+    if re.fullmatch(r"[0-9]+", token):
         return int(token)
     if token == "十":
         return 10
@@ -301,6 +303,64 @@ def _validate_tokens(text: str, tokens: list[tuple[str, str]]) -> None:
 
 def _check_complete_expression(text: str) -> None:
     _validate_tokens(text, _scan_complete_tokens(text))
+
+
+# 周期分支全句消费用的 token 表：只收「一个周期形状 + 至多一个时刻」，其余一律拒绝。
+_RECURRING_TOKEN_TABLE: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("workday", _RE_WORKDAY),
+    ("weekly", _RE_WEEKLY),
+    ("daily", _RE_DAILY),
+    ("monthly", _RE_MONTHLY),
+    ("yearly", _RE_YEARLY),
+    ("every_n", _RE_EVERY_N),
+    ("clock", _CLOCK_RE),
+    ("hhmm", _HHMM_RE),
+)
+
+
+def _check_recurring_complete_expression(text: str) -> None:
+    """周期分支也走全句 token 消费，禁止静默丢弃「或周三 / 或五点 / 第二个时刻」。
+
+    一次性短语（如「明天下午三点」）不含周期 token，交给后续一次性分支正常解析，
+    不在这里误拒。
+    """
+    tokens: list[tuple[str, str]] = []
+    pos = 0
+    seen_shape = False
+    seen_clock = False
+    while pos < len(text):
+        for kind, pattern in _RECURRING_TOKEN_TABLE:
+            if kind in ("clock", "hhmm") and seen_clock:
+                continue
+            if kind not in ("clock", "hhmm") and seen_shape:
+                continue
+            m = pattern.match(text, pos)
+            if m and m.end() > pos:
+                tokens.append((kind, m.group(0)))
+                if kind in ("clock", "hhmm"):
+                    seen_clock = True
+                else:
+                    seen_shape = True
+                pos = m.end()
+                break
+        else:
+            filler = next((word for word in _FILLER_WORDS if text.startswith(word, pos)), None)
+            if filler is not None:
+                pos += len(filler)
+                continue
+            if not seen_shape:
+                return  # 非周期短语，交回一次性分支
+            raise UnsupportedExpression(
+                "现有契约不支持：周期短语没有被完整解析，剩余 "
+                f"「{text[pos:]}」；L0/L1 只接受封闭词表里的完整周期表达，"
+                "不做部分匹配后改写时间。"
+            )
+    if not seen_shape:
+        return
+    if seen_clock and any(kind in ("clock", "hhmm") for kind, _ in tokens[:-1]):
+        raise UnsupportedExpression(
+            "现有契约不支持：一个周期短语里出现多个时刻；无法确定唯一目标时刻，不猜。"
+        )
 
 
 def _match_weekday(text: str, today: date) -> date | None:
@@ -563,6 +623,7 @@ def parse_phrase(
             raise UnsupportedExpression(_UNSUPPORTED_REASON_SHAPE)
         if _RE_RECURRING_RESIDUE.search(text):
             raise UnsupportedExpression(_UNSUPPORTED_REASON_SHAPE)
+        _check_recurring_complete_expression(text)
         recurring_parsed = _match_recurring(text, local_now, zone, phrase)
     else:
         _check_recurring(text)
