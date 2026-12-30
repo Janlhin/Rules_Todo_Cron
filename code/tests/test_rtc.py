@@ -7794,5 +7794,344 @@ class TestRtcNowWarning(RtcCase):
         self.assertTrue(out.strip().splitlines()[-1].startswith("[RTC 规则]"))
 
 
+class TestCoreBlockingFixes(RtcCase):
+    """#362–#365：due 投递通道隔离、ack 有界重读重试、snooze 未来槽、check 终态保护。"""
+
+    def setUp(self):
+        super().setUp()
+        rtc.set_workspace(self.ws)
+
+    def _write_tea_routine(self):
+        r = base_routine()
+        r["alarmWindows"] = [
+            {
+                "id": "tea",
+                "label": "喝茶",
+                "start": "15:00",
+                "end": "15:25",
+                "intervalMin": 5,
+                "expectFires": 6,
+                "ackHints": ["好了"],
+            }
+        ]
+        self.write_routine(r)
+
+    def _ack_args(self, **over) -> argparse.Namespace:
+        base = dict(
+            window=None,
+            text="好了",
+            now="2026-11-13T15:05:00+08:00",
+            date=None,
+            source=None,
+            event_id=None,
+            snooze=None,
+        )
+        base.update(over)
+        return argparse.Namespace(**base)
+
+    def _call_ack(self, **over):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = rtc.cmd_ack(self._ack_args(**over))
+        return rc, out.getvalue(), err.getvalue()
+
+    def audit_events(self) -> list[dict]:
+        p = self.ws / "state" / "audit.jsonl"
+        if not p.exists():
+            return []
+        return [json.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def intents(self) -> dict:
+        p = self.ws / "state" / "intents.json"
+        return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+
+    # ---- #362 ----
+
+    def test_due_cross_day_internal_plan_diagnostics_not_on_stdout(self):
+        """#362：跨日 due 内部调用 cmd_plan，周报/备份/自愈诊断不得进投递通道。"""
+        self.write_routine(base_routine())
+        self.cli("plan", now="2026-11-15T06:00:00+08:00")
+        # 去掉预排账本，强制 _due_eval 现场调用 cmd_plan
+        (self.ws / "state" / "alarms.next.json").unlink(missing_ok=True)
+        # 昨天窗口标成 acked，避免 due 自检按 #180 正常投递「昨天没响过」告警，
+        # 让本用例只检验 cmd_plan 的诊断没有混进投递通道。
+        state = self.state()
+        for w in state.get("windows", []):
+            w["state"] = "acked"
+            w["ackedAt"] = "2026-11-15T07:05:00+08:00"
+        (self.ws / "state" / "alarms.json").write_text(
+            json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        rc, out, err = self.cli("due", now="2026-11-16T00:02:00+08:00")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out, "", f"due 无命中窗口时 stdout 必须为空，实际：{out!r}")
+        self.assertEqual(self.state()["planDate"], "2026-11-16")
+
+    def test_due_self_heal_notice_goes_to_stderr(self):
+        """#362：_cmd_due 的自愈 notices 走 stderr，不能混进 due stdout。"""
+        self.write_routine(base_routine())
+        self.cli("plan", now="2026-11-10T06:00:00+08:00")
+        rtc.NOTICES.append("⚠️ 自愈提示：昨天有窗口没响过")
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = rtc.cmd_due(
+                argparse.Namespace(now="2026-11-10T00:02:00+08:00", dry_run=False, bootstrap=False)
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.getvalue(), "", "自愈提示不得投递给用户")
+        self.assertIn("自愈提示", err.getvalue())
+
+    # ---- #363 ----
+
+    def test_ack_transient_conflict_retries_then_succeeds(self):
+        """#363：瞬时写冲突重读重试后成功，确认不丢。"""
+        self._write_tea_routine()
+        self.cli("plan", now="2026-11-13T06:00:00+08:00")
+        orig = rtc.atomic_write
+        calls: list[int] = []
+
+        def flaky(path, data, expected_rev=None, expected_digest=None):
+            if path == rtc.STATE:
+                calls.append(int(expected_rev or 0))
+                if len(calls) <= 2:
+                    raise rtc.Conflict("injected transient conflict")
+            return orig(path, data, expected_rev, expected_digest)
+
+        rtc.atomic_write = flaky
+        self.addCleanup(lambda: setattr(rtc, "atomic_write", orig))
+        rc, out, err = self._call_ack(window="tea")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out, "")
+        self.assertEqual(len(calls), 3, "两次瞬时冲突后第三次写入成功")
+        self.assertEqual(self.window("tea")["state"], "acked")
+        self.assertIn("重试", err)
+        self.assertEqual(self.intents()["intents"], [], "成功落地后意图清掉")
+
+    def test_ack_conflict_then_concurrent_ack_is_idempotent(self):
+        """#363：重试时目标已 acked → 幂等退 0，不 bump rev、不留第二条 history。"""
+        self._write_tea_routine()
+        self.cli("plan", now="2026-11-13T06:00:00+08:00")
+        orig = rtc.atomic_write
+        calls: list[int] = []
+
+        def concurrent(path, data, expected_rev=None, expected_digest=None):
+            if path == rtc.STATE:
+                calls.append(int(expected_rev or 0))
+                if len(calls) == 1:
+                    landed = rtc.load_state()
+                    assert landed is not None
+                    for w in landed["windows"]:
+                        if w["id"] == "tea":
+                            w["state"] = "acked"
+                            w["ackedAt"] = "2026-11-13T15:05:00+08:00"
+                    landed["rev"] = int(landed["rev"]) + 1
+                    orig(path, landed, expected_rev=expected_rev)
+                    raise rtc.Conflict("rev 已变：期望 1，实际 2")
+            return orig(path, data, expected_rev, expected_digest)
+
+        rtc.atomic_write = concurrent
+        self.addCleanup(lambda: setattr(rtc, "atomic_write", orig))
+        rc, out, err = self._call_ack(window="tea")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out, "")
+        self.assertEqual(len(calls), 1, "并发已确认后不得二次写入")
+        self.assertEqual(self.state()["rev"], 2)
+        self.assertEqual(self.window("tea")["state"], "acked")
+        self.assertEqual(self.intents()["intents"], [], "幂等成功也要清掉确认意图")
+
+    def test_ack_conflict_exhaustion_reports_attempts_and_rev(self):
+        """#363：3 次有界重试耗尽 → 退 2，stderr 给尝试次数与最后的 rev，意图保留。"""
+        self._write_tea_routine()
+        self.cli("plan", now="2026-11-13T06:00:00+08:00")
+        orig = rtc.atomic_write
+        calls: list[int] = []
+
+        def always_conflict(path, data, expected_rev=None, expected_digest=None):
+            if path == rtc.STATE:
+                calls.append(int(expected_rev or 0))
+                raise rtc.Conflict("injected permanent conflict")
+            return orig(path, data, expected_rev, expected_digest)
+
+        rtc.atomic_write = always_conflict
+        self.addCleanup(lambda: setattr(rtc, "atomic_write", orig))
+        rc, out, err = self._call_ack(window="tea")
+        self.assertEqual(rc, 2)
+        self.assertEqual(out, "")
+        self.assertEqual(len(calls), 4, "首次 + 3 次有界重试")
+        self.assertIn("最后 rev=1", err)
+        self.assertIn("4", err, "诊断须给尝试次数")
+        self.assertEqual(len(self.intents()["intents"]), 1)
+
+    def test_ack_retry_pins_same_window_id(self):
+        """#363：重试必须按同一 window id 重选，不能改确认到别的在响窗口。"""
+        r = base_routine()
+        r["alarmWindows"] = [
+            {
+                "id": "tea",
+                "label": "喝茶",
+                "start": "15:00",
+                "end": "15:25",
+                "intervalMin": 5,
+                "expectFires": 6,
+                "ackHints": ["好了"],
+            },
+            {
+                "id": "coffee",
+                "label": "咖啡",
+                "start": "14:50",
+                "end": "15:20",
+                "intervalMin": 5,
+                "expectFires": 7,
+                "ackHints": ["好了"],
+            },
+        ]
+        self.write_routine(r)
+        self.cli("plan", now="2026-11-13T06:00:00+08:00")
+        self.cli("due", now="2026-11-13T15:00:00+08:00")
+        orig = rtc.atomic_write
+        calls: list[int] = []
+
+        def shift_rank(path, data, expected_rev=None, expected_digest=None):
+            if path == rtc.STATE:
+                calls.append(int(expected_rev or 0))
+                if len(calls) == 1:
+                    landed = rtc.load_state()
+                    assert landed is not None
+                    for w in landed["windows"]:
+                        if w["id"] == "coffee":
+                            w["lastFiredAt"] = "2026-11-13T15:04:00+08:00"
+                    orig(path, landed, expected_rev=expected_rev)
+                    raise rtc.Conflict("injected transient conflict")
+            return orig(path, data, expected_rev, expected_digest)
+
+        rtc.atomic_write = shift_rank
+        self.addCleanup(lambda: setattr(rtc, "atomic_write", orig))
+        rc, _, err = self._call_ack()  # 自动挑选，首次选中 tea
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.window("tea")["state"], "acked", "重试仍应确认首次选中的 tea")
+        self.assertEqual(self.window("coffee")["state"], "ringing", "不得改确认到排名更高的 coffee")
+
+    # ---- #364 ----
+
+    def test_snooze_to_expired_same_day_slot_rejected(self):
+        """#364：终态窗口平移后仍已过期 → 退 3 且账本零写入。"""
+        r = base_routine()
+        r["alarmWindows"] = [
+            {
+                "id": "wake",
+                "label": "起床",
+                "start": "07:00",
+                "end": "07:25",
+                "intervalMin": 5,
+                "expectFires": 6,
+                "ackHints": ["起了"],
+            }
+        ]
+        self.write_routine(r)
+        self.cli("plan", now="2026-11-10T06:00:00+08:00")
+        self.cli("due", now="2026-11-10T12:30:00+08:00")
+        self.assertEqual(self.window("wake")["state"], "never_fired")
+        ledger = (self.ws / "state" / "alarms.json").read_bytes()
+        intents = self.ws / "state" / "intents.json"
+        self.assertFalse(intents.exists())
+
+        rc, out, err = self.cli(
+            "ack", "--window", "wake", "--snooze", "30", now="2026-11-10T13:00:00+08:00"
+        )
+        self.assertEqual(rc, 3, err)
+        self.assertEqual(out, "")
+        self.assertEqual((self.ws / "state" / "alarms.json").read_bytes(), ledger, "拒绝时账本一字未改")
+        self.assertFalse(intents.exists(), "拒绝时不得登记确认意图")
+        self.assertFalse(any(e["action"] == "snooze" for e in self.audit_events()))
+
+    def test_snooze_accepts_slot_still_covering_future_tick(self):
+        """#364：新槽的有效结束点（一次性含 90s 宽限）仍晚于 now 时允许平移。"""
+        r = base_routine()
+        r["alarmWindows"] = [
+            {
+                "id": "wake",
+                "label": "起床",
+                "start": "07:00",
+                "end": "07:25",
+                "intervalMin": 5,
+                "expectFires": 6,
+                "ackHints": ["起了"],
+                "oneOff": True,
+                "validFrom": "2026-11-10",
+                "validUntil": "2026-11-10",
+            }
+        ]
+        self.write_routine(r)
+        self.cli("plan", now="2026-11-10T06:00:00+08:00")
+        self.cli("due", now="2026-11-10T12:30:00+08:00")
+        self.assertEqual(self.window("wake")["state"], "never_fired")
+        # +30 分钟后 end=07:55；oneOff 宽限 90s → effective_end=07:56:30 > 07:56
+        rc, _, err = self.cli(
+            "ack", "--window", "wake", "--snooze", "30", now="2026-11-10T07:56:00+08:00"
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.window("wake")["start"], "2026-11-10T07:30:00+08:00")
+
+    # ---- #365 ----
+
+    def test_check_all_items_on_cancelled_window_keeps_terminal_state(self):
+        """#365：终态 cancelled 窗口不得被 check 复活为 acked / 补写 ackedAt。"""
+        r = base_routine()
+        r["alarmWindows"] = [
+            {
+                "id": "pack",
+                "label": "清点并带走",
+                "start": "20:00",
+                "end": "20:15",
+                "intervalMin": 5,
+                "expectFires": 1,
+                "ackHints": ["好了"],
+                "checklist": ["电饭煲", "电脑", "被子枕头", "牙膏"],
+            }
+        ]
+        self.write_routine(r)
+        self.cli("plan", now="2026-05-12T06:00:00+08:00")
+        self.cli("cancel", "--window", "pack", now="2026-05-12T20:00:00+08:00")
+        self.assertEqual(self.window("pack")["state"], "cancelled")
+        for i in range(1, 5):
+            rc, out, err = self.cli(
+                "check", "--window", "pack", "--item", str(i), now="2026-05-12T20:05:00+08:00"
+            )
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(out, "")
+        w = self.window("pack")
+        self.assertEqual(w["state"], "cancelled", "终态不得被 check 改写")
+        self.assertIsNone(w["ackedAt"], "终态不得补写 ackedAt")
+        self.assertEqual(len(w["checked"]), 4, "勾选记录本身仍可更新")
+
+    def test_check_all_items_on_never_fired_window_keeps_terminal_state(self):
+        """#365：never_fired 漏响终态同样不能被全勾复活。"""
+        r = base_routine()
+        r["alarmWindows"] = [
+            {
+                "id": "pack",
+                "label": "清点并带走",
+                "start": "20:00",
+                "end": "20:15",
+                "intervalMin": 5,
+                "expectFires": 1,
+                "ackHints": ["好了"],
+                "checklist": ["电饭煲", "电脑", "被子枕头", "牙膏"],
+            }
+        ]
+        self.write_routine(r)
+        self.cli("plan", now="2026-05-12T06:00:00+08:00")
+        self.cli("due", now="2026-05-12T20:20:00+08:00")
+        self.assertEqual(self.window("pack")["state"], "never_fired")
+        for i in range(1, 5):
+            rc, _, err = self.cli(
+                "check", "--window", "pack", "--item", str(i), now="2026-05-12T20:25:00+08:00"
+            )
+            self.assertEqual(rc, 0, err)
+        w = self.window("pack")
+        self.assertEqual(w["state"], "never_fired")
+        self.assertIsNone(w["ackedAt"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
