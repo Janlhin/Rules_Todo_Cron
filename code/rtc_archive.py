@@ -42,6 +42,7 @@ def _redact_remote(text: str) -> str:
     """抹掉 URL 内嵌的用户名密码/令牌，避免推送失败经 stderr/投递渠道泄露。"""
     return _URL_SECRET_RE.sub(r"\1\2:***@", str(text or ""))
 
+
 BACKUP_MARK = "state/.backup-last.json"
 
 BACKUP_GLOB = "RTC-*.zip"

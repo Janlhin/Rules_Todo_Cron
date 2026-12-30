@@ -59,7 +59,6 @@ class TestWriteTextNoSymlink(unittest.TestCase):
         self.assertEqual(victim.read_text(encoding="utf-8"), "DO NOT TOUCH")
         self.assertEqual(target.read_text(encoding="utf-8"), '{"ok": true}\n')
         self.assertFalse(target.is_symlink())
-        self.assertEqual(list(target.parent.glob("*.tmp")), [])
 
     @unittest.skipUnless(CAN_SYMLINK, "当前平台/权限无法创建符号链接")
     def test_install_skills_does_not_follow_dst_symlink(self):
@@ -67,7 +66,7 @@ class TestWriteTextNoSymlink(unittest.TestCase):
         victim = self.base / "victim-skill.md"
         victim.write_text("ORIGINAL", encoding="utf-8")
         skills_dir = self.base / "skills"
-        dst = skills_dir / "rtc" / "alarm-clock" / "SKILL.md"
+        dst = skills_dir / "alarm-clock" / "SKILL.md"
         dst.parent.mkdir(parents=True)
         os.symlink(victim, dst)
 

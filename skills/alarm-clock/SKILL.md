@@ -27,7 +27,7 @@ RTC 是「判断 + 写入」与「定时触发」分离的两层：
   $rtcText = @'
   <用户原话>
   '@
-  python "{{CODE_DIR}}\rtc.py" --workspace "{{WORKSPACE_DIR}}" ack --text $rtcText
+  python "{{CODE_DIR}}/rtc.py" --workspace "{{WORKSPACE_DIR}}" ack --text $rtcText
   ```
 - ❌ 不要手改 `{{WORKSPACE_DIR}}/rules/routines.json` 或任何 `.example` / `.md` 模板。
 - ❌ 现有命令表达不了的，**不要自己拼 JSON 补上**——停下来，说清「缺哪个参数」（如 `add-window` 没有「每 N 天」），等用户决定。写进时刻表的每个字都必须来自一条执行成功的命令行：手拼的配置不会报错，只会静默失效，等到该响那天才发现什么都没响。

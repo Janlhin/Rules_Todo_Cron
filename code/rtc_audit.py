@@ -130,9 +130,10 @@ def _rotate_locked(p: Path, stamp: datetime) -> Path | None:
     if not final.exists():
         fd, tmp = _unique_tmp(archive_dir, f".{name}.")
         try:
-            with os.fdopen(fd, "wb") as raw_fh, gzip.GzipFile(
-                filename="", mode="wb", fileobj=raw_fh, compresslevel=6
-            ) as fh:
+            with (
+                os.fdopen(fd, "wb") as raw_fh,
+                gzip.GzipFile(filename="", mode="wb", fileobj=raw_fh, compresslevel=6) as fh,
+            ):
                 fh.write(raw)
             os.replace(tmp, final)
         finally:

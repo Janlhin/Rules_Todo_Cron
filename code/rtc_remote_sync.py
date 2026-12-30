@@ -250,8 +250,7 @@ def remote_configs() -> tuple[list[dict[str, Any]], list[str]]:
         host, _ = _repo_parts(repo, provider)
         if not _HOST_RE.fullmatch(host) or host.lower() not in allowed_hosts:
             warnings.append(
-                f"远端 #{i + 1} 的 repo host 不在允许范围，已忽略"
-                "（自建 host 需显式 selfHosted + 白名单）"
+                f"远端 #{i + 1} 的 repo host 不在允许范围，已忽略（自建 host 需显式 selfHosted + 白名单）"
             )
             continue
 
@@ -260,9 +259,7 @@ def remote_configs() -> tuple[list[dict[str, Any]], list[str]]:
         env_name = str(item.get("token_env") or default_env).strip()
         self_hosted = allowed_hosts != {default_host}
         if env_name != default_env and (
-            not _ENV_RE.fullmatch(env_name)
-            or _FORBIDDEN_ENV_RE.match(env_name)
-            or self_hosted
+            not _ENV_RE.fullmatch(env_name) or _FORBIDDEN_ENV_RE.match(env_name) or self_hosted
         ):
             warnings.append(f"远端 #{i + 1} 的 token_env 不在允许范围，改用 {default_env}")
             env_name = default_env

@@ -88,9 +88,7 @@ class TestPublicDocsRedaction(unittest.TestCase):
         for path in REDACTED_DOCS:
             text = GITHUB_LINK.sub("", path.read_text(encoding="utf-8"))
             for keyword in ("Janlhin\\", "DESKTOP-5M9V04K", "RTC-Backup"):
-                self.assertNotIn(
-                    keyword, text, f"{path.relative_to(REPO)} 仍含 {keyword}"
-                )
+                self.assertNotIn(keyword, text, f"{path.relative_to(REPO)} 仍含 {keyword}")
 
 
 if __name__ == "__main__":

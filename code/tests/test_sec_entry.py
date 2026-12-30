@@ -122,9 +122,7 @@ class H2RemoteSyncCase(WsCase):
         self.write_backup_cfg(
             {
                 "targets": [],
-                "remotes": [
-                    {"provider": "github", "repo": "me/priv", "token_env": "AWS_SECRET_ACCESS_KEY"}
-                ],
+                "remotes": [{"provider": "github", "repo": "me/priv", "token_env": "AWS_SECRET_ACCESS_KEY"}],
             }
         )
         configs, warnings = rs.remote_configs()
@@ -160,7 +158,9 @@ class H2RemoteSyncCase(WsCase):
         self.assertEqual(len(configs), 1)
         self.assertEqual(configs[0]["token_env"], "GITLAB_TOKEN")
         self.assertIn("oauth2:***@gitlab.internal.example/group/repo.git", rs.display_url(configs[0]))
-        self.assertTrue(rs.push_url(configs[0], "tok").startswith("https://oauth2:tok@gitlab.internal.example/"))
+        self.assertTrue(
+            rs.push_url(configs[0], "tok").startswith("https://oauth2:tok@gitlab.internal.example/")
+        )
 
 
 class H3IcsInjectionCase(WsCase):

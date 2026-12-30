@@ -55,9 +55,7 @@ def _render_entries(entries: list[dict[str, Any]]) -> list[str]:
         st = _sanitize_untrusted(str(h.get("state") or ""))
         fires = int(h.get("fires") or 0)
         reason = h.get("missedReason")
-        word = (
-            _sanitize_untrusted(brief._REASON_WORD.get(str(reason), str(reason or ""))) if reason else ""
-        )
+        word = _sanitize_untrusted(brief._REASON_WORD.get(str(reason), str(reason or ""))) if reason else ""
         extra = f"（{word}）" if word else ""
         lines.append(f"  - {label} = {st}，响 {fires} 次{extra}")
     return lines
