@@ -331,5 +331,146 @@ class ConcurrentSnapshotCase(unittest.TestCase):
         self.assertEqual([e["uid"] for e in ics.load_all_events(self.ws)], [ev_b["uid"]])
 
 
+def _calendar(body: str) -> str:
+    return "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n" + body + "END:VCALENDAR\r\n"
+
+
+class MalformedAndInjectionCase(unittest.TestCase):
+    """#375 RFC 5545 解析边界 + #342/#352 CRLF 注入防护。"""
+
+    def setUp(self):
+        self.ws = Path(tempfile.mkdtemp(prefix="rtc-ics-malformed-"))
+
+    def tearDown(self):
+        shutil.rmtree(self.ws, ignore_errors=True)
+
+    def test_value_date_start_and_exclusive_end(self):
+        raw = _calendar(
+            "BEGIN:VEVENT\r\nUID:allday-1\r\n"
+            "DTSTART;VALUE=DATE:20261225\r\nDTEND;VALUE=DATE:20261226\r\n"
+            "SUMMARY:Christmas\r\nEND:VEVENT\r\n"
+        )
+        ev = _parse_one(raw)
+        self.assertEqual(ev["start"], "2026-12-25T00:00:00+00:00")
+        self.assertEqual(ev["end"], "2026-12-26T00:00:00+00:00")
+
+    def test_value_date_without_dtend_defaults_one_day(self):
+        raw = _calendar(
+            "BEGIN:VEVENT\r\nUID:allday-2\r\nDTSTART;VALUE=DATE:20261225\r\nEND:VEVENT\r\n"
+        )
+        ev = _parse_one(raw)
+        self.assertEqual(ev["start"], "2026-12-25T00:00:00+00:00")
+        self.assertEqual(ev["end"], "2026-12-26T00:00:00+00:00")
+
+    def test_value_date_time_and_quoted_tzid(self):
+        raw = _calendar(
+            "BEGIN:VEVENT\r\nUID:quoted-1\r\n"
+            'DTSTART;VALUE=DATE-TIME;TZID="Asia/Shanghai":20261225T090000\r\n'
+            'DTEND;VALUE=DATE-TIME;TZID="Asia/Shanghai":20261225T100000\r\n'
+            "END:VEVENT\r\n"
+        )
+        ev = _parse_one(raw)
+        self.assertEqual(ev["start"], "2026-12-25T09:00:00+08:00")
+        self.assertEqual(ev["end"], "2026-12-25T10:00:00+08:00")
+        self.assertEqual(ev["tzid"], "Asia/Shanghai")
+
+    def test_quoted_param_with_semicolon_and_colon_in_value(self):
+        name, params, value = ics._split_property(
+            'ATTACH;FMTTYPE="text/plain;charset=utf-8";VALUE=URI:https://example.com/a.ics'
+        )
+        self.assertEqual(name, "ATTACH")
+        self.assertEqual(params["FMTTYPE"], "text/plain;charset=utf-8")
+        self.assertEqual(params["VALUE"], "URI")
+        self.assertEqual(value, "https://example.com/a.ics")
+
+    def test_rev_ascii_digit_and_non_ascii_digits(self):
+        for raw_rev, expected in (("42", 42), ("²", "²"), ("１２３", "１２３")):
+            with self.subTest(rev=raw_rev):
+                raw = _calendar(
+                    "BEGIN:VEVENT\r\nUID:rev-1\r\nDTSTART:20261225T090000Z\r\n"
+                    f"X-RTC-REV:{raw_rev}\r\nEND:VEVENT\r\n"
+                )
+                self.assertEqual(_parse_one(raw)["rev"], expected)
+
+    def test_rev_huge_ascii_digits_raises_controlled_ics_error(self):
+        raw = _calendar(
+            "BEGIN:VEVENT\r\nUID:rev-huge\r\nDTSTART:20261225T090000Z\r\n"
+            f"X-RTC-REV:{'9' * 5000}\r\nEND:VEVENT\r\n"
+        )
+        with self.assertRaises(ics.IcsError):
+            ics.parse_events(raw)
+
+    def test_malformed_dt_raises_ics_error_with_vevent_index(self):
+        for bad in ("20261340T090000Z", "20261225T999999Z", "202612"):
+            with self.subTest(dt=bad):
+                raw = _calendar(
+                    "BEGIN:VEVENT\r\nUID:bad-dt\r\nDTSTART:20261224T090000Z\r\n"
+                    f"DTEND:{bad}\r\nEND:VEVENT\r\n"
+                )
+                with self.assertRaisesRegex(ics.IcsError, "第 1 个 VEVENT"):
+                    ics.parse_events(raw)
+        raw = _calendar(
+            "BEGIN:VEVENT\r\nUID:bad-type\r\nDTSTART;VALUE=PERIOD:20261225T090000Z\r\nEND:VEVENT\r\n"
+        )
+        with self.assertRaises(ics.IcsError):
+            ics.parse_events(raw)
+
+    def test_read_file_bad_date_non_utf8_and_oversize(self):
+        cal = self.ws / "calendar"
+        cal.mkdir()
+        path = cal / "2026.ics"
+        path.write_text(
+            _calendar("BEGIN:VEVENT\r\nUID:bad\r\nDTSTART:20261225T990000Z\r\nEND:VEVENT\r\n"),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ics.IcsError, "2026.ics"):
+            ics.read_file(path)
+
+        path.write_bytes(b"\xff\xfe\x00not-utf8")
+        with self.assertRaisesRegex(ics.IcsError, "UTF-8"):
+            ics.read_file(path)
+
+        path.write_bytes(b"X" * (ics.MAX_ICS_BYTES + 1))
+        with self.assertRaisesRegex(ics.IcsError, "上限"):
+            ics.read_file(path)
+
+    def test_uid_crlf_is_escaped_not_injected(self):
+        ev = make_event(uid="u1\r\nBEGIN:VEVENT\r\nUID:injected")
+        text = ics.render_calendar([ev], year=2026)
+        lines = ics.unfold(text)
+        self.assertEqual(lines.count("BEGIN:VEVENT"), 1)
+        self.assertEqual(lines.count("END:VEVENT"), 1)
+        back = _parse_one(text)
+        self.assertEqual(back["uid"], ev["uid"].replace("\r\n", "\n"))
+
+    def test_structural_fields_reject_crlf_and_nul(self):
+        with self.assertRaises(ics.IcsError):
+            ics.render_calendar([make_event(rrule="FREQ=DAILY\r\nBEGIN:VEVENT\r\nUID:injected")], year=2026)
+        with self.assertRaises(ics.IcsError):
+            bad_unknown = ["X-OTHER:ok\r\nBEGIN:VEVENT\r\nUID:injected"]
+            ics.render_calendar([make_event(unknown=bad_unknown)], year=2026)
+        with self.assertRaises(ics.IcsError):
+            ics.render_calendar([make_event(summary="含 NUL\x00字符")], year=2026)
+        with self.assertRaises(ics.IcsError):
+            ics.fold("UID:x\r\nBEGIN:VEVENT")
+        with self.assertRaises(ics.IcsError):
+            ics._validate_tzid("Asia/Shanghai\r\nBEGIN:VEVENT")
+
+    def test_windows_crcrlf_fold_continuation_survives_roundtrip(self):
+        """Windows 下 Path.write_text 会把 CRLF 写成 CRCRLF，折行续行不得被拆坏。"""
+        ev = make_event(reminderPolicy={"preRemind": None, "ddlLadder": None, "snooze": None})
+        text = ics.render_calendar([ev], year=2026).replace("\r\n", "\r\r\n")
+        back = _parse_one(text)
+        self.assertEqual(back["reminderPolicy"], ev["reminderPolicy"])
+
+    def test_unknown_line_with_control_char_in_external_ics_is_rejected(self):
+        raw = _calendar(
+            "BEGIN:VEVENT\r\nUID:x\r\nDTSTART:20261225T090000Z\r\n"
+            "X-OTHER:ok\x00evil\r\nEND:VEVENT\r\n"
+        )
+        with self.assertRaises(ics.IcsError):
+            ics.parse_events(raw)
+
+
 if __name__ == "__main__":
     unittest.main()
