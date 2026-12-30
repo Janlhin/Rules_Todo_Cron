@@ -4,16 +4,28 @@
 #   2. rtc_wake.py：出恢复素材，交给宿主以 agent 模式拉起模型。
 # 本脚本只按顺序跑这两条；真正调模型、写宿主执行记录（executions.db）由宿主完成。
 # 若 python 不在 PATH，把下面两处 `python` 换成解释器绝对路径。
+# 路径可用环境变量 RTC_WORKSPACE / RTC_CODE_DIR 覆盖；未设置时使用安装时填死的安全字面量。
 
-$ErrorActionPreference = 'Continue'
-$Workspace = '{{WORKSPACE_DIR}}'
-$Scripts = '{{CODE_DIR}}'
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $false
+$Workspace = if ($env:RTC_WORKSPACE) { $env:RTC_WORKSPACE } else { '{{WORKSPACE_DIR}}' }
+$Scripts = if ($env:RTC_CODE_DIR) { $env:RTC_CODE_DIR } else { '{{CODE_DIR}}' }
 
-python (Join-Path $Scripts 'rtc.py') --workspace $Workspace due --bootstrap
-$bootstrapRc = $LASTEXITCODE
+try {
+    python (Join-Path $Scripts 'rtc.py') --workspace $Workspace due --bootstrap
+    $bootstrapRc = $LASTEXITCODE
+    if ($null -eq $bootstrapRc -or $bootstrapRc -ne 0) {
+        throw "due --bootstrap 执行失败（exit $bootstrapRc）"
+    }
 
-python (Join-Path $Scripts 'rtc_wake.py') --workspace $Workspace
-$wakeRc = $LASTEXITCODE
-
-if ($bootstrapRc -ne 0) { exit $bootstrapRc }
-exit $wakeRc
+    python (Join-Path $Scripts 'rtc_wake.py') --workspace $Workspace
+    $wakeRc = $LASTEXITCODE
+    if ($null -eq $wakeRc -or $wakeRc -ne 0) {
+        throw "rtc_wake.py 执行失败（exit $wakeRc）"
+    }
+    exit 0
+}
+catch {
+    [Console]::Error.WriteLine("开机唤醒钩子失败：$($_.Exception.Message)")
+    exit 1
+}
