@@ -1111,5 +1111,73 @@ class TestVtodoExport(TasksCase):
         self.assertIn("交周报", (self.ws / "tasks.md").read_text(encoding="utf-8"))
 
 
+class TestMirrorAtomicity(TasksCase):
+    """#366：镜像重建必须持有 rtc.db 写锁覆盖「读快照 → 建镜像 → 打指纹」。"""
+
+    def setUp(self):
+        import rtc_core as core
+        import rtc_db as state_db
+
+        super().setUp()
+        self.core = core
+        self.state_db = state_db
+        self.old_ws = getattr(core, "WORKSPACE", None)
+        core.WORKSPACE = self.ws
+
+    def tearDown(self):
+        self.core.WORKSPACE = self.old_ws
+        shutil.rmtree(self.ws, ignore_errors=True)
+
+    def _insert(self, tid: str, title: str) -> None:
+        con = self.state_db.tasks_write_connection(self.ws)
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            con.execute(
+                "INSERT OR REPLACE INTO tasks(id, title, status, source, created_ts, updated_ts) "
+                "VALUES(?,?,?,?,?,?)",
+                (tid, title, "open", "tasks.md", NOW, NOW),
+            )
+            con.execute("COMMIT")
+        finally:
+            con.close()
+
+    def test_mirror_tasks_holds_write_lock_across_rebuild(self):
+        from unittest.mock import patch
+
+        self._insert("td-first", "第一条")
+        observed: list[str] = []
+        real_write = self.state_db._sqlite_mirror_write
+
+        def probe(path: Path, builder: object) -> None:
+            # 临界区内另一连接试图写 rtc.db：若未持锁会立即成功并造成快照交错。
+            other = sqlite3.connect(self.state_db.db_path(self.ws), timeout=0.2)
+            try:
+                other.execute("BEGIN IMMEDIATE")
+                observed.append("acquired")
+                other.execute("COMMIT")
+            except sqlite3.OperationalError:
+                observed.append("locked")
+            finally:
+                other.close()
+            real_write(path, builder)
+
+        with patch.object(self.state_db, "_sqlite_mirror_write", probe):
+            self.state_db.mirror_tasks(self.ws)
+        self.assertEqual(observed, ["locked"], "镜像重建期间必须持有 rtc.db 写锁")
+
+        self._insert("td-second", "第二条")
+        self.state_db.mirror_tasks(self.ws)
+        titles = {r["title"] for r in self.rows()}
+        self.assertEqual(titles, {"第一条", "第二条"})
+        con = self.state_db.connect(self.ws)
+        try:
+            assert con is not None
+            self.assertFalse(
+                self.state_db._mirror_changed(con, self.state_db.TASKS_REL, self.ws / "state/tasks.db")
+            )
+        finally:
+            con.close()
+
+
 if __name__ == "__main__":
     unittest.main()
