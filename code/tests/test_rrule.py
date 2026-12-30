@@ -120,6 +120,30 @@ class TestParse(unittest.TestCase):
         with self.assertRaises(RruleError):
             parse_rrule("FREQ=DAILY;UNTIL=not-a-time")
 
+    def test_bysetpos_parsed(self):
+        rule = parse_rrule("FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1,1")
+        self.assertEqual(rule.bysetpos, (-1, 1))
+
+    def test_bysetpos_zero_rejected(self):
+        with self.assertRaises(RruleError):
+            parse_rrule("FREQ=MONTHLY;BYDAY=MO;BYSETPOS=0")
+
+    def test_bysetpos_without_by_part_rejected(self):
+        with self.assertRaises(RruleError):
+            parse_rrule("FREQ=MONTHLY;BYSETPOS=-1")
+
+    def test_bysetpos_out_of_range_rejected(self):
+        with self.assertRaises(RruleError):
+            parse_rrule("FREQ=YEARLY;BYDAY=MO;BYSETPOS=367")
+
+    def test_calendar_extension_parsed_and_validated(self):
+        rule = parse_rrule("FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR,SA,SU;BYSETPOS=-1;X-RTC-CALENDAR=CN-WORKDAY")
+        self.assertEqual(rule.calendar, "CN-WORKDAY")
+        with self.assertRaises(RruleError):
+            parse_rrule("FREQ=MONTHLY;BYDAY=MO;BYSETPOS=-1;X-RTC-CALENDAR=US-FEDERAL")
+        with self.assertRaises(RruleError):
+            parse_rrule("FREQ=MONTHLY;BYDAY=MO;X-RTC-CALENDAR=CN-WORKDAY")
+
 
 class TestExpandDaily(unittest.TestCase):
     def test_daily_within_window_keeps_tz_and_order(self):
@@ -390,6 +414,71 @@ class TestCrossYear(unittest.TestCase):
                 "2027-01-04 Mon",
             ],
         )
+
+
+class TestBySetPos(unittest.TestCase):
+    """RFC 5545 BYSETPOS 与中国法定节假日 / 调休工作日历。"""
+
+    def test_monthly_last_weekday(self):
+        ds = _dt(2026, 11, 1, 9, 0)
+        out = expand_occurrences(
+            ds,
+            parse_rrule("FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1"),
+            _dt(2026, 11, 1),
+            _dt(2027, 3, 1),
+        )
+        self.assertEqual(
+            _dates(out), ["2026-11-30 09:00", "2026-12-31 09:00", "2027-01-29 09:00", "2027-02-26 09:00"]
+        )
+
+    def test_monthly_last_workday_uses_china_holidays_and_makeup_days(self):
+        # 2026-02-28 是春节调休补班（周六），按中国工作日历是 2 月最后一个工作日；
+        # 2026-05-29 是劳动节假期后最后一个工作日（5/30 为普通周末）。
+        ds = _dt(2026, 1, 1, 9, 0)
+        out = expand_occurrences(
+            ds,
+            parse_rrule("FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR,SA,SU;BYSETPOS=-1;X-RTC-CALENDAR=CN-WORKDAY"),
+            _dt(2026, 1, 1),
+            _dt(2026, 6, 1),
+        )
+        self.assertEqual(
+            _dates(out),
+            [
+                "2026-01-30 09:00",
+                "2026-02-28 09:00",
+                "2026-03-31 09:00",
+                "2026-04-30 09:00",
+                "2026-05-29 09:00",
+            ],
+        )
+
+    def test_yearly_nth_weekday_of_year(self):
+        # 当年第 3 个周三 = 1 月 1 日起第 3 周（周一为周起点）的周三。
+        ds = _dt(2026, 1, 1, 9, 0)
+        out = expand_occurrences(
+            ds, parse_rrule("FREQ=YEARLY;BYDAY=WE;BYSETPOS=3"), _dt(2026, 1, 1), _dt(2029, 1, 1)
+        )
+        self.assertEqual([o.date().isoformat() for o in out], ["2026-01-21", "2027-01-20", "2028-01-19"])
+
+    def test_bysetpos_weekly_interval_two(self):
+        # 隔周周一、周五各一次：BYSETPOS 在每一个 2 周周期内取第 1 个与最后 1 个。
+        ds = _dt(2026, 11, 30, 9, 0)
+        out = expand_occurrences(
+            ds,
+            parse_rrule("FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE,FR;BYSETPOS=1,-1"),
+            _dt(2026, 11, 30),
+            _dt(2026, 12, 28),
+        )
+        self.assertEqual(
+            _dates(out), ["2026-11-30 09:00", "2026-12-04 09:00", "2026-12-14 09:00", "2026-12-18 09:00"]
+        )
+
+    def test_bysetpos_out_of_range_position_skipped(self):
+        ds = _dt(2026, 1, 1, 9, 0)
+        out = expand_occurrences(
+            ds, parse_rrule("FREQ=YEARLY;BYDAY=MO;BYSETPOS=53"), _dt(2026, 1, 1), _dt(2027, 1, 1)
+        )
+        self.assertEqual(out, [])
 
 
 class TestDST(unittest.TestCase):
