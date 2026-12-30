@@ -28,6 +28,9 @@ RECOVERY_STALE_MIN = 10
 # （当天窗口过期）并列，查账时能分开看。
 OUTAGE_REASON = "host_outage"
 
+# 畸形 planDate（如 0001-01-01）最多回溯这么多天，避免逐日构造窗口拖垮 due。
+MAX_RECOVERY_LOOKBACK_DAYS = 14
+
 
 @dataclass
 class RecoveryReport:
@@ -115,6 +118,7 @@ def collect_missed(
     except ValueError:
         return []
     today = now.date()
+    start_day = max(start_day, today - timedelta(days=MAX_RECOVERY_LOOKBACK_DAYS))
     paused = core.load_pause()
     missed: list[dict[str, Any]] = []
     d = start_day + timedelta(days=1)

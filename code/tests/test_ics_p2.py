@@ -355,9 +355,7 @@ class MalformedAndInjectionCase(unittest.TestCase):
         self.assertEqual(ev["end"], "2026-12-26T00:00:00+00:00")
 
     def test_value_date_without_dtend_defaults_one_day(self):
-        raw = _calendar(
-            "BEGIN:VEVENT\r\nUID:allday-2\r\nDTSTART;VALUE=DATE:20261225\r\nEND:VEVENT\r\n"
-        )
+        raw = _calendar("BEGIN:VEVENT\r\nUID:allday-2\r\nDTSTART;VALUE=DATE:20261225\r\nEND:VEVENT\r\n")
         ev = _parse_one(raw)
         self.assertEqual(ev["start"], "2026-12-25T00:00:00+00:00")
         self.assertEqual(ev["end"], "2026-12-26T00:00:00+00:00")
@@ -404,8 +402,7 @@ class MalformedAndInjectionCase(unittest.TestCase):
         for bad in ("20261340T090000Z", "20261225T999999Z", "202612"):
             with self.subTest(dt=bad):
                 raw = _calendar(
-                    "BEGIN:VEVENT\r\nUID:bad-dt\r\nDTSTART:20261224T090000Z\r\n"
-                    f"DTEND:{bad}\r\nEND:VEVENT\r\n"
+                    f"BEGIN:VEVENT\r\nUID:bad-dt\r\nDTSTART:20261224T090000Z\r\nDTEND:{bad}\r\nEND:VEVENT\r\n"
                 )
                 with self.assertRaisesRegex(ics.IcsError, "第 1 个 VEVENT"):
                     ics.parse_events(raw)
@@ -465,8 +462,7 @@ class MalformedAndInjectionCase(unittest.TestCase):
 
     def test_unknown_line_with_control_char_in_external_ics_is_rejected(self):
         raw = _calendar(
-            "BEGIN:VEVENT\r\nUID:x\r\nDTSTART:20261225T090000Z\r\n"
-            "X-OTHER:ok\x00evil\r\nEND:VEVENT\r\n"
+            "BEGIN:VEVENT\r\nUID:x\r\nDTSTART:20261225T090000Z\r\nX-OTHER:ok\x00evil\r\nEND:VEVENT\r\n"
         )
         with self.assertRaises(ics.IcsError):
             ics.parse_events(raw)

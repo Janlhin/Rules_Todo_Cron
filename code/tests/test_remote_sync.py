@@ -115,7 +115,11 @@ class RemoteSyncCase(unittest.TestCase):
         self.assertEqual(
             (configs[1]["branch"], configs[1]["path"], configs[1]["enabled"]), ("dev", "snap", False)
         )
-        self.assertEqual(configs[2]["token_env"], "MY_HF")
+        self.assertEqual(configs[2]["token_env"], "HF_TOKEN", "未获可信批准时回落默认 env")
+
+        with mock.patch.dict(os.environ, {"RTC_REMOTE_TOKEN_ENV": "MY_HF"}):
+            approved, _ = rs.remote_configs()
+        self.assertEqual(approved[2]["token_env"], "MY_HF", "可信环境变量批准后才允许自定义 env")
 
         blob = "\n".join(warnings)
         self.assertNotIn("PLAINTEXT-LEAK", blob, "告警不能回显误写的 token")
@@ -146,15 +150,16 @@ class RemoteSyncCase(unittest.TestCase):
                 "huggingface.co/me/hf.git",
             ),
         ]
-        for item, user, suffix in cases:
-            cfg = {**base, **item}
-            url = rs.push_url(cfg, secret)
-            self.assertTrue(url.startswith(f"https://{user}:"))
-            self.assertTrue(url.endswith(f"@{suffix}"), url)
-            self.assertIn(quote(secret, safe=""), url)
-            shown = rs.display_url(cfg)
-            self.assertIn(":***@", shown)
-            self.assertNotIn(secret, shown)
+        with mock.patch.dict(os.environ, {"RTC_REMOTE_ALLOWED_HOSTS": "gitlab.example.com"}):
+            for item, user, suffix in cases:
+                cfg = {**base, **item}
+                url = rs.push_url(cfg, secret)
+                self.assertTrue(url.startswith(f"https://{user}:"))
+                self.assertTrue(url.endswith(f"@{suffix}"), url)
+                self.assertIn(quote(secret, safe=""), url)
+                shown = rs.display_url(cfg)
+                self.assertIn(":***@", shown)
+                self.assertNotIn(secret, shown)
 
     def test_redact_handles_plain_and_encoded(self):
         secret = "a/b+c=d"

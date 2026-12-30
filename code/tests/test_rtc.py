@@ -8118,9 +8118,7 @@ class TestCoreBlockingFixes(RtcCase):
         intents = self.ws / "state" / "intents.json"
         self.assertFalse(intents.exists())
 
-        rc, out, err = self.cli(
-            "ack", "--window", "wake", "--snooze", "30", now="2026-11-10T13:00:00+08:00"
-        )
+        rc, out, err = self.cli("ack", "--window", "wake", "--snooze", "30", now="2026-11-10T13:00:00+08:00")
         self.assertEqual(rc, 3, err)
         self.assertEqual(out, "")
         self.assertEqual((self.ws / "state" / "alarms.json").read_bytes(), ledger, "拒绝时账本一字未改")
@@ -8149,9 +8147,7 @@ class TestCoreBlockingFixes(RtcCase):
         self.cli("due", now="2026-11-10T12:30:00+08:00")
         self.assertEqual(self.window("wake")["state"], "never_fired")
         # +30 分钟后 end=07:55；oneOff 宽限 90s → effective_end=07:56:30 > 07:56
-        rc, _, err = self.cli(
-            "ack", "--window", "wake", "--snooze", "30", now="2026-11-10T07:56:00+08:00"
-        )
+        rc, _, err = self.cli("ack", "--window", "wake", "--snooze", "30", now="2026-11-10T07:56:00+08:00")
         self.assertEqual(rc, 0, err)
         self.assertEqual(self.window("wake")["start"], "2026-11-10T07:30:00+08:00")
 

@@ -53,6 +53,8 @@ _WEEKDAYS = {"MO": 0, "TU": 1, "WE": 2, "TH": 3, "FR": 4, "SA": 5, "SU": 6}
 # 抛 ExpansionLimit。两者都是兜底，正常规则（COUNT/UNTIL/窄窗口）触不到。
 MAX_OCCURRENCES = 100_000
 MAX_SCAN_YEARS = 100
+# INTERVAL 上界：100 年的日数，足以覆盖任何现实周期，同时避免 timedelta 溢出。
+MAX_INTERVAL = 36600
 
 _BYDAY_RE = re.compile(r"^([+-]?\d{1,2})?(MO|TU|WE|TH|FR|SA|SU)$")
 
@@ -203,8 +205,8 @@ def parse_rrule(text: str) -> Rrule:
     interval = 1
     if "INTERVAL" in pairs:
         interval = _parse_int(pairs.pop("INTERVAL"), "INTERVAL")
-        if interval < 1:
-            _fail(f"INTERVAL 必须 ≥ 1，收到 {interval}")
+        if not 1 <= interval <= MAX_INTERVAL:
+            _fail(f"INTERVAL 必须落在 1..{MAX_INTERVAL}，收到 {interval}")
 
     count: int | None = None
     if "COUNT" in pairs:

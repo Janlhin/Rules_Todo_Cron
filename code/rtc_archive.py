@@ -21,6 +21,7 @@ import time
 import zipfile
 from collections.abc import Iterator
 from datetime import date, datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,18 @@ import rtc_core as core
 # 按天数滚动删除；成功时完全静默，失败才说话。
 
 BACKUP_CFG = "rules/backup.json"
+
+# git.remotes 允许完整 URL；推送失败的报错里不能把 user:token@host 原样带回 stderr。
+# 用户名可为空（`https://:<TOKEN>@host`），大小写不敏感；query 里的令牌参数也要抹掉。
+_URL_SECRET_RE = re.compile(r"(https?://)([^/@\s:]*):([^/@\s]+)@", re.IGNORECASE)
+_QUERY_SECRET_RE = re.compile(r"(?i)([?&](?:access_token|private_token|token|password)=)[^&\s\"'<>]+")
+
+
+def _redact_remote(text: str) -> str:
+    """抹掉 URL 内嵌的用户名密码/令牌与 query 令牌，避免 stderr/投递渠道泄露。"""
+    out = _URL_SECRET_RE.sub(r"\1\2:***@", str(text or ""))
+    return _QUERY_SECRET_RE.sub(r"\1***", out)
+
 
 BACKUP_MARK = "state/.backup-last.json"
 
@@ -415,9 +428,11 @@ def backup_now(targets: list[Path], keep: int, day: str) -> tuple[list[Path], li
                 if dst.exists():
                     existing.append(dst)
                     continue
-                tmp = dst.with_name(dst.name + ".tmp")
+                tmp = ""
                 try:
                     t.mkdir(parents=True, exist_ok=True)
+                    fd, tmp = tempfile.mkstemp(dir=str(t), prefix=f".{dst.name}.", suffix=".tmp")
+                    os.close(fd)
                     with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
                         for src, arc in members:
                             z.write(src, arc)
@@ -426,23 +441,30 @@ def backup_now(targets: list[Path], keep: int, day: str) -> tuple[list[Path], li
                             raise OSError(f"回读校验失败：{dst}")
                         if len(z.namelist()) != len(members):
                             raise OSError(f"条目数不符：{len(z.namelist())}/{len(members)}")
-                    os.replace(tmp, dst)
+                    core._wait_out_sharing(partial(os.replace, tmp, dst))
                     written.append(dst)
                 except (OSError, ValueError) as e:
                     errors.append(f"{t} 写入失败：{e}")
                     try:
-                        if tmp.exists():
-                            tmp.unlink()
+                        if tmp and os.path.exists(tmp):
+                            os.unlink(tmp)
                     except OSError:
                         pass
                     continue
     except (OSError, ValueError, sqlite3.Error) as e:
-        # 快照阶段失败：不产生任何 zip，清掉可能残留的半成品 tmp。
+        # 快照阶段失败：不产生任何 zip，清掉可能残留的半成品 tmp（含 mkstemp 随机名）。
         errors.append(f"SQLite 一致性快照失败（放弃本次冷备）：{e}")
         for t in targets:
-            tmp = t / f"{prefix}-{day.replace('-', '')}.zip.tmp"
-            with contextlib.suppress(OSError):
-                tmp.unlink()
+            try:
+                for pattern in (
+                    f".{prefix}-{day.replace('-', '')}.zip.*.tmp",
+                    f"{prefix}-{day.replace('-', '')}.zip.tmp",
+                ):
+                    for stale in t.glob(pattern):
+                        with contextlib.suppress(OSError):
+                            stale.unlink()
+            except OSError:
+                pass
         return [], [], errors
 
     # 每个目标盘只留最近 keep 份（新旧前缀合并计数）。
@@ -813,7 +835,9 @@ def git_archive(now: datetime) -> tuple[bool, list[str]]:
             _git(["pull", "--rebase", target, branch], repo)
             rc2, out2 = _git(["push", target, f"HEAD:{branch}"], repo)
             if rc2 != 0:
-                errors.append(f"推送到 {remote} 失败：{out2[-300:] or out[-300:]}")
+                errors.append(
+                    f"推送到 {_redact_remote(remote)} 失败：{_redact_remote(out2[-300:] or out[-300:])}"
+                )
     return not errors, errors
 
 

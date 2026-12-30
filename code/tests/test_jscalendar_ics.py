@@ -455,11 +455,7 @@ class Rfc5545DateParsingCase(unittest.TestCase):
             "CREATED:2026-99-99T99:99:99Z",
         ):
             with self.subTest(line=line):
-                dtstart = (
-                    line
-                    if line.startswith("DTSTART")
-                    else "DTSTART;TZID=Asia/Shanghai:20261201T070000"
-                )
+                dtstart = line if line.startswith("DTSTART") else "DTSTART;TZID=Asia/Shanghai:20261201T070000"
                 extra = "" if line.startswith("DTSTART") else f"{line}\r\n"
                 text = (
                     "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//R//C\r\nCALSCALE:GREGORIAN\r\n"

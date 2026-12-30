@@ -31,6 +31,7 @@ import os
 import re
 import sqlite3
 import sys
+import tempfile
 from collections.abc import Iterator
 from copy import deepcopy
 from datetime import datetime
@@ -63,9 +64,7 @@ AUDIT_ARCHIVE_DIR = "archive"
 AUDIT_ARCHIVE_PREFIX = "audit-"
 
 # 轮转名格式：audit-<墙钟>-<单调序号>-<内容哈希>.jsonl.gz；序号保证同秒多次轮转不撞名。
-_ARCHIVE_NAME_RE = re.compile(
-    r"^audit-\d{8}T\d{6}-(\d{6})-[0-9a-f]{8}\.jsonl\.gz$"
-)
+_ARCHIVE_NAME_RE = re.compile(r"^audit-\d{8}T\d{6}-(\d{6})-[0-9a-f]{8}\.jsonl\.gz$")
 
 # actor 取值：谁做的。
 # - program：确定性 cron / 程序自动写（plan / due / recovery / 预排激活…）
@@ -109,6 +108,13 @@ def archive_paths() -> list[Path]:
     return _archive_paths_for(audit_path())
 
 
+def _unique_tmp(parent: Path, prefix: str, suffix: str = ".tmp") -> tuple[int, Path]:
+    """创建 O_EXCL 唯一临时文件，返回 (fd, path)，避免可预测名称与符号链接跟随。"""
+    parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=str(parent), prefix=prefix, suffix=suffix)
+    return fd, Path(name)
+
+
 def _next_archive_seq(archive_dir: Path) -> int:
     """从既有分片推导下一个单调序号，避免同秒撞名或覆盖旧分片。"""
     seq = 0
@@ -135,30 +141,28 @@ def _rotate_locked(p: Path, stamp: datetime) -> Path | None:
     archive_dir.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha256(raw).hexdigest()[:8]
     seq = _next_archive_seq(archive_dir)
-    name = (
-        f"{AUDIT_ARCHIVE_PREFIX}{stamp.astimezone().strftime('%Y%m%dT%H%M%S')}"
-        f"-{seq:06d}-{digest}.jsonl.gz"
-    )
+    name = f"{AUDIT_ARCHIVE_PREFIX}{stamp.astimezone().strftime('%Y%m%dT%H%M%S')}-{seq:06d}-{digest}.jsonl.gz"
     final = archive_dir / name
     if not final.exists():
-        tmp = archive_dir / f".{name}.tmp-{os.getpid()}"
+        fd, tmp = _unique_tmp(archive_dir, f".{name}.")
         try:
-            with gzip.open(tmp, "wb", compresslevel=6) as fh:
+            with (
+                os.fdopen(fd, "wb") as raw_fh,
+                gzip.GzipFile(filename="", mode="wb", fileobj=raw_fh, compresslevel=6) as fh,
+            ):
                 fh.write(raw)
             os.replace(tmp, final)
         finally:
-            if tmp.exists():
-                tmp.unlink(missing_ok=True)
-    # 用同目录空文件原子替换当前文件：读方要么读到旧内容，要么读到空文件，不会看到半截。
-    empty = p.parent / f".{p.name}.empty-{os.getpid()}"
+            tmp.unlink(missing_ok=True)
+    # 用同目录唯一空文件原子替换当前文件：读方要么读到旧内容，要么读到空文件，不会看到半截。
+    fd, empty = _unique_tmp(p.parent, f".{p.name}.", suffix=".empty")
     try:
-        with open(empty, "wb") as fh:
+        with os.fdopen(fd, "wb") as fh:
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(empty, p)
     finally:
-        if empty.exists():
-            empty.unlink(missing_ok=True)
+        empty.unlink(missing_ok=True)
     return final
 
 

@@ -825,9 +825,7 @@ class TestArchiveAndTimestampRegression(unittest.TestCase):
             self.assertEqual(
                 [r["new"]["tag"] for r in state_db.read_audit(self.ws)], ["first", "second", "third"]
             )
-            self.assertEqual(
-                [e["new"]["tag"] for e in audit.read_events()], ["first", "second", "third"]
-            )
+            self.assertEqual([e["new"]["tag"] for e in audit.read_events()], ["first", "second", "third"])
             member_rels = {rel for _, rel in archive._regular_members()}
             for shard in shards:
                 self.assertIn(f"state/archive/{shard.name}", member_rels)

@@ -379,7 +379,12 @@ def jsc_to_legacy(event: dict[str, Any]) -> dict[str, Any]:
     end_iso = start_iso
     if duration != "PT0S":
         span = _duration_to_timedelta(duration)
-        end_dt = datetime.fromisoformat(start_iso) + span
+        try:
+            end_dt = datetime.fromisoformat(start_iso) + span
+        except OverflowError:
+            # 合法但未溢出 timedelta 的超长时长仍可能把终点推过 9999 年；降级为零时长，
+            # 不能让单条目录事件拖垮 load_catalog / jsc_to_legacy。
+            end_dt = datetime.fromisoformat(start_iso)
         end_iso = end_dt.isoformat()
 
     rrule = _ext(event, "rrule") or _native_rrule(event)
@@ -443,5 +448,6 @@ def _duration_to_timedelta(duration: str) -> timedelta:
             minutes=_unit(time_part, "M"),
             seconds=_unit(time_part, "S"),
         )
-    except OverflowError as exc:
-        raise ValueError(f"duration 超出可表示范围：{duration!r}") from exc
+    except (OverflowError, ValueError):
+        # 超大天数 / 超长数字串无法表达为 timedelta，按零时长降级，不抛未捕获异常（#356）。
+        return timedelta(0)

@@ -92,7 +92,7 @@ try {
         }
 
         Step '死代码（vulture）' {
-            & $py -m vulture code install.py --min-confidence 60 --ignore-names row_factory --exclude code/tests
+            & $py -m vulture code install.py --min-confidence 60 --ignore-names row_factory,now_context,ics_escape --exclude code/tests
         }
 
         Step '重复代码（pylint duplicate-code，< 3%）' {

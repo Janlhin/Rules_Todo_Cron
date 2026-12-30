@@ -411,9 +411,7 @@ _LEGACY_EXT_KEYS: tuple[str, ...] = (
 )
 
 
-def _patch_jsc_event(
-    orig: dict[str, Any], base: dict[str, Any], old: dict[str, Any]
-) -> dict[str, Any]:
+def _patch_jsc_event(orig: dict[str, Any], base: dict[str, Any], old: dict[str, Any]) -> dict[str, Any]:
     """#373：仅按旧字典差异修补目标 JSC 对象，不重建全库、不丢标准字段与时区。
 
     ``orig`` 是账本里的 JSC 对象，``base`` 是它投影出的旧字典基线，``old`` 是调用方
@@ -489,9 +487,7 @@ def save_events(workspace: Path, envelope: dict[str, Any]) -> None:
 
     if store.is_migrated(workspace):
         jsc_env = store.load_store(workspace, strict=True)
-        baseline = {
-            str(ev["uid"]): store.jsc_to_legacy(ev) for ev in store.all_events(jsc_env)
-        }
+        baseline = {str(ev["uid"]): store.jsc_to_legacy(ev) for ev in store.all_events(jsc_env)}
         for old in all_events(envelope):
             uid = str(old["uid"])
             orig = store.get_event(jsc_env, uid)

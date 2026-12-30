@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
 from datetime import date, timedelta
 from pathlib import Path
@@ -34,6 +35,19 @@ import rtc_brief as brief  # noqa: E402
 import rtc_clock  # noqa: E402
 import rtc_core as core  # noqa: E402
 
+# 早报素材会注入模型 prompt；任务标题 / label / 备注等不可信文本先滤掉 C0/C1 控制字符。
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029]")
+_WS_RE = re.compile(r"\s+")
+
+
+def _sanitize_untrusted(text: str) -> str:
+    return _CONTROL_RE.sub("", str(text))
+
+
+def _sanitize_inline(text: str) -> str:
+    """单行字段（label / 状态 / 任务标题）：再折叠换行与连续空白，防伪造素材行。"""
+    return _WS_RE.sub(" ", _CONTROL_RE.sub("", str(text or ""))).strip()
+
 
 def _yesterday_entries(state: dict[str, Any], day: str) -> list[dict[str, Any]]:
     """取 history 里指定日期的条目；没有就返回空列表（合法空日，不是错误）。"""
@@ -43,11 +57,11 @@ def _yesterday_entries(state: dict[str, Any], day: str) -> list[dict[str, Any]]:
 def _render_entries(entries: list[dict[str, Any]]) -> list[str]:
     lines: list[str] = []
     for h in entries:
-        label = str(h.get("label") or h.get("id") or "")
-        st = str(h.get("state") or "")
+        label = _sanitize_inline(str(h.get("label") or h.get("id") or ""))
+        st = _sanitize_inline(str(h.get("state") or ""))
         fires = int(h.get("fires") or 0)
         reason = h.get("missedReason")
-        word = brief._REASON_WORD.get(str(reason), str(reason or "")) if reason else ""
+        word = _sanitize_inline(brief._REASON_WORD.get(str(reason), str(reason or ""))) if reason else ""
         extra = f"（{word}）" if word else ""
         lines.append(f"  - {label} = {st}，响 {fires} 次{extra}")
     return lines
@@ -77,7 +91,7 @@ def build_material(workspace: Path, day: date) -> list[str]:
     tasks = brief._tasks_today(day)
     if tasks:
         for t in tasks:
-            lines.append(f"  - {t}")
+            lines.append(f"  - {_sanitize_inline(str(t))}")
     else:
         lines.append("  （今天没有未完成的待办）")
 
@@ -86,7 +100,7 @@ def build_material(workspace: Path, day: date) -> list[str]:
     lines.append(f"## 用户口述（state/notes/{yesterday}.md，可为空）")
     if notes_path.exists():
         try:
-            text = notes_path.read_text(encoding="utf-8").strip()
+            text = _sanitize_untrusted(notes_path.read_text(encoding="utf-8").strip())
         except (OSError, UnicodeDecodeError):
             text = "  （备注文件读不出来，已跳过）"
         lines.append(text if text else "  （文件存在但为空）")

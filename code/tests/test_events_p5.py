@@ -914,9 +914,7 @@ class TestMigratedWritePreservesJscFields(_WorkspaceCase):
         self.assertEqual(stored[self.utc_uid], self.utc_event)
 
     def test_edit_complete_cancel_keep_standard_fields_and_p1m_duration(self):
-        rc, _, err = self.cli(
-            "edit", "--uid", self.rich_uid, "--title", "改标题", "--now", CREATE_NOW
-        )
+        rc, _, err = self.cli("edit", "--uid", self.rich_uid, "--title", "改标题", "--now", CREATE_NOW)
         self.assertEqual(rc, 0, err)
         stored = self._jsc()
         self.assertEqual(stored[self.rich_uid]["title"], "改标题")

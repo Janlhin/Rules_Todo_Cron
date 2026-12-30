@@ -227,10 +227,12 @@ class TestBootHookPathEscaping(unittest.TestCase):
     """#354 / #19：开机钩子路径按目标语言转义，含引号/空格也不破坏语法或注入。"""
 
     def test_escapers_quote_for_each_target_language(self):
-        tricky = Path("/tmp/O'Brien \"quoted\" dir")
+        tricky = Path('/tmp/O\'Brien "quoted" dir')
         ps = install.substitute_skill(
             "$Workspace = '{{WORKSPACE_DIR}}'",
-            tricky, tricky, escape=install._escape_ps_single_quote,
+            tricky,
+            tricky,
+            escape=install._escape_ps_single_quote,
         )
         self.assertIn("O''Brien", ps, "PowerShell 单引号应翻倍")
         self.assertIn("$Workspace = '", ps)

@@ -31,6 +31,7 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -202,16 +203,30 @@ def apply_migration(workspace: Path, backup_dir: Path, *, as_of: date | None = N
     return plan
 
 
+def _reject_symlinks(root: Path) -> None:
+    """备份树内禁止任何符号链接，防止回滚把备份外文件带进工作区。"""
+    if root.is_symlink():
+        raise FileNotFoundError(f"备份含符号链接，拒绝恢复：{root}")
+    if root.is_dir():
+        for p in root.rglob("*"):
+            if p.is_symlink():
+                raise FileNotFoundError(f"备份含符号链接，拒绝恢复：{p}")
+
+
 def _replace_from_backup(src: Path, dst: Path) -> None:
+    if src.is_symlink():
+        raise FileNotFoundError(f"备份含符号链接，拒绝恢复：{src}")
     dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.with_name(dst.name + ".rollback.tmp")
-    try:
-        shutil.copyfile(src, tmp)
-        os.replace(tmp, dst)
-    except BaseException:
-        if tmp.exists():
-            tmp.unlink()
-        raise
+    with open(src, "rb") as fsrc:
+        fd, tmp_name = tempfile.mkstemp(dir=str(dst.parent), prefix=f".{dst.name}.", suffix=".rollback.tmp")
+        tmp = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "wb") as fdst:
+                shutil.copyfileobj(fsrc, fdst)
+            os.replace(tmp, dst)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
 
 
 _BACKUP_COMPONENTS_LEGACY = {
@@ -226,6 +241,7 @@ def _validate_backup(backup_dir: Path, manifest: dict[str, Any]) -> None:
     files = manifest.get("files")
     if not isinstance(files, dict):
         raise ValueError(f"备份 manifest 结构不完整：{backup_dir / 'manifest.json'}")
+    _reject_symlinks(backup_dir)
     problems: list[str] = []
     for key, digest in files.items():
         if digest is None:
@@ -520,6 +536,7 @@ def _validate_backup_for_rollback(backup_dir: Path, manifest: dict[str, Any]) ->
     files = manifest.get("files")
     if not isinstance(dirs, dict) or not isinstance(files, dict):
         raise ValueError(f"备份 manifest 结构不完整：{backup_dir / 'manifest.json'}")
+    _reject_symlinks(backup_dir)
 
     problems: list[str] = []
     if "calendar" not in dirs:
@@ -551,7 +568,20 @@ def _validate_backup_for_rollback(backup_dir: Path, manifest: dict[str, Any]) ->
                     detail.append("多 " + ", ".join(extra))
                 problems.append("备份 calendar 文件清单与 manifest 不符（" + "；".join(detail) + "）")
             for name, expected in calendar_files.items():
+                if (
+                    not isinstance(name, str)
+                    or not name
+                    or name in (".", "..")
+                    or "/" in name
+                    or "\\" in name
+                    or Path(name).name != name
+                ):
+                    problems.append(f"备份 calendarFiles 含非法文件名：{name!r}")
+                    continue
                 src = backup_cal / name
+                if src.is_symlink():
+                    problems.append(f"备份 calendar/{name} 为符号链接，拒绝恢复")
+                    continue
                 if src.is_file() and _sha256(src) != expected:
                     problems.append(f"备份 calendar/{name} 哈希与 manifest 不符")
     elif calendar_files:
@@ -595,7 +625,10 @@ def rollback_ics(workspace: Path, backup_dir: Path) -> dict[str, Any]:
         shutil.rmtree(stage, ignore_errors=True)
         if previous.exists():
             raise FileExistsError(f"发现上次回滚残留 {previous}，请先确认并清理后再试")
-        shutil.copytree(cal_bak, stage)
+        for p in cal_bak.rglob("*"):
+            if p.is_symlink():
+                raise FileNotFoundError(f"备份含符号链接，拒绝恢复：{p}")
+        shutil.copytree(cal_bak, stage, symlinks=True)
         if cal.exists():
             cal.rename(previous)
         try:

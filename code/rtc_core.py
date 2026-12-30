@@ -669,6 +669,22 @@ def atomic_write(
     return new_digest
 
 
+def atomic_write_bytes(path: Path, payload: bytes) -> None:
+    """原子写原始字节：随机 O_EXCL 临时名 + os.replace，不跟随预置 .tmp 符号链接/硬链接（F-008）。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.stem}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        _wait_out_sharing(lambda: os.replace(tmp, path))
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
 _ROUTINE_KEYS = ("version", "alarmWindows", "dateTypes")
 
 # 窗口确认策略：
@@ -992,37 +1008,62 @@ def touch_heartbeat(now: datetime, *, ok: bool = False) -> None:
     """
     p = hb_path()
     try:
-        prev: dict[str, Any] = {}
-        if p.exists():
-            try:
-                loaded = load_json(p)
-                if isinstance(loaded, dict):
-                    prev = loaded
-            except (Validation, ValueError, OSError, TypeError):
-                prev = {}
-        attempt = now.isoformat()
-        last_ok = attempt if ok else (prev.get("lastOkAt") or prev.get("at"))
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(
-            json.dumps({"attemptAt": attempt, "lastOkAt": last_ok, "at": last_ok}, ensure_ascii=False),
-            encoding="utf-8",
-        )
-    except OSError as e:
+        with _exclusive_file_lock(p):
+            prev: dict[str, Any] = {}
+            if p.exists():
+                try:
+                    loaded = load_json(p)
+                    if isinstance(loaded, dict):
+                        prev = loaded
+                except (Validation, ValueError, OSError, TypeError):
+                    prev = {}
+            attempt = now.isoformat()
+            last_ok = attempt if ok else (prev.get("lastOkAt") or prev.get("at"))
+            fd, tmp_name = tempfile.mkstemp(dir=str(p.parent), prefix=".heartbeat.", suffix=".tmp")
+            tmp = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(
+                        json.dumps(
+                            {"attemptAt": attempt, "lastOkAt": last_ok, "at": last_ok}, ensure_ascii=False
+                        )
+                    )
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                _wait_out_sharing(lambda: os.replace(tmp, p))
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
+    except (OSError, Conflict) as e:
         print(f"heartbeat: 写入失败 {e}", file=sys.stderr)
+
+
+def _read_heartbeat_data() -> dict[str, Any] | None:
+    """读取心跳 JSON；Windows 原子替换瞬间可能触发短暂共享冲突，短重试避免误判停摆。"""
+    p = hb_path()
+    if not p.exists():
+        return None
+    for _ in range(5):
+        try:
+            data = load_json(p)
+            return data if isinstance(data, dict) else None
+        except PermissionError:
+            _time.sleep(0.01)
+        except (Validation, ValueError, KeyError, TypeError, OSError, AttributeError):
+            return None
+    return None
 
 
 def read_heartbeat() -> datetime | None:
     """最后一次「判定完整走完」的时间（lastOkAt）；兼容旧格式的 ``at``。"""
-    p = hb_path()
-    if not p.exists():
+    data = _read_heartbeat_data()
+    if data is None:
         return None
     try:
-        data = load_json(p)
-        iso = None
-        if isinstance(data, dict):
-            iso = data.get("lastOkAt") or data.get("at")
+        iso = data.get("lastOkAt") or data.get("at")
         return datetime.fromisoformat(iso) if iso else None
-    except (Validation, ValueError, KeyError, TypeError, OSError, AttributeError):
+    except (ValueError, KeyError, TypeError, AttributeError):
         return None
 
 
@@ -1032,16 +1073,13 @@ def read_heartbeat_attempt() -> datetime | None:
     旧格式只有 ``at``：它记的是上次 due 运行时刻，停摆恢复把它当「被调过」
     的证据回退读取；新格式一律以 ``attemptAt`` 为准。
     """
-    p = hb_path()
-    if not p.exists():
+    data = _read_heartbeat_data()
+    if data is None:
         return None
     try:
-        data = load_json(p)
-        iso = None
-        if isinstance(data, dict):
-            iso = data.get("attemptAt") or data.get("at")
+        iso = data.get("attemptAt") or data.get("at")
         return datetime.fromisoformat(iso) if iso else None
-    except (Validation, ValueError, KeyError, TypeError, OSError, AttributeError):
+    except (ValueError, KeyError, TypeError, AttributeError):
         return None
 
 
@@ -1068,10 +1106,19 @@ def _write_clock_failures(data: dict[str, Any]) -> None:
     p = clock_failures_path()
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_name(p.name + ".tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, p)
-    except OSError as e:
+        with _exclusive_file_lock(p):
+            fd, tmp_name = tempfile.mkstemp(dir=str(p.parent), prefix=f".{p.stem}.", suffix=".tmp")
+            tmp = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                _wait_out_sharing(lambda: os.replace(tmp, p))
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
+    except (OSError, Conflict) as e:
         print(f"clock-failures: 写入失败 {e}", file=sys.stderr)
 
 
@@ -1232,12 +1279,17 @@ def emit_alert_once(key: str, line: str, now: datetime) -> bool:
                 keys = []
             if fp in keys:
                 return False
-            tmp = p.with_suffix(".tmp")
-            tmp.write_text(
-                json.dumps({"date": today, "keys": (keys + [fp])[-200:]}, ensure_ascii=False),
-                encoding="utf-8",
-            )
-            os.replace(tmp, p)
+            fd, tmp_name = tempfile.mkstemp(dir=str(p.parent), prefix=f".{p.stem}.", suffix=".tmp")
+            tmp = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"date": today, "keys": (keys + [fp])[-200:]}, ensure_ascii=False))
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                _wait_out_sharing(lambda: os.replace(tmp, p))
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
     except (OSError, Conflict):
         return False
     print(line)
@@ -2211,9 +2263,21 @@ def pause_covers(p: dict[str, Any] | None, d: date) -> bool:
     return f <= d < t
 
 
+MAX_PAUSE_SUMMARY_DAYS = 366
+
+
 def pause_summary(p: dict[str, Any]) -> str:
-    """恢复时说清「停了几天、跳过多少条」，数字从每日快照里数。"""
-    f, t = _pause_range(p)
+    """恢复时说清「停了几天、跳过多少条」，数字从每日快照里数。
+
+    畸形的暂停起点/终点（如 from=0001-01-01、until=9999-12-31）只统计最近
+    MAX_PAUSE_SUMMARY_DAYS 天，避免逐日读快照拖垮 plan/due。
+    """
+    try:
+        f, t = _pause_range(p)
+    except (ValueError, TypeError):
+        return ""
+    floor = date.min + timedelta(days=MAX_PAUSE_SUMMARY_DAYS)
+    f = max(f, max(t, floor) - timedelta(days=MAX_PAUSE_SUMMARY_DAYS))
     days = (t - f).days
     skipped = 0
     d = f
@@ -2225,7 +2289,8 @@ def pause_summary(p: dict[str, Any]) -> str:
         except (OSError, ValueError, UnicodeDecodeError):
             pass
         d += timedelta(days=1)
-    return f"{f:%m-%d} ~ {t - timedelta(days=1):%m-%d} 暂停了 {days} 天，跳过 {skipped} 次提醒"
+    end_shown = max(t, date.min + timedelta(days=1)) - timedelta(days=1)
+    return f"{f:%m-%d} ~ {end_shown:%m-%d} 暂停了 {days} 天，跳过 {skipped} 次提醒"
 
 
 def cmd_pause(args: argparse.Namespace) -> int:
@@ -3752,10 +3817,7 @@ def _cmd_ack_once(
             pinned = next((w for w in state["windows"] if w["id"] == pinned_window_id), None)
             if pinned is not None and (
                 (snooze_min is None and pinned.get("state") == "acked")
-                or (
-                    snooze_min is not None
-                    and int(pinned.get("snoozeStep") or -1) == snooze_min
-                )
+                or (snooze_min is not None and int(pinned.get("snoozeStep") or -1) == snooze_min)
             ):
                 clear_ack_intent(pinned_window_id, str(state["planDate"]))
                 print(f"ack: {pinned_window_id} 已确认，未重复写入", file=sys.stderr)
@@ -3823,7 +3885,8 @@ def _cmd_ack_once(
     else:
         hit["state"] = "acked"
     hit["ackedAt"] = now.isoformat()
-    hit["ackText"] = args.text or ""
+    # heredoc / PowerShell here-string 会带来尾随换行与 CRLF：归一化后再入账（#374）
+    hit["ackText"] = str(args.text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
     if args.source:
         hit["ackSource"] = args.source
     if args.event_id:
@@ -3930,11 +3993,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     state["rev"] = rev + 1
     # 全部打完 → 该窗口视为完成；但只有进行态能转 acked，
     # cancelled / missed / never_fired / skipped / delivered 等终态不能被 check 复活（#365）。
-    if (
-        len(checked) == len(items)
-        and not args.undo
-        and hit.get("state") in {"pending", "ringing"}
-    ):
+    if len(checked) == len(items) and not args.undo and hit.get("state") in {"pending", "ringing"}:
         hit["state"] = "acked"
         hit["ackedAt"] = now.isoformat()
     elif (

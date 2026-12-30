@@ -73,9 +73,7 @@ _ICS_DT_RE = re.compile(r"^([0-9]{4})([0-9]{2})([0-9]{2})(?:T([0-9]{2})([0-9]{2}
 
 #: RFC 8984 recurrenceRule 中本桥接能无损映射到 RFC 5545 的键集合。
 #: 其余（bySetPosition / wkst / byWeekNo / byHour 等）必须显式拒绝，不得降级放宽。
-_RULE_KEYS = frozenset(
-    {"frequency", "interval", "count", "until", "byDay", "byMonthDay", "byMonth"}
-)
+_RULE_KEYS = frozenset({"frequency", "interval", "count", "until", "byDay", "byMonthDay", "byMonth"})
 
 
 class IcsConversionError(jsc.JSCalendarError):
@@ -133,13 +131,24 @@ def _format_duration(delta: timedelta) -> str:
 # --------------------------------------------------------------------------- #
 
 
+_RRULE_ITEM_RE = re.compile(r"^[A-Za-z0-9+-]+$")
+
+
+def _safe_rule_item(value: Any, field: str) -> str:
+    """RRULE 列表项字符白名单：拒绝 CRLF / 分号 / 逗号等属性注入字符。"""
+    text = str(value or "").strip()
+    if not _RRULE_ITEM_RE.fullmatch(text):
+        raise IcsConversionError(f"recurrenceRules {field} 含非法项：{text!r}")
+    return text
+
+
 def _check_by_day(by_day: list[Any]) -> list[str]:
     """校验并原样透传 BYDAY 序号前缀（如 ``1MO`` / ``-1FR``），拒绝非法写法。"""
     out: list[str] = []
     seen: set[int] = set()
     for item in by_day:
-        token = str(item)
-        match = _BYDAY_RE.match(token)
+        token = _safe_rule_item(item, "byDay")
+        match = _BYDAY_RE.fullmatch(token)
         if not match:
             raise IcsConversionError(f"recurrenceRules byDay 项非法：{token!r}")
         ordinal_raw, wd_name = match.group(1), match.group(2)
@@ -181,10 +190,10 @@ def _rule_to_rrule(rule: Mapping[str, Any]) -> str:
         parts.append(f"BYDAY={','.join(_check_by_day(by_day))}")
     by_month_day = rule.get("byMonthDay")
     if isinstance(by_month_day, list) and by_month_day:
-        parts.append(f"BYMONTHDAY={','.join(str(d) for d in by_month_day)}")
+        parts.append(f"BYMONTHDAY={','.join(_safe_rule_item(d, 'byMonthDay') for d in by_month_day)}")
     by_month = rule.get("byMonth")
     if isinstance(by_month, list) and by_month:
-        parts.append(f"BYMONTH={','.join(str(d) for d in by_month)}")
+        parts.append(f"BYMONTH={','.join(_safe_rule_item(d, 'byMonth') for d in by_month)}")
     text = ";".join(parts)
     try:
         parsed = rrule.parse_rrule(text)
@@ -203,6 +212,8 @@ def _rrule_to_rule(text: str) -> dict[str, Any]:
         raise IcsConversionError(f"RRULE 解析失败：{exc}") from exc
     if parsed.wkst != 0:
         raise IcsConversionError("RRULE 含 WKST：无法无损表达成 JSCalendar recurrenceRule，拒绝降级放宽")
+    if parsed.bysetpos:
+        raise IcsConversionError("RRULE 含 BYSETPOS：无法无损表达成 JSCalendar recurrenceRule，拒绝降级放宽")
     rule: dict[str, Any] = {"frequency": _FREQ_FROM_ICS[parsed.freq]}
     if parsed.interval != 1:
         rule["interval"] = parsed.interval
@@ -306,7 +317,11 @@ def _wall_from_raw(raw: str) -> datetime:
 
 def _extended_utc(stamp: str) -> str:
     """把 ICS ``CREATED`` / ``LAST-MODIFIED`` 的紧凑 UTC 还原成 JSCalendar UTCDateTime。"""
-    if re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z", stamp):
+    if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?Z", stamp):
+        try:
+            datetime.fromisoformat(stamp[:-1])
+        except ValueError as exc:
+            raise IcsConversionError(f"created/updated 不是合法 UTCDateTime：{stamp!r}") from exc
         return stamp
     return _wall_from_raw(stamp).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -649,7 +664,10 @@ def vevent_to_jsc(vevent: dict[str, Any]) -> dict[str, Any]:
                 merged.append(line)
         event["x-rtc:unknown"] = merged
 
-    jsc.validate_event(event)
+    try:
+        jsc.validate_event(event)
+    except jsc.JSCalendarError as exc:
+        raise IcsConversionError(str(exc), code=exc.code) from exc
     return event
 
 
@@ -674,9 +692,7 @@ def _recurrence_id_key(raw: str, params: Mapping[str, str], master: Mapping[str,
     return wall.isoformat(timespec="seconds")
 
 
-def _absorb_exdates(
-    props: dict[str, list[tuple[dict[str, str], str]]], event: dict[str, Any]
-) -> None:
+def _absorb_exdates(props: dict[str, list[tuple[dict[str, str], str]]], event: dict[str, Any]) -> None:
     """把 EXDATE 行转成 ``recurrenceOverrides`` 实例取消；原行仍留 ``x-rtc:unknown``。"""
     entries = props.get("EXDATE")
     if not entries:
@@ -717,7 +733,10 @@ def _merge_override_vevent(
             if line not in merged:
                 merged.append(line)
         master["x-rtc:unknown"] = merged
-    jsc.validate_event(master)
+    try:
+        jsc.validate_event(master)
+    except jsc.JSCalendarError as exc:
+        raise IcsConversionError(str(exc), code=exc.code) from exc
 
 
 def from_ics(text: str) -> list[dict[str, Any]]:
@@ -727,7 +746,10 @@ def from_ics(text: str) -> list[dict[str, Any]]:
     ``recurrenceOverrides``，经 ``to_ics`` 的 sidecar JSON 往返不丢；
     找不到主事件的例外 VEVENT 原样保留，不静默丢弃。
     """
-    parsed = ics.parse_calendar(text)
+    try:
+        parsed = ics.parse_calendar(text)
+    except ics.IcsError as exc:
+        raise IcsConversionError(f"ICS 日历流解析失败：{exc}") from exc
     masters: list[dict[str, Any]] = []
     by_uid: dict[str, dict[str, Any]] = {}
     exceptions: list[tuple[dict[str, Any], str, dict[str, str]]] = []

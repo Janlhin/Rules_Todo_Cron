@@ -92,13 +92,8 @@ def _read_marker(workspace: Path) -> dict[str, Any]:
 
 def _write_marker(workspace: Path, identity: str | None, now: datetime) -> None:
     p = workspace / "state" / MARKER_NAME
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(p.name + ".tmp")
-    tmp.write_text(
-        json.dumps({"identity": identity, "at": now.isoformat()}, ensure_ascii=False),
-        encoding="utf-8",
-    )
-    tmp.replace(p)
+    payload = json.dumps({"identity": identity, "at": now.isoformat()}, ensure_ascii=False).encode("utf-8")
+    core.atomic_write_bytes(p, payload)
 
 
 def _outage_identity(now: datetime, attempt_at: datetime | None, ledger_stale: bool) -> str | None:

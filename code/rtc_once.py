@@ -34,6 +34,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from datetime import date, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any, cast
@@ -88,6 +89,29 @@ def fail(msg: str) -> int:
     return 2
 
 
+def _atomic_restore_bytes(path: Path, payload: bytes, expected_digest: str) -> None:
+    """按摘要 CAS + sidecar 锁原字节回滚；Windows 共享冲突统一转 Conflict。"""
+    try:
+        with core._exclusive_file_lock(path):
+            if core._wait_out_sharing(lambda: core.file_digest(path)) != expected_digest:
+                raise core.Conflict(f"{path.name} 在回滚期间被并发修改，拒绝覆盖")
+            fd, tmp_name = tempfile.mkstemp(
+                dir=str(path.parent), prefix=f".{path.name}.", suffix=".rollback.tmp"
+            )
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(payload)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                core._wait_out_sharing(lambda: os.replace(tmp_name, path))
+            except BaseException:
+                if os.path.exists(tmp_name):
+                    os.unlink(tmp_name)
+                raise
+    except OSError as exc:
+        raise core.Conflict(f"{path.name} 回滚失败（{exc}）") from exc
+
+
 def _fixed_offset(offset: str) -> timezone:
     sign = 1 if offset[0] == "+" else -1
     hh, mm = offset[1:].split(":")
@@ -124,6 +148,7 @@ def _main() -> int:
     args = ap.parse_args()
 
     ws = Path(args.workspace)
+    core.set_workspace(ws)
     routines = ws / "rules" / "routines.json"
     if not routines.is_file():
         return fail(f"找不到时刻表 {routines}")
@@ -214,7 +239,8 @@ def _main() -> int:
             "validUntil": iso,
         }
     )
-    routines.write_bytes((json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+    base_digest = hashlib.sha256(raw).hexdigest()
+    written_digest = core.atomic_write(routines, data, expected_rev=None, expected_digest=base_digest)
     # 先盖章再跑 plan：否则 plan 会把我们刚写的文件当成「RTC 之外的人手改」，
     # 每次新增提醒都多一条假告警 + 一份 handedit 备份。
     seal_routine(ws, routines)
@@ -228,7 +254,8 @@ def _main() -> int:
     )
     if proc.returncode != 0:
         # 回滚配置写入，避免留下未生效的脏配置；印章也要跟着退回旧内容。
-        routines.write_bytes(raw)
+        # 带 CAS：若期间有人并发写入，宁可报冲突，绝不覆盖别人的提交。
+        _atomic_restore_bytes(routines, raw, written_digest)
         seal_routine(ws, routines)
         print((proc.stderr or proc.stdout or "plan 失败").strip(), file=sys.stderr)
         return fail("plan --force 失败，已回滚 routines.json")
@@ -306,9 +333,14 @@ def _main() -> int:
 def main() -> int:
     try:
         return _main()
+    except (core.Conflict, core.Validation) as exc:
+        return fail(str(exc))
     except rtc_clock.ClockUnavailable as exc:
         print(f"rtc_once: 拒绝使用本机时间：外部 NTP 不可用（{exc}）", file=sys.stderr)
         return 3
+    except OSError as exc:
+        print(f"rtc_once: 磁盘/文件操作失败（{exc}）", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":
