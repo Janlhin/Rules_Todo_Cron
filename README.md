@@ -127,6 +127,7 @@ python code/rtc.py --workspace {{WORKSPACE_DIR}} simulate --date 2026-11-17 --js
 | Lint / 格式 | `ruff` | `pyproject.toml` |
 | 类型检查 | `mypy` | `pyproject.toml` |
 | 死代码 | `vulture --min-confidence 60`（只报置信度 ≥ 60 的条目；数值越高报得越少、门禁越松） | `scripts/verify.ps1` |
+| 重复代码 | `pylint duplicate-code`：默认最小相似行数 4，重复行占比 < 3%（只扫生产代码，排除 `code/tests`） | `scripts/check-duplication.ps1` |
 | 脚本入口 | PowerShell 7.4+（`pwsh`），禁止 `.cmd` / `.bat` | `scripts/*.ps1` |
 
 ## 目录结构
@@ -154,11 +155,11 @@ python -m unittest discover -s code/tests -p "test_*.py"
 python install.py --workspace ./_smoke-ws --dry-run
 ```
 
-`verify.ps1` 内部按「快 → 慢」执行：脚本基线 → 根目录白名单 → 冲突标记 → 文档链接 → SemVer → 文档命令 → 格式 → Lint → 类型 → 死代码 → 测试与覆盖率（含阈值双判定） → 安装器冒烟。`-Fast` 只跑静态部分（pre-commit 用），`-SkipStatic` 只跑测试、覆盖率与冒烟（CI 的 test 层用）。
+`verify.ps1` 内部按「快 → 慢」执行：脚本基线 → 根目录白名单 → 冲突标记 → 文档链接 → SemVer → 文档命令 → 格式 → Lint → 类型 → 死代码 → 重复代码 → 测试与覆盖率（含阈值双判定） → 安装器冒烟。`-Fast` 只跑静态部分（pre-commit 用），`-SkipStatic` 只跑测试、覆盖率与冒烟（CI 的 test 层用）。
 
 ### 校验要用哪个 python
 
-`ruff`、`mypy`、`coverage` 不在标准库里，`verify.ps1` 取解释器的顺序是：
+`ruff`、`mypy`、`coverage`、`pylint` 不在标准库里，`verify.ps1` 取解释器的顺序是：
 
 1. `$env:PYTHON`（显式指定，优先级最高）
 2. 仓库内 `.venv`（Windows 找 `.venv\Scripts\python.exe`，其他平台找 `.venv/bin/python`）
@@ -168,7 +169,7 @@ python install.py --workspace ./_smoke-ws --dry-run
 
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install ruff mypy coverage jsonschema
+.\.venv\Scripts\python.exe -m pip install ruff mypy coverage jsonschema vulture pylint tzdata
 # 或者用已有的虚拟环境：
 $env:PYTHON = "C:\path\to\venv\Scripts\python.exe"
 ```
@@ -216,7 +217,6 @@ $env:PYTHON = "C:\path\to\venv\Scripts\python.exe"
 | `contract/examples/tasks.example.json` | 可选 | 逻辑结构的机器可读示例 |
 | `contract/examples/routines.example.json` | 可选 | 时刻表结构的机器可读示例，与契约 schema 对齐；部署读的是 `rules/routines.json` |
 | `code/rtc.py` | `{{CODE_DIR}}/rtc.py` | 提醒主链路：plan / due / ack / status / metrics / backup |
-| `code/metrics.mjs` | `{{CODE_DIR}}/metrics.mjs` | 统计旁路，可选 |
 | `skills/*/SKILL.md` | `skills/<name>/SKILL.md` | 由运行时加载 |
 | `platform/jobs.example.json` | 不部署 | 只作参数参考，按平台文档建任务 |
 
@@ -226,7 +226,7 @@ $env:PYTHON = "C:\path\to\venv\Scripts\python.exe"
 
 - 这是一套**规格与模板**，不是开箱即用的产品：需要填配置、选运行时、建定时任务。
 - 提醒主链路的调度由 `code/rtc.py` 承担，但**投递**取决于宿主；不同宿主的 payload 与失败语义不同，本仓库只给示例。
-- `code/metrics.mjs` 是可选旁路统计，**不随主链路维护**；主链路统计走 `rtc.py metrics`。
+- 主链路统计走 `rtc.py metrics`；旧 Node 旁路 `code/metrics.mjs` 已按 Q-003 删除。
 - 覆盖率阈值已按实测基线收紧到语句 80% / 分支 70%（2026-11-20 实测 82% / 76%），但局部仍有空洞（`rtc_plan.py` 0%、`rtc_once.py` 62%），见 `TASKS.md` T-003。
 - `mypy` 已全量收紧到 `--strict`（`[tool.mypy]` 顶层开关，2026-11-21），`code/` 与 `install.py` 零错误。
 - 运行状态统一收在 `state/rtc.db`（唯一真相，表结构见 `docs/state-rtc-db.md`）；旧 `state/history.db`、`state/metrics.db`、`state/tasks.db`、`state/jscalendar.json`、`state/audit.jsonl` 等保留为兼容镜像。执行历史、统计、审计与任务查询命令保持不变；L2 行程本合并视图用 `rtc.py list --date|--year|--from/--to`（`--q` / `--kind` / `--owner`）、`show <uid|旧id>`，`.ics` 导出用 `rtc.py export --ics <目录或文件>`（复用 P2 序列化层）。

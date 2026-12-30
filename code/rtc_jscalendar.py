@@ -281,10 +281,28 @@ def _check_alerts(value: object, what: str) -> None:
             raise JSCalendarError(f"{what} relatedTo 只能是 start / end：{related!r}")
 
 
-def _check_partial_event(value: Mapping[str, Any], what: str) -> None:
-    """recurrenceOverrides 的值只写要改的字段；形状错了当场拒绝。"""
-    if "start" in value and not isinstance(value["start"], str):
-        raise JSCalendarError(f"{what}.start 必须是字符串")
+def _check_partial_event(value: Mapping[str, Any], what: str, zone: ZoneInfo) -> None:
+    """recurrenceOverrides 的值只写要改的字段；形状或 DST 边界错了当场拒绝。
+
+    覆盖的 ``start`` 与主事件同属一个 ``timeZone``，同样按 ``_resolve_wall`` 消歧，
+    不允许借 PatchObject 绕过春切空档 / 秋切重复的硬规则（time-model §6）。
+    """
+    if "start" in value:
+        start = value["start"]
+        if not isinstance(start, str):
+            raise JSCalendarError(f"{what}.start 必须是字符串")
+        if _ANNOTATION_RE.search(start):
+            raise JSCalendarError(f"{what}.start 不能携带 [...] 注解（那是 RFC 9557 字符串形态）：{start!r}")
+        if not _START_RE.match(start):
+            raise JSCalendarError(
+                f"{what}.start 只能是本地时间 YYYY-MM-DDTHH:MM:SS 或 UTC 的 ...Z 形式（不带偏移）：{start!r}"
+            )
+        wall = start[:-1] if start.endswith("Z") else start
+        try:
+            local = datetime.fromisoformat(wall)
+        except ValueError as exc:
+            raise JSCalendarError(f"{what}.start 不是合法时间：{start!r}") from exc
+        _resolve_wall(local, zone, what=f"{what}.start")
     if "duration" in value and not _valid_duration(str(value["duration"])):
         raise JSCalendarError(f"{what}.duration 不是合法时长：{value['duration']!r}")
     if "status" in value and value["status"] not in ("confirmed", "cancelled", "tentative"):
@@ -344,10 +362,12 @@ def validate_event(obj: Mapping[str, Any]) -> None:
     if start.endswith("Z"):
         if time_zone is not None and (not isinstance(time_zone, str) or not _is_utc_zone(time_zone)):
             raise JSCalendarError(f"UTC 形式 start 的 timeZone 只能是 UTC 别名：{time_zone!r}")
+        override_zone = _zone(time_zone or "Etc/UTC")
     else:
         if time_zone is None:
             raise JSCalendarError("本地时间 start 必须带 timeZone；UTC 事件请写成 ...Z 并显式声明")
-        _resolve_wall(local, _zone(time_zone), what="start")
+        override_zone = _zone(time_zone)
+        _resolve_wall(local, override_zone, what="start")
     duration = obj.get("duration")
     if duration is not None and not _valid_duration(duration):
         raise JSCalendarError(f"duration 不是合法 ISO 8601 时长：{duration!r}")
@@ -389,7 +409,7 @@ def validate_event(obj: Mapping[str, Any]) -> None:
             if name == "alertOverrides":
                 _check_alerts([value], f"{name}[{key}]")
             else:
-                _check_partial_event(value, f"{name}[{key}]")
+                _check_partial_event(value, f"{name}[{key}]", override_zone)
     for key in obj:
         if isinstance(key, str) and key.startswith("x-"):
             _check_extension_key(key)

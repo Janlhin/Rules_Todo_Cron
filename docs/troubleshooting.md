@@ -334,11 +334,6 @@ D:\RTC-Backup\Hermes_RTC_Backup\     # Git 主账本（根目录每天 commit）
 > 所以「这周漏了几次」这类统计从第一天起就有数据。`.db` 是射频库，`.sql` 是它的文本版
 > ——git 里看 `.sql` 才知道今天多了哪几行。
 
-**单独跑 `code/metrics.mjs` 时的两个坑**：
-
-1. **必须带 `--state <工作区>/state`**。脚本默认只认自己所在目录，裸跑会去找 `<代码目录>/alarms.json`，找不到就打印「metrics 失败：找不到 …」并结束。
-2. **失败时退出码是 1**（成功为 0）——失败消息走 stderr（`console.error`），stdout 只有正常输出。判断它有没有成功，看 `$LASTEXITCODE` 最稳；只抓 stdout 的调用方看不到「失败」那行。日常不用它：`plan` 已经内置同步，且那条路径有测试覆盖。
-
 **哪些东西不会进备份**（`BACKUP_FILES` 是显式白名单，不是「打包整个目录」）：
 
 | 不进备份 | 为什么 |
