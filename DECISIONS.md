@@ -318,6 +318,7 @@
 - **否决**：① 直接用 `on_session_prompt` 做每轮注入——返回被丢弃，且语义是审批提示；② 用 `action: block` / 非零退出码当钩子报警——会毙掉整轮对话；③ 把 `RTC_NOW` 从 `plan`/`due` 里删掉——本地回放要用；④ 让 `status --json` 恒定输出 `rtc_now_warning: null`——破坏既有消费者的逐字节兼容；⑤ 保留份数改成 7 或 30 折中——14 份覆盖两周边际（每周一份 zip）又不超过单盘容量预期。
 - **影响**：`install.py`、`code/rtc_brief.py`、`code/rtc_archive.py`、`code/rtc_core.py`（`backup --keep` 帮助文案）、`platform/hermes.md`、`docs/RESTORE.md`、`docs/behavior-contract.md` §5d、`docs/troubleshooting.md`、`docs/remote-sync.md`、测试 `test_install.py` / `test_backup_layers.py` / `test_rtc.py`。
 - **复审条件**：宿主插件能插 system 消息时改注入点并同步改 `AGENTS.md`；`tzdata` 成为硬依赖时改 manifest 语义；备份容量吃紧或换更大盘时复核 keep 14。
+
 ## D-024 一次性窗口最小 5 分钟（= 一个 tick），结束点加 90 秒宽限且只对 `oneOff` 生效
 
 - **日期**：2026-12-08
@@ -337,6 +338,27 @@
 - **被否决**：① `--allow-fake-time` 显式放行——用户一旦传口令就能把假时刻写真账本，等于没锁；② 让测试改用真实时间或全部改 dry-run——675 处写命令用例依赖注入时刻，重写代价大且丢掉写路径的可复现验证；③ 只改文档不动代码——事故仍可复现。
 - **影响**：`code/rtc_core.py`（`_NOW_READ_ONLY_CMDS` + `fake_time_allowed` + `main` 入口门禁）、`code/rtc_wake.py`（独立入口复用 `fake_time_allowed`，写标记前拦截）、`code/rtc.py`（用法头）、`code/tests/` 各文件的测试环境标记 `RTC_TEST=1`（`dict(ENV)` 自动继承；进程内调 `rtc.main` 的两个 postpone 测试类用 `patch.dict`）。
 - **复审条件**：新增带 `--now` 的写命令时确认它默认被拒；新增只读命令若需 `--now` 回溯，加入白名单并补用例；宿主若提供隔离沙箱，再评估是否放宽 `RTC_TEST=1` 以外的放行条件。
+
+## D-026 重复代码度量选 pylint duplicate-code，阈值 < 3%，只扫生产代码
+
+- **日期**：2026-12-29
+- **决策**：选 `pylint`（PyPI，GPL-2.0-or-later，仅开发依赖、不随包分发）的 `duplicate-code` 作为重复代码通道；命令固定为 `--disable=all --enable=duplicate-code --reports=y --persistent=n --fail-under=0 --ignore-paths='^code/tests/' code install.py`，最小相似行数保持 pylint 默认 4；`scripts/check-duplication.ps1` 解析报告里的 `percent duplicated lines`，≥ 3% 即失败，接入 `verify.ps1` 静态段与 CI `static` job。
+- **背景**：T-009 要求评估 `jscpd`（Node）与 `pylint` 两条路并选「不需要第二套包管理器」的那个。仓库工具链是 Python 3.11/3.13 + pip（`ruff` / `mypy` / `coverage` / `vulture`），CI 只有 `setup-python`，没有 `package.json` 或 Node 版本约束。D-010 曾否掉用 pylint 替代 vulture 做未使用检查，但那是另一条通道；本条只启用 `duplicate-code`，不打开 pylint 的其他检查器，不与其「入口唯一」冲突。
+- **实测**：2026-12-29 本机 pylint 4.2.1 / Python 3.15.3。① 默认范围（含 `code/tests`）：分析 56177 行，重复 2652 行，**4.744%**，119 条 R0801，退出码 8；重复几乎全部来自测试夹具（`_fixture_routine`、`_run` 等跨测试模块自包含的样板）。② 排除 `code/tests`（与 vulture / mypy / coverage 的扫描范围一致）：分析 26435 行，重复 144 行，**0.547%**，22 条 R0801，退出码 0（配合 `--fail-under=0`）。
+- **被采纳**：① 用 pip 生态的 pylint，不引入 npm；② 扫描范围限于生产代码 `code/*.py` 与 `install.py`，排除 `code/tests`——测试夹具刻意保持每个模块自包含，其重复不计入生产代码重复率；③ 最小相似行数维持默认 4，不放宽；④ `--fail-under=0` 只用于让 pylint 无条件产出报告，实际 3% 判据由脚本按报告里的真实重复率执行，不含糊评分；⑤ `pylint>=4.0` 进 `pyproject.toml` dev 依赖并在 `MANIFEST.md` 登记来源与许可。
+- **被否决**：① `jscpd`——需要 Node + npm 第二套包管理器，与 `AGENTS.md`「禁止引入第二套包管理器」和 CI 单一 Python 环境冲突；② 把 `code/tests` 计入重复率——4.744% 被夹具样板放大，按它要么给测试引入共享 fixture 抽象（改动面大、降低用例独立性），要么不得不放宽判据，而目标针对的是「同类逻辑散在多个模块」的生产代码；③ 调高 `--min-similarity-lines` 到 5 / 6 / 8 / 10 来压数字（实测 0.312% / 0.239% / 0.076% / 0.042%）——属于放宽检测灵敏度凑数，明确禁止；④ 用 pylint 自带评分或 `--fail-under` 当阈值——评分（9.98/10）不表达「重复行占比 < 3%」，必须读报告数值判定。
+- **影响**：`pyproject.toml`、`MANIFEST.md`、`scripts/check-duplication.ps1`、`scripts/verify.ps1`、`.github/workflows/tests.yml`、`AGENTS.md`、`README.md`、`TASKS.md` T-009。
+- **复审条件**：生产代码实测重复率逼近 3% 时按 R0801 清单逐块抽公共逻辑；若 pylint 改版调整 `Duplication` 报告表格式，同步更新解析器并保持最小相似行数 4 不变。
+
+## D-027 锁协议已收敛为持久 sidecar + 操作系统持锁，T-012 以双进程实机验收收口
+
+- **日期**：2026-12-29
+- **决策**：确认外部审计发现 ① 的锁实现（`25e507b`，随 `631f2dc` 修两平台锁成员取值）已合入 main 并成为唯一写协议；旧「按 mtime 判陈旧、接管锁」的 `_LOCK_STALE_S` / `_try_acquire_lock` 全仓零命中，两套协议不存在重叠期，无需再停旧写手或改生产代码。T-012 以实机证据 + 回归用例收口为 done。
+- **背景**：`docs/attribution.md` 记录迁移前提是「先停掉所有旧写入者，两套锁协议不能同时跑」；T-012 一直挂 todo 等待合并与实机验证。
+- **被采纳**：① 维持 `_exclusive_file_lock` 的持久 sidecar + `msvcrt.locking` / `fcntl.flock` 内核持锁，CAS（`expected_rev` / `expected_digest`）作为不遵守协议的写者兜底；② 在隔离临时工作区用真实 `plan` 生成 `state/alarms.json`，再起两个进程持同一 `rev` 基线并发调用 `atomic_write`，实测一成一败（退出 0 / 退出 2 `CONFLICT`）、终态仅一方的完整写入、sidecar 常驻；③ 将该场景固化为 `code/tests/test_rtc.py` 的 `TestLockOwnership.test_dual_process_concurrent_write_same_alarms_json`。
+- **被否决**：① 为 T-012 重构生产写协议——现有实现已满足判据，改动只会引入风险；② 让等待方静默重试覆盖——会掩盖并发冲突；③ 合并内核锁与 CAS 两条独立防线——按 AGENTS.md「校验冗余保留」，二者拦截的是不同层级的并发风险。
+- **影响**：`TASKS.md` T-012、`DECISIONS.md` D-027、`code/tests/test_rtc.py`（新增 1 条回归用例）。生产代码零改动。
+- **复审条件**：引入不遵守本协议的外部写者、或把状态迁到网络文件系统时，重验 `flock` / `msvcrt.locking` 语义与 CAS 兜底。
 
 ## D-028 一次性提醒登记时创建宿主原生 one-shot 任务，实现准点投递（方案 E）
 

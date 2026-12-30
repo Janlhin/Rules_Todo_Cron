@@ -293,14 +293,14 @@ hermes gateway restart   # 配置生效
 本地 Git 仓库；完整 zip 默认只每 7 天打一份，防止 Git 仓库本身坏掉。
 
 **存哪儿**：安装器会把除源盘以外的固定盘写成 `rules/backup.json` 的 `targets`（例如
-`D:\RTC-Backup`、`E:\RTC-Backup`），并在第一个目标盘里建本地 Git 仓库
-`Hermes_RTC_Backup/`。没有 `rules/backup.json` 时程序**不会自己扫盘**，也不会备份——`status`
+`<BACKUP_DRIVE>:\<BACKUP_DIR>`、`<BACKUP_DRIVE>:\<BACKUP_DIR>`），并在第一个目标盘里建本地 Git 仓库
+`<GIT_REPO>/`。没有 `rules/backup.json` 时程序**不会自己扫盘**，也不会备份——`status`
 会显示「尚未备份」，手动 `backup` 会提示先用 `--to` 指定目录。
 
 ```
-D:\RTC-Backup\RTC-20261116.zip       # 周度冷备（默认 7 天一份）
-E:\RTC-Backup\RTC-20261116.zip
-D:\RTC-Backup\Hermes_RTC_Backup\     # Git 主账本（根目录每天 commit）
+<BACKUP_DRIVE>:\<BACKUP_DIR>\RTC-20261116.zip       # 周度冷备（默认 7 天一份）
+<BACKUP_DRIVE>:\<BACKUP_DIR>\RTC-20261116.zip
+<BACKUP_DRIVE>:\<BACKUP_DIR>\<GIT_REPO>\     # Git 主账本（根目录每天 commit）
   rules/routines.json
   state/alarms.json
   calendar/2026.ics
@@ -325,7 +325,7 @@ D:\RTC-Backup\Hermes_RTC_Backup\     # Git 主账本（根目录每天 commit）
 - `state/events.json`：P1/P2 事件影子账本（存在才收）。
 
 > **默认开三层**：安装器默认写入本地多盘 `targets`、本地 Git 主账本
-> `Hermes_RTC_Backup/`（根目录每日 commit）、`zipEveryDays=7` 的冷备间隔，并执行一次
+> `<GIT_REPO>/`（根目录每日 commit）、`zipEveryDays=7` 的冷备间隔，并执行一次
 > `calendar/*.ics` 迁移；`history.db` / `metrics.db` 在首次 `plan` / `due` 时自动生成。
 > 没有第二块盘时本地 zip 与 Git 会跳过；Git 的**异地远端**仍要自己往 `git.remotes`
 > 里加地址，默认只做本地提交，不冒充异地备份。
@@ -333,11 +333,6 @@ D:\RTC-Backup\Hermes_RTC_Backup\     # Git 主账本（根目录每天 commit）
 > metrics 以前要手动跑 `rtc.py metrics sync`，现在 `plan` 每天顺手同步一次，
 > 所以「这周漏了几次」这类统计从第一天起就有数据。`.db` 是射频库，`.sql` 是它的文本版
 > ——git 里看 `.sql` 才知道今天多了哪几行。
-
-**单独跑 `code/metrics.mjs` 时的两个坑**：
-
-1. **必须带 `--state <工作区>/state`**。脚本默认只认自己所在目录，裸跑会去找 `<代码目录>/alarms.json`，找不到就打印「metrics 失败：找不到 …」并结束。
-2. **失败时退出码是 1**（成功为 0）——失败消息走 stderr（`console.error`），stdout 只有正常输出。判断它有没有成功，看 `$LASTEXITCODE` 最稳；只抓 stdout 的调用方看不到「失败」那行。日常不用它：`plan` 已经内置同步，且那条路径有测试覆盖。
 
 **哪些东西不会进备份**（`BACKUP_FILES` 是显式白名单，不是「打包整个目录」）：
 
@@ -356,7 +351,7 @@ D:\RTC-Backup\Hermes_RTC_Backup\     # Git 主账本（根目录每天 commit）
 **想改目标盘、保留天数或 zip 间隔**，写一份 `rules/backup.json`：
 
 ```json
-{"targets": ["D:\\RTC-Backup", "E:\\RTC-Backup"], "keep": 14, "zipEveryDays": 7}
+{"targets": ["<BACKUP_DRIVE>:\\<BACKUP_DIR>", "<BACKUP_DRIVE>:\\<BACKUP_DIR>"], "keep": 14, "zipEveryDays": 7}
 ```
 
 `zipEveryDays` 设成 `0` 表示不要自动 zip，只保留手动 `backup`；设成 `1` 就退回每天一份。
@@ -366,7 +361,7 @@ Git 每天的 commit 不受这个值影响。
 
 ```bash
 python code/rtc.py --workspace <工作区> backup
-python code/rtc.py --workspace <工作区> backup --to D:\RTC-Backup --keep 60
+python code/rtc.py --workspace <工作区> backup --to <BACKUP_DRIVE>:\<BACKUP_DIR> --keep 60
 ```
 
 最后跑过哪天、写到哪、有没有失败，都在 `state/.backup-last.json` 里。
@@ -390,7 +385,7 @@ python code/rtc.py --workspace <工作区> status
 只有 Git 仓库本身也坏了，才翻 zip 冷备。解开后把里面的目录按原样盖回工作区即可：
 
 ```powershell
-Expand-Archive -LiteralPath "D:\RTC-Backup\RTC-20261116.zip" -DestinationPath "C:\Temp\rtc-restore"
+Expand-Archive -LiteralPath "<BACKUP_DRIVE>:\<BACKUP_DIR>\RTC-20261116.zip" -DestinationPath "C:\Temp\rtc-restore"
 Copy-Item -Recurse -Force "C:\Temp\rtc-restore\state" "C:\Users\<你>\RTC\"
 Copy-Item -Force "C:\Temp\rtc-restore\rules\routines.json" "C:\Users\<你>\RTC\rules\"
 ```
@@ -416,11 +411,11 @@ zip 只防「盘坏」，不防「机器没了 / 换电脑」。Git 主账本把
 
 ```json
 {
-  "targets": ["D:\\RTC-Backup", "E:\\RTC-Backup"],
+  "targets": ["<BACKUP_DRIVE>:\\<BACKUP_DIR>", "<BACKUP_DRIVE>:\\<BACKUP_DIR>"],
   "keep": 14,
   "zipEveryDays": 7,
   "git": {
-    "dir": "D:\\RTC-Backup\\Hermes_RTC_Backup",
+    "dir": "<BACKUP_DRIVE>:\\<BACKUP_DIR>\\<GIT_REPO>",
     "remotes": ["origin", "huggingface"],
     "branch": "main"
   }

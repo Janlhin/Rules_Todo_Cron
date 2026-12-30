@@ -217,6 +217,82 @@ class BackupLayerCase(unittest.TestCase):
             trestored.close()
         self.assertEqual(tid, "td-wal-only")
 
+    def test_rtc_db_snapshot_failure_aborts_zip_and_cleans_tmp(self):
+        """#368：唯一真相 rtc.db 快照失败禁止裸复制降级，须报错并清掉半成品 zip。"""
+        from unittest import mock
+
+        import rtc_db as state_db
+
+        (self.ws / "rules" / "routines.json").write_text('{"version":1}\n', encoding="utf-8")
+        con = state_db.prepare_write(self.ws)
+        con.close()
+        target = Path(tempfile.mkdtemp(prefix="rtc-bk-strict-"))
+        self.addCleanup(shutil.rmtree, target, True)
+        real_snapshot = archive._snapshot_sqlite
+
+        def broken(src: Path, dst: Path) -> None:
+            if src.name == "rtc.db":
+                raise sqlite3.OperationalError("database is locked")
+            real_snapshot(src, dst)
+
+        with mock.patch.object(archive, "_snapshot_sqlite", broken):
+            written, existing, errors = archive.backup_now([target], 30, "2026-12-05")
+        self.assertEqual(written, [])
+        self.assertEqual(existing, [])
+        self.assertTrue(errors)
+        self.assertIn("rtc.db", errors[0])
+        self.assertEqual(list(target.glob("*.zip")), [], "失败不得产出冷备 zip")
+        self.assertEqual(list(target.glob("*.tmp")), [], "半成品 zip 必须删除")
+
+    def test_derived_db_fallback_warns_and_keeps_zip(self):
+        """#368：派生库仍可降级裸复制，但必须在告警里明示，不可静默。"""
+        (self.ws / "rules" / "routines.json").write_text('{"version":1}\n', encoding="utf-8")
+        (self.ws / "state" / "history.db").write_bytes(b"not a sqlite database")
+        target = Path(tempfile.mkdtemp(prefix="rtc-bk-derived-"))
+        self.addCleanup(shutil.rmtree, target, True)
+
+        with archive.archive_members() as members:
+            warnings = archive.snapshot_warnings()
+        self.assertTrue(any("history.db" in w and "裸文件复制" in w for w in warnings), warnings)
+        self.assertTrue(any(rel == "state/history.db" for _, rel in members))
+        written, _, errors = archive.backup_now([target], 30, "2026-12-05")
+        self.assertEqual(len(written), 1)
+        self.assertTrue(any("history.db" in e for e in errors))
+
+    def test_git_unavailable_does_not_suppress_zip_cold_backup(self):
+        """#369：git 不可用须记失败而非成功，当天与后续 zip 冷备不得被跳过。"""
+        from datetime import datetime
+        from unittest import mock
+
+        target = Path(tempfile.mkdtemp(prefix="rtc-bk-gitfail-"))
+        self.addCleanup(shutil.rmtree, target, True)
+        (self.ws / "rules" / "routines.json").write_text('{"version":1}\n', encoding="utf-8")
+        self.write_cfg(
+            {
+                "targets": [str(target)],
+                "keep": 30,
+                "zipEveryDays": 1,
+                "git": {"dir": str(self.ws / "gitvault"), "remotes": []},
+            }
+        )
+        now = datetime(2026, 12, 5, 8, 0, 0)
+        with mock.patch.object(archive, "_git", return_value=(127, "git 不可用")):
+            did_git, git_errors = archive.git_archive(now)
+            self.assertFalse(did_git, "git 尝试失败不能返回成功")
+            self.assertTrue(git_errors)
+            lines = archive.daily_backup(now)
+        self.assertTrue(any("git" in x for x in lines), lines)
+        zip_path = target / "RTC-20261205.zip"
+        self.assertTrue(zip_path.is_file(), "git 不可用时当天 zip 冷备必须照常产出")
+        mark = json.loads((self.ws / "state" / ".backup-last.json").read_text(encoding="utf-8"))
+        self.assertFalse(mark["git"])
+        self.assertEqual(mark["zip"], "written")
+
+        zip_path.unlink()  # 目标盘当天包丢失，同一天再次调用仍须补打
+        with mock.patch.object(archive, "_git", return_value=(127, "git 不可用")):
+            archive.daily_backup(now)
+        self.assertTrue(zip_path.is_file(), "git 失败记录不得让当天后续调用提前返回")
+
 
 if __name__ == "__main__":
     unittest.main()

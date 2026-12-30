@@ -199,6 +199,36 @@ class UtcCase(unittest.TestCase):
         self.assertNotIn("timeZone", back)
 
 
+class CreatedUpdatedCase(unittest.TestCase):
+    def test_created_updated_round_trip_and_idempotence(self):
+        ev = _event(
+            created="2026-01-01T00:00:00Z",
+            updated="2026-01-02T03:04:05Z",
+        )
+        text = conv.to_ics([ev])
+        # RFC 5545 ICS 出口：紧凑 UTC；JSCalendar 对象层：扩展 UTCDateTime。
+        self.assertIn("CREATED:20260101T000000Z", text)
+        self.assertIn("LAST-MODIFIED:20260102T030405Z", text)
+        self.assertIn("DTSTAMP:20260102T030405Z", text)
+        back = _parse_one(text)
+        self.assertEqual(back["created"], ev["created"])
+        self.assertEqual(back["updated"], ev["updated"])
+        self.assertEqual(conv.to_ics([back]), text)
+
+    def test_created_updated_read_from_external_ics(self):
+        text = (
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//R//C\r\nCALSCALE:GREGORIAN\r\n"
+            "BEGIN:VEVENT\r\nUID:ext-stamp@rtc-kit\r\nDTSTAMP:20260102T030405Z\r\n"
+            "DTSTART;TZID=Asia/Shanghai:20261207T070000\r\n"
+            "CREATED:20260101T000000Z\r\nLAST-MODIFIED:20260102T030405Z\r\n"
+            "END:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+        back = _parse_one(text)
+        self.assertEqual(back["created"], "2026-01-01T00:00:00Z")
+        self.assertEqual(back["updated"], "2026-01-02T03:04:05Z")
+        jsc.validate_event(back)
+
+
 class StatusMappingCase(unittest.TestCase):
     def test_status_to_ics_and_back(self):
         for status, ics_status in [
@@ -294,6 +324,146 @@ class ValidationFailureCase(unittest.TestCase):
         ev = _event(title="")
         with self.assertRaises(jsc.JSCalendarError):
             conv.to_ics([ev])
+
+
+class BydayOrdinalCase(unittest.TestCase):
+    """#376：RRULE BYDAY 序号前缀必须双向透传，无法无损表达的规则显式拒绝。"""
+
+    def test_monthly_last_friday_survives_ics_round_trip(self):
+        text = (
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//R//C\r\nCALSCALE:GREGORIAN\r\n"
+            "BEGIN:VEVENT\r\nUID:lastfri@rtc-kit\r\nDTSTAMP:20261118T000000Z\r\n"
+            "DTSTART;TZID=Asia/Shanghai:20261204T090000\r\n"
+            "RRULE:FREQ=MONTHLY;BYDAY=-1FR\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+        back = _parse_one(text)
+        self.assertEqual(back["recurrenceRules"], [{"frequency": "monthly", "byDay": ["-1FR"]}])
+        out = conv.to_ics([back])
+        self.assertIn("RRULE:FREQ=MONTHLY;BYDAY=-1FR", out)
+        self.assertNotIn("RRULE:FREQ=MONTHLY;BYDAY=FR", out)
+        self.assertEqual(_parse_one(out)["recurrenceRules"], [{"frequency": "monthly", "byDay": ["-1FR"]}])
+
+    def test_multiple_ordinal_bydays_survive(self):
+        ev = _event(recurrenceRules=[{"frequency": "yearly", "byDay": ["1MO", "-1FR"]}])
+        out = conv.to_ics([ev])
+        self.assertIn("BYDAY=1MO,-1FR", out)
+        self.assertEqual(_parse_one(out)["recurrenceRules"], ev["recurrenceRules"])
+
+    def test_wkst_and_bysetpos_rejected_not_widened(self):
+        for rrule in ("FREQ=WEEKLY;BYDAY=SU,MO;WKST=SU;COUNT=4", "FREQ=MONTHLY;BYDAY=1MO;BYSETPOS=1"):
+            with self.subTest(rrule=rrule):
+                text = (
+                    "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//R//C\r\nCALSCALE:GREGORIAN\r\n"
+                    "BEGIN:VEVENT\r\nUID:wk@rtc-kit\r\nDTSTAMP:20261118T000000Z\r\n"
+                    "DTSTART;TZID=Asia/Shanghai:20261204T090000\r\n"
+                    f"RRULE:{rrule}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+                )
+                with self.assertRaises(conv.IcsConversionError):
+                    conv.from_ics(text)
+
+        ev = _event(recurrenceRules=[{"frequency": "weekly", "wkst": "SU", "byDay": ["MO"]}])
+        with self.assertRaises(conv.IcsConversionError):
+            conv.to_ics([ev])
+
+    def test_invalid_byday_rejected_by_validator(self):
+        ev = _event(recurrenceRules=[{"frequency": "monthly", "byDay": ["0FR"]}])
+        with self.assertRaises(jsc.JSCalendarError):
+            jsc.validate_event(ev)
+
+
+class ExternalExceptionsCase(unittest.TestCase):
+    """#377：外部 ICS 的 EXDATE / RECURRENCE-ID 与 X-RTC-UNKNOWN 往返不得丢失。"""
+
+    def test_exdate_becomes_recurrence_overrides_and_survives_round_trip(self):
+        text = (
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//R//C\r\nCALSCALE:GREGORIAN\r\n"
+            "BEGIN:VEVENT\r\nUID:ex@rtc-kit\r\nDTSTAMP:20261118T000000Z\r\n"
+            "DTSTART;TZID=Asia/Shanghai:20261201T070000\r\n"
+            "DTEND;TZID=Asia/Shanghai:20261201T073000\r\n"
+            "RRULE:FREQ=DAILY;COUNT=5\r\n"
+            "EXDATE:20261202T070000,20261204T070000\r\n"
+            "END:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+        first = conv.from_ics(text)
+        self.assertEqual(len(first), 1)
+        overrides = first[0]["recurrenceOverrides"]
+        self.assertEqual(overrides["2026-12-02T07:00:00"], {"status": "cancelled"})
+        self.assertEqual(overrides["2026-12-04T07:00:00"], {"status": "cancelled"})
+        self.assertTrue(any("EXDATE" in line for line in first[0]["x-rtc:unknown"]))
+
+        out = conv.to_ics(first)
+        back = conv.from_ics(out)
+        self.assertEqual(back[0]["recurrenceOverrides"], overrides)
+        self.assertTrue(any("EXDATE" in line for line in back[0]["x-rtc:unknown"]))
+        self.assertEqual(conv.to_ics(back), out, "第二次导出必须逐字节一致")
+
+    def test_recurrence_id_override_vevent_merged_into_master(self):
+        text = (
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//R//C\r\nCALSCALE:GREGORIAN\r\n"
+            "BEGIN:VEVENT\r\nUID:ov@rtc-kit\r\nDTSTAMP:20261118T000000Z\r\n"
+            "DTSTART;TZID=Asia/Shanghai:20261201T070000\r\n"
+            "DTEND;TZID=Asia/Shanghai:20261201T073000\r\n"
+            "RRULE:FREQ=DAILY;COUNT=3\r\nEND:VEVENT\r\n"
+            "BEGIN:VEVENT\r\nUID:ov@rtc-kit\r\nDTSTAMP:20261118T000000Z\r\n"
+            "RECURRENCE-ID;TZID=Asia/Shanghai:20261202T070000\r\n"
+            "DTSTART;TZID=Asia/Shanghai:20261202T090000\r\n"
+            "DTEND;TZID=Asia/Shanghai:20261202T094500\r\n"
+            "SUMMARY:改期实例\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+        first = conv.from_ics(text)
+        self.assertEqual(len(first), 1, "覆盖 VEVENT 应合并到主事件，不产生第二条独立事件")
+        patch = first[0]["recurrenceOverrides"]["2026-12-02T07:00:00"]
+        self.assertEqual(patch["start"], "2026-12-02T09:00:00")
+        self.assertEqual(patch["duration"], "PT45M")
+        self.assertEqual(patch["title"], "改期实例")
+        out = conv.to_ics(first)
+        back = conv.from_ics(out)
+        self.assertEqual(back[0]["recurrenceOverrides"], first[0]["recurrenceOverrides"])
+
+    def test_x_rtc_unknown_json_array_read_back(self):
+        ev = _event(**{"x-rtc:unknown": ["X-OTHER:42", "EXDATE:20261208T070000"]})
+        out = conv.to_ics([ev])
+        self.assertIn("X-RTC-UNKNOWN:", out)
+        back = _parse_one(out)
+        self.assertEqual(back["x-rtc:unknown"], ["X-OTHER:42", "EXDATE:20261208T070000"])
+        self.assertEqual(conv.to_ics([back]), out)
+
+
+class Rfc5545DateParsingCase(unittest.TestCase):
+    """顺带修复：VALUE=DATE 日期解析、ASCII 数字限制与异常包装。"""
+
+    def test_value_date_dtstart_and_dtend(self):
+        text = (
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//R//C\r\nCALSCALE:GREGORIAN\r\n"
+            "BEGIN:VEVENT\r\nUID:allday@rtc-kit\r\nDTSTAMP:20261118T000000Z\r\n"
+            "DTSTART;TZID=Asia/Shanghai;VALUE=DATE:20261225\r\n"
+            "DTEND;TZID=Asia/Shanghai;VALUE=DATE:20261226\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+        back = _parse_one(text)
+        self.assertEqual(back["start"], "2026-12-25T00:00:00")
+        self.assertEqual(back["timeZone"], "Asia/Shanghai")
+        self.assertEqual(back.get("duration"), "P1D")
+        # 无 TZID 的 VALUE=DATE 是浮动日期，按既有契约受控拒绝，不让裸 ValueError 穿透。
+        floating = text.replace("TZID=Asia/Shanghai;", "")
+        with self.assertRaises(conv.IcsConversionError):
+            conv.from_ics(floating)
+
+    def test_malformed_dates_and_unicode_digits_raise_conversion_error(self):
+        for line in (
+            "DTSTART;TZID=Asia/Shanghai:20261340T070000",
+            "DTSTART;TZID=Asia/Shanghai:²0261201T070000",
+            "CREATED:2026-99-99T99:99:99Z",
+        ):
+            with self.subTest(line=line):
+                dtstart = line if line.startswith("DTSTART") else "DTSTART;TZID=Asia/Shanghai:20261201T070000"
+                extra = "" if line.startswith("DTSTART") else f"{line}\r\n"
+                text = (
+                    "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//R//C\r\nCALSCALE:GREGORIAN\r\n"
+                    "BEGIN:VEVENT\r\nUID:bad@rtc-kit\r\nDTSTAMP:20261118T000000Z\r\n"
+                    f"{dtstart}\r\n{extra}END:VEVENT\r\nEND:VCALENDAR\r\n"
+                )
+                with self.assertRaises(conv.IcsConversionError):
+                    conv.from_ics(text)
 
 
 if __name__ == "__main__":

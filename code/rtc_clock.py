@@ -39,6 +39,7 @@ import socket
 import statistics
 import struct
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -289,9 +290,37 @@ def _wall() -> float:
     return time.time()
 
 
+def _finite_nonneg(value: Any) -> float | None:
+    """仅接受有限、非负的 int/float（排除 bool / NaN / inf）。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) and number >= 0.0 else None
+
+
+def _valid_cache(raw: Any) -> bool:
+    """校验缓存锚点字段：坏字段视作无缓存，绝不把裸 ValueError 冒泡出时钟层。"""
+    if not isinstance(raw, dict):
+        return False
+    try:
+        anchor = datetime.fromisoformat(str(raw["anchorUtc"]))
+    except (KeyError, TypeError, ValueError):
+        return False
+    if anchor.tzinfo is None or anchor.utcoffset() is None:
+        return False
+    if _finite_nonneg(raw.get("anchorMonotonic")) is None:
+        return False
+    return _finite_nonneg(raw.get("bootTime")) is not None
+
+
 def _anchor_time(cache: dict[str, Any], elapsed: float) -> datetime:
-    anchor = datetime.fromisoformat(str(cache["anchorUtc"]))
-    return anchor.astimezone(UTC) + timedelta(seconds=elapsed)
+    try:
+        anchor = datetime.fromisoformat(str(cache["anchorUtc"]))
+        if anchor.tzinfo is None or anchor.utcoffset() is None or not math.isfinite(elapsed):
+            raise ValueError("锚点非 aware 或推进量非有限值")
+        return anchor.astimezone(UTC) + timedelta(seconds=elapsed)
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise ClockUnavailable(f"缓存锚点损坏：{exc}") from exc
 
 
 def _now_utc() -> datetime:
@@ -511,6 +540,7 @@ def _exchange(
             sock.sendto(request, _dest(host, ip))
             data, _ = sock.recvfrom(PACKET_LEN)
             t3 = _wall()
+            m3 = _mono()  # 与 t3 同一瞬时的单调读数：corrected 是该时刻的真值估计
             parsed = _parse_reply(data, originate)
             t1, t2 = parsed["t1"], parsed["t2"]
             offset = ((t1 - t0) + (t2 - t3)) / 2.0
@@ -529,6 +559,7 @@ def _exchange(
                 "offset": offset,
                 "rtt": rtt,
                 "corrected": corrected,
+                "t3Monotonic": m3,
             }
         except (OSError, _BadReply, struct.error) as exc:
             last_error = exc
@@ -613,6 +644,22 @@ def _read_health() -> dict[str, Any]:
     return health
 
 
+def _atomic_write_bytes(path: Path, payload: bytes) -> None:
+    """原子写字节：随机 O_EXCL 临时名 + os.replace，不跟随预置 .tmp 符号链接/硬链接（F-008）。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.stem}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
 def _write_health(health: dict[str, Any]) -> None:
     """把本轮健康计数留痕；落盘关掉时只进内存（#226 F2）。"""
     global _HEALTH
@@ -621,10 +668,7 @@ def _write_health(health: dict[str, Any]) -> None:
         return
     try:
         path = _health_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(health, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, path)
+        _atomic_write_bytes(path, json.dumps(health, ensure_ascii=False, indent=2).encode("utf-8"))
     except OSError:
         # 健康台账写不进去不能反过来让时钟不可用；下一轮还有机会重写。
         return
@@ -784,6 +828,9 @@ def _arbitrate(samples: list[dict[str, Any]]) -> dict[str, Any]:
     if not samples:
         raise ClockUnavailable("没有任何可用 NTP 样本")
 
+    # 统一基准瞬时：anchorUtc 与 anchorMonotonic 必须指向同一时刻。
+    ref_mono = _mono()
+
     # 同一真实 IP 的多个域名只留 RTT 最小的一条，不虚增 quorum。
     by_ip: dict[str, dict[str, Any]] = {}
     for sample in samples:
@@ -804,8 +851,18 @@ def _arbitrate(samples: list[dict[str, Any]]) -> dict[str, Any]:
     if len(regions) < int(_LIMITS["minRegions"]):
         raise ClockUnavailable(f"region 不足：{len(regions)} < {_LIMITS['minRegions']}")
 
+    def _project_to_ref(sample: dict[str, Any]) -> float:
+        """把样本在 t3 时刻的真值估计按单调时钟推进外推到 ref_mono。"""
+        value = float(sample["corrected"])
+        t3_mono = sample.get("t3Monotonic")
+        if isinstance(t3_mono, (int, float)) and not isinstance(t3_mono, bool):
+            t3 = float(t3_mono)
+            if math.isfinite(t3):
+                return value + (ref_mono - t3)
+        return value
+
     final_offset = statistics.median(float(s["offset"]) for s in adopted)
-    corrected = statistics.median(float(s["corrected"]) for s in adopted)
+    corrected = statistics.median(_project_to_ref(s) for s in adopted)
     best = min(adopted, key=lambda s: float(s["rtt"]))
     local_addr = best.get("sourceAddr")
     anchor = datetime.fromtimestamp(corrected, tz=UTC)
@@ -818,7 +875,7 @@ def _arbitrate(samples: list[dict[str, Any]]) -> dict[str, Any]:
         "serverIp": best["ip"],
         "samples": adopted,
         "anchorUtc": anchor.isoformat(),
-        "anchorMonotonic": _mono(),
+        "anchorMonotonic": ref_mono,
         "bootTime": _wall(),
         "corrected": corrected,
     }
@@ -837,10 +894,11 @@ def _read_cache() -> dict[str, Any] | None:
         raw = json.loads(_cache_path().read_text(encoding="utf-8"))
     except (FileNotFoundError, ValueError, OSError):
         return None
-    if not isinstance(raw, dict):
+    if not isinstance(raw, dict) or not _valid_cache(raw):
         return None
-    _CACHE = raw
-    return raw
+    cache: dict[str, Any] = raw
+    _CACHE = cache
+    return cache
 
 
 def _restarted(cache: dict[str, Any]) -> bool:
@@ -888,10 +946,7 @@ def _write_cache(result: dict[str, Any]) -> None:
         return
     try:
         path = _cache_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, path)
+        _atomic_write_bytes(path, json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"))
     except OSError:
         # 内存里已经有本轮锚点，进程内读数不受影响；磁盘缓存下一轮再写。
         return
@@ -899,9 +954,15 @@ def _write_cache(result: dict[str, Any]) -> None:
 
 def _cache_window(cache: dict[str, Any]) -> dict[str, Any]:
     """返回缓存新鲜度：fresh（TTL 内）/ stale（TTL 外、maxStale 内）/ expired。"""
-    elapsed = _mono() - float(cache["anchorMonotonic"])
-    ttl = float(_LIMITS["cacheTtlSec"])
-    stale_max = float(_LIMITS["maxStaleSec"])
+    try:
+        anchor_mono = _finite_nonneg(cache.get("anchorMonotonic"))
+        if anchor_mono is None:
+            raise ValueError("anchorMonotonic 非有限非负数")
+        elapsed = _mono() - anchor_mono
+        ttl = float(_LIMITS["cacheTtlSec"])
+        stale_max = float(_LIMITS["maxStaleSec"])
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise ClockUnavailable(f"缓存单调锚点损坏：{exc}") from exc
     if elapsed <= ttl:
         state = "fresh"
     elif elapsed <= stale_max:

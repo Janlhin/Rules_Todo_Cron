@@ -21,6 +21,7 @@ import time
 import zipfile
 from collections.abc import Iterator
 from datetime import date, datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,18 @@ import rtc_core as core
 # 按天数滚动删除；成功时完全静默，失败才说话。
 
 BACKUP_CFG = "rules/backup.json"
+
+# git.remotes 允许完整 URL；推送失败的报错里不能把 user:token@host 原样带回 stderr。
+# 用户名可为空（`https://:<TOKEN>@host`），大小写不敏感；query 里的令牌参数也要抹掉。
+_URL_SECRET_RE = re.compile(r"(https?://)([^/@\s:]*):([^/@\s]+)@", re.IGNORECASE)
+_QUERY_SECRET_RE = re.compile(r"(?i)([?&](?:access_token|private_token|token|password)=)[^&\s\"'<>]+")
+
+
+def _redact_remote(text: str) -> str:
+    """抹掉 URL 内嵌的用户名密码/令牌与 query 令牌，避免 stderr/投递渠道泄露。"""
+    out = _URL_SECRET_RE.sub(r"\1\2:***@", str(text or ""))
+    return _QUERY_SECRET_RE.sub(r"\1***", out)
+
 
 BACKUP_MARK = "state/.backup-last.json"
 
@@ -58,6 +71,8 @@ BACKUP_FILES = (
     "state/metrics.sql",
     "state/metrics.db",
     "state/audit.jsonl",
+    # 审计轮转分片同样是不可替代的历史：按 glob 收进 zip / Git / 远端同步（#367）。
+    "state/archive/audit-*.jsonl.gz",
     "state/time-read.jsonl",
     "state/delivery.log",
     "state/events.json",
@@ -70,6 +85,8 @@ BACKUP_FILES = (
 # checkpoint 的事务留在 `*-wal` 里，只收主文件会悄悄丢掉最近一段。rtc.db 用
 # DELETE journal，同样走 SQLite backup API 做一致性快照，见 `_snapshot_sqlite()`。
 SQLITE_ARCHIVE = ("state/history.db", "state/tasks.db", "state/rtc.db")
+# 唯一真相禁止静默退化为裸文件复制（#368）；派生库降级时要留告警。
+UNIQUE_SQLITE_REL = "state/rtc.db"
 
 # state/backups 只认程序自己写的三类；模型/人随手 cp 的 routines.<时间>.json 不进归档
 BACKUP_ROUTINE_PATTERNS = (
@@ -290,6 +307,15 @@ def cmd_touch_tasks(args: argparse.Namespace) -> int:
     return 0
 
 
+# archive_members() 临界区内的派生库降级告警；调用方在 with 块内用 snapshot_warnings() 读取。
+_SNAPSHOT_WARNINGS: list[str] = []
+
+
+def snapshot_warnings() -> list[str]:
+    """最近一次 archive_members() 中派生库快照降级等告警。"""
+    return list(_SNAPSHOT_WARNINGS)
+
+
 def _snapshot_sqlite(src: Path, dst: Path) -> None:
     """用 SQLite backup API 做一致性快照。
 
@@ -297,11 +323,12 @@ def _snapshot_sqlite(src: Path, dst: Path) -> None:
     `backup()` 在读事务里把「主库 + 当前 WAL 视图」写进新库，恢复时不需要
     再带着 `-wal` / `-shm` 两个尾巴。
 
-    库坏了或被独占时退化为原样复制：history.db 是派生索引，能由
-    `state/schedule/*.json` 回填；备份里留一份坏证据，也比整个备份失败好。
+    唯一真相 ``state/rtc.db`` 失败直接抛 ``sqlite3.Error``（禁止裸复制降级，#368）；
+    仅派生库失败时退化为原样复制并在 ``_SNAPSHOT_WARNINGS`` 留告警。
     """
+    is_unique = (core.WORKSPACE / UNIQUE_SQLITE_REL).resolve() == src.resolve()
     try:
-        source = sqlite3.connect(f"{src.resolve().as_uri()}?mode=ro", uri=True)
+        source = sqlite3.connect(f"{src.resolve().as_uri()}?mode=ro", uri=True, timeout=10.0)
         try:
             target = sqlite3.connect(dst)
             try:
@@ -310,14 +337,27 @@ def _snapshot_sqlite(src: Path, dst: Path) -> None:
                 target.close()
         finally:
             source.close()
-    except sqlite3.Error:
+    except sqlite3.Error as e:
+        if is_unique:
+            raise sqlite3.Error(
+                f"{UNIQUE_SQLITE_REL} SQLite 一致性快照失败（{type(e).__name__}: {e}）"
+            ) from e
         shutil.copyfile(src, dst)
+        _SNAPSHOT_WARNINGS.append(
+            f"{src.name} SQLite 快照失败（{type(e).__name__}: {e}），已退化为裸文件复制，"
+            "可能缺少 -wal 中尚未 checkpoint 的事务（该库为派生索引，可重建）"
+        )
 
 
 def _regular_members() -> list[tuple[Path, str]]:
     """白名单里能直接复制的文件 + 目录型档案。"""
     members: list[tuple[Path, str]] = []
     for rel in BACKUP_FILES:
+        if "*" in rel:
+            for p in sorted(core.WORKSPACE.glob(rel)):
+                if p.is_file() and not p.is_symlink():
+                    members.append((p, p.relative_to(core.WORKSPACE).as_posix()))
+            continue
         p = core.WORKSPACE / rel
         if p.is_file():
             members.append((p, rel))
@@ -350,6 +390,7 @@ def archive_members() -> Iterator[list[tuple[Path, str]]]:
     模型或人随手 `cp` 出来的 `routines.<时间>.json` 不进归档——否则翻历史时
     会看到两份 routines，一份 10 个窗口一份 7 个，没人分得清哪份是真的。
     """
+    _SNAPSHOT_WARNINGS.clear()
     members = _regular_members()
     with tempfile.TemporaryDirectory(prefix="rtc-archive-") as tmp:
         for rel in SQLITE_ARCHIVE:
@@ -357,7 +398,10 @@ def archive_members() -> Iterator[list[tuple[Path, str]]]:
             if not src.is_file():
                 continue
             snap = Path(tmp) / Path(rel).name
-            _snapshot_sqlite(src, snap)
+            try:
+                _snapshot_sqlite(src, snap)
+            except sqlite3.Error as e:
+                raise sqlite3.Error(f"{rel} 一致性快照失败：{e}") from e
             members.append((snap, rel))
         yield members
 
@@ -367,60 +411,80 @@ def backup_now(targets: list[Path], keep: int, day: str) -> tuple[list[Path], li
 
     返回（本次新写的, 今天已经在那儿、沿用的, 错误列表）。
     两类分开报：沿用的那一份可能是别人写进来的，说成"刚写好"就是在骗用户。
+    唯一真相 rtc.db 的 SQLite 快照失败时直接放弃本轮 zip 并清理半成品（#368）。
     """
-    with archive_members() as members:
-        if not members:
-            return [], [], ["工作区里没有可备份的档案（还没生成过数据？）"]
+    written: list[Path] = []
+    existing: list[Path] = []
+    errors: list[str] = []
+    prefix = zip_prefix()
+    try:
+        with archive_members() as members:
+            errors.extend(snapshot_warnings())
+            if not members:
+                return [], [], [*errors, "工作区里没有可备份的档案（还没生成过数据？）"]
 
-        written: list[Path] = []
-        existing: list[Path] = []
-        errors: list[str] = []
-        prefix = zip_prefix()
-        for t in targets:
-            dst = t / f"{prefix}-{day.replace('-', '')}.zip"
-            if dst.exists():
-                existing.append(dst)
-                continue
-            tmp = dst.with_name(dst.name + ".tmp")
-            try:
-                t.mkdir(parents=True, exist_ok=True)
-                with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
-                    for src, arc in members:
-                        z.write(src, arc)
-                with zipfile.ZipFile(tmp) as z:  # 回读，让 zip 自己验 CRC
-                    if z.testzip() is not None:
-                        raise OSError(f"回读校验失败：{dst}")
-                    if len(z.namelist()) != len(members):
-                        raise OSError(f"条目数不符：{len(z.namelist())}/{len(members)}")
-                os.replace(tmp, dst)
-                written.append(dst)
-            except (OSError, ValueError) as e:
-                errors.append(f"{t} 写入失败：{e}")
+            for t in targets:
+                dst = t / f"{prefix}-{day.replace('-', '')}.zip"
+                if dst.exists():
+                    existing.append(dst)
+                    continue
+                tmp = ""
                 try:
-                    if tmp.exists():
-                        tmp.unlink()
-                except OSError:
-                    pass
-                continue
-
-        # 每个目标盘只留最近 keep 份（新旧前缀合并计数）。
-        # 排序按文件名里的日期、**不按字符串**：改过 zipPrefix 之后盘里会同时有
-        # `RTC-*` 与 `<新前缀>-*`，字符串序会把整组前缀排到前面，prune 就可能删掉
-        # 比它新的包。当天的包一律不删——那是今天唯一的冷备。
-        today_day = _zip_day(Path(f"{prefix}-{day.replace('-', '')}.zip"), prefix) or date.min
+                    t.mkdir(parents=True, exist_ok=True)
+                    fd, tmp = tempfile.mkstemp(dir=str(t), prefix=f".{dst.name}.", suffix=".tmp")
+                    os.close(fd)
+                    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
+                        for src, arc in members:
+                            z.write(src, arc)
+                    with zipfile.ZipFile(tmp) as z:  # 回读，让 zip 自己验 CRC
+                        if z.testzip() is not None:
+                            raise OSError(f"回读校验失败：{dst}")
+                        if len(z.namelist()) != len(members):
+                            raise OSError(f"条目数不符：{len(z.namelist())}/{len(members)}")
+                    core._wait_out_sharing(partial(os.replace, tmp, dst))
+                    written.append(dst)
+                except (OSError, ValueError) as e:
+                    errors.append(f"{t} 写入失败：{e}")
+                    try:
+                        if tmp and os.path.exists(tmp):
+                            os.unlink(tmp)
+                    except OSError:
+                        pass
+                    continue
+    except (OSError, ValueError, sqlite3.Error) as e:
+        # 快照阶段失败：不产生任何 zip，清掉可能残留的半成品 tmp（含 mkstemp 随机名）。
+        errors.append(f"SQLite 一致性快照失败（放弃本次冷备）：{e}")
         for t in targets:
-            if keep <= 0:
-                continue
             try:
-                globbed = {path for pattern in _zip_globs(prefix) for path in t.glob(pattern)}
-                ordered = sorted(globbed, key=lambda p: (_zip_day(p, prefix) or date.min, p.name))
-                for old in ordered[:-keep]:
-                    if (_zip_day(old, prefix) or date.min) >= today_day:
-                        continue
-                    old.unlink()
+                for pattern in (
+                    f".{prefix}-{day.replace('-', '')}.zip.*.tmp",
+                    f"{prefix}-{day.replace('-', '')}.zip.tmp",
+                ):
+                    for stale in t.glob(pattern):
+                        with contextlib.suppress(OSError):
+                            stale.unlink()
             except OSError:
                 pass
-        return written, existing, errors
+        return [], [], errors
+
+    # 每个目标盘只留最近 keep 份（新旧前缀合并计数）。
+    # 排序按文件名里的日期、**不按字符串**：改过 zipPrefix 之后盘里会同时有
+    # `RTC-*` 与 `<新前缀>-*`，字符串序会把整组前缀排到前面，prune 就可能删掉
+    # 比它新的包。当天的包一律不删——那是今天唯一的冷备。
+    today_day = _zip_day(Path(f"{prefix}-{day.replace('-', '')}.zip"), prefix) or date.min
+    for t in targets:
+        if keep <= 0:
+            continue
+        try:
+            globbed = {path for pattern in _zip_globs(prefix) for path in t.glob(pattern)}
+            ordered = sorted(globbed, key=lambda p: (_zip_day(p, prefix) or date.min, p.name))
+            for old in ordered[:-keep]:
+                if (_zip_day(old, prefix) or date.min) >= today_day:
+                    continue
+                old.unlink()
+        except OSError:
+            pass
+    return written, existing, errors
 
 
 def record_mark(
@@ -475,8 +539,14 @@ def daily_backup(now: datetime) -> list[str]:
     try:
         if mark.exists():
             previous = core.load_json(mark) or {}
-            # 手动 backup 只记了 zip（git=None），不能因此吞掉当天的 Git 提交。
-            if previous.get("date") == today and previous.get("git") is not None:
+            # 仅在「今天确实成功跑过 Git 且无错误、冷备也没失败」时才提前返回。
+            # git=False / None（尝试失败或未碰 git）必须继续尝试当天 zip 冷备（#369）。
+            if (
+                previous.get("date") == today
+                and previous.get("git") is True
+                and not previous.get("errors")
+                and previous.get("zip") not in ("failed", "none")
+            ):
                 return []
     except (core.Validation, ValueError, TypeError, OSError):
         pass
@@ -696,7 +766,8 @@ def git_archive(now: datetime) -> tuple[bool, list[str]]:
 
     Git 是主账本：路径保持稳定（`rules/routines.json` 等），每天 commit 只记录
     真正变化；旧版 `archive/日期/` 的完整快照保留在历史里，不再新增。
-    返回 (有没有做事, 错误行)。没有配置 / 没有变化 都算「没做事」，静默。
+    返回 (Git 是否成功完成, 错误行)：成功为 True，没做事或「尝试了但失败」为 False。
+    失败不能记成 git=True，否则 daily_backup 会误判当天已备份而跳过 zip 冷备（#369）。
     """
     g = git_archive_config()
     if not g:
@@ -707,40 +778,44 @@ def git_archive(now: datetime) -> tuple[bool, list[str]]:
     remotes = git_remote_targets(g)
 
     if _git(["--version"], Path.cwd())[0] != 0:
-        return True, ["git 不可用：先装 git 再来（装好后重跑一次即自动补推）"]
+        return False, ["git 不可用：先装 git 再来（装好后重跑一次即自动补推）"]
 
     errors: list[str] = []
     try:
         repo.mkdir(parents=True, exist_ok=True)
     except OSError as e:
-        return True, [f"git 存档目录建不出来（{repo}）：{e}"]
+        return False, [f"git 存档目录建不出来（{repo}）：{e}"]
 
     if not (repo / ".git").exists():
         rc, out = _git(["init"], repo)
         if rc != 0:
-            return True, [f"git init 失败：{out}"]
+            return False, [f"git init 失败：{out}"]
         _git(["branch", "-M", branch], repo)
 
     today = now.date().isoformat()
-    with archive_members() as members:
-        if not members:
-            return False, []
-        sync_error = _sync_git_tree(repo, members)
-        if sync_error:
-            return True, [sync_error]
+    try:
+        with archive_members() as members:
+            errors.extend(snapshot_warnings())
+            if not members:
+                return False, list(errors)
+            sync_error = _sync_git_tree(repo, members)
+            if sync_error:
+                return False, [*errors, sync_error]
+    except (OSError, ValueError, sqlite3.Error) as e:
+        return False, [*errors, f"一致性快照失败（放弃 Git 归档）：{e}"]
 
     rc, out = _git(["add", "-A"], repo)
     if rc != 0:
-        return True, [f"git add 失败：{out}"]
+        return False, [*errors, f"git add 失败：{out}"]
     rc, out = _git(["status", "--porcelain"], repo)
     if rc != 0:
-        return True, [f"git status 失败：{out}"]
+        return False, [*errors, f"git status 失败：{out}"]
     if not out.strip():
-        return False, []  # 今天已经存过，且内容没变
+        return False, list(errors)  # 今天已经存过，且内容没变
 
     rc, out = _git(["commit", "-m", f"state {today}"], repo)
     if rc != 0:
-        return True, [f"git commit 失败：{out}"]
+        return False, [*errors, f"git commit 失败：{out}"]
 
     for remote in remotes:
         target = remote
@@ -760,8 +835,10 @@ def git_archive(now: datetime) -> tuple[bool, list[str]]:
             _git(["pull", "--rebase", target, branch], repo)
             rc2, out2 = _git(["push", target, f"HEAD:{branch}"], repo)
             if rc2 != 0:
-                errors.append(f"推送到 {remote} 失败：{out2[-300:] or out[-300:]}")
-    return True, errors
+                errors.append(
+                    f"推送到 {_redact_remote(remote)} 失败：{_redact_remote(out2[-300:] or out[-300:])}"
+                )
+    return not errors, errors
 
 
 def cmd_gitarchive(args: argparse.Namespace) -> int:

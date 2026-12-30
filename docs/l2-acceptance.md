@@ -4,7 +4,7 @@
 - 集成分支：`feat/l2-p7-integration`，base `origin/main`（`438f7c5`，含 #182 P3 #229 与 P4 #230）
 - 性质：**P7 集成验收分支**，不替代各段 PR、本身是否合并按证据决定。各段改动仍以其自身 PR 为准。
 - 时间模型口径（#182）：**JSCalendar（RFC 8984）对象是事件定义唯一真相**（`state/jscalendar.json`）；RFC 9557 字符串只做单向展示；**ICS（RFC 5545）只是导出/交换出口**，由 `export` 按需从 JSC 账本再生成。旧 `state/events.json` 影子账本与 `calendar/*.ics` 在迁移后归档 `state/legacy/`，运行时不再读、不再双写。执行态账本 `rules/routines.json` / `state/alarms.json` 不在事件定义迁移范围。
-- 验收方式：全部命令在仓库外临时工作区执行；`rules/backup.json` 的 `targets` 先指到临时备份目录。**未触碰 `C:\Users\Janlhin\RTC` 真实工作区，未写 D:/E: 备份盘。**
+- 验收方式：全部命令在仓库外临时工作区执行；`rules/backup.json` 的 `targets` 先指到临时备份目录。**未触碰真实工作区，也未写真实备份盘。**
 - 临时验收产物（工作区、命令快照、日志）在仓库外 `../_acceptance-p7/`，不纳入仓库；下文「证据路径」相对该目录或对应测试文件。
 
 ## 1. 叠栈与基线
@@ -146,4 +146,4 @@ PR #125 触发的 GitHub Actions run `50562586729`（head `3a8c38c`）：
 3. **A3 / C4 写盘侧**：事件级并发锁与 rev CAS 对齐旧账本口径，收口阶段决策。
 4. **C1 / C2 / C3**：旧层属性名、转义 helper、迁移脚手架的收口重构。
 5. **E2 / E3**：同源双写去重用例、ocid 时刻粒度，读切换阶段处理。
-6. **#182 遗留**：`recurrenceOverrides` PatchObject（含 DST 跳变点）专用用例、预演无残留 + 状态跃迁审计留痕，未在本批闭环；ICS 第三方客户端接受度未本地验证。
+6. **#182 遗留**：`recurrenceOverrides` PatchObject（含 DST 跳变点）专用用例、预演无残留 + 状态跃迁审计留痕，未在本批闭环（后续已由 PR #324 补齐）；ICS 第三方客户端接受度未本地验证（仍未闭环）。

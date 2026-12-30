@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sqlite3
 import sys
 from copy import deepcopy
@@ -37,6 +38,7 @@ import rtc_events as events
 import rtc_history as hist
 import rtc_ics as ics
 import rtc_ics_sync as ics_sync
+import rtc_rrule
 
 REPO = Path(__file__).resolve().parents[1]
 EVENT_SCHEMA = REPO / "contract" / "event.schema.json"
@@ -57,6 +59,33 @@ _NLU_WINDOW_MINUTES = 4
 
 # 结构化 --start/--end 的防呆警告阈值（issue #263）：超过当前时刻这么多年 → 疑似年份写错。
 _FAR_FUTURE_YEARS = 10
+
+# ICS 属性注入防护：RRULE 不能转义 ';' / ','，只能在入口做字符白名单 + 语法校验；
+# UID 与 event.schema.json 的 pattern 保持一致（UUIDv4@rtc-kit）。
+_RRULE_RE = re.compile(r"^[A-Za-z0-9=;,:+\- \t]+$")
+_UID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}@rtc-kit$")
+
+
+def _validate_rrule(raw: str | None) -> str | None:
+    if raw is None or not raw.strip():
+        return None
+    value = raw.strip()
+    if not _RRULE_RE.fullmatch(value):
+        raise core.Validation("--rrule 含非法字符")
+    try:
+        rtc_rrule.parse_rrule(value)
+    except rtc_rrule.RruleError as exc:
+        raise core.Validation(f"--rrule 非法：{exc}") from exc
+    return value
+
+
+def _validate_uid(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    value = raw.strip()
+    if not _UID_RE.fullmatch(value):
+        raise core.Validation("--uid 必须是 UUIDv4@rtc-kit")
+    return value
 
 
 # ---------------------------------------------------------------- 基础工具
@@ -300,8 +329,8 @@ def _history(kind: str, target: str, now: datetime, note: str | None = None) -> 
 
 def _create_from_phrase(
     args: argparse.Namespace, now: datetime, tz: tzinfo
-) -> tuple[datetime, datetime, str | None]:
-    """``--when`` 中文短语 → (start, end, rrule)。
+) -> tuple[datetime, datetime, str | None, bool]:
+    """``--when`` 中文短语 → (start, end, rrule, used_default_clock)。
 
     映射口径（D-021 ⓪）：``event.start = parsed.dtstart.isoformat()``；``end`` 按
     默认窗口宽度派生；``rrule`` 原样存解析器产出的 RFC 5545 字符串，一次性为 None。
@@ -312,7 +341,7 @@ def _create_from_phrase(
     parsed = rtc_nlu.parse_phrase(args.when, now, tz, recurring=True)
     start = parsed.dtstart if parsed.dtstart is not None else parsed.moment
     end = start + timedelta(minutes=_NLU_WINDOW_MINUTES)
-    return start, end, parsed.rrule
+    return start, end, parsed.rrule, parsed.used_default_clock
 
 
 def cmd_event_create(args: argparse.Namespace) -> int:
@@ -332,13 +361,14 @@ def cmd_event_create(args: argparse.Namespace) -> int:
         import rtc_nlu
 
         try:
-            start, end, rrule = _create_from_phrase(args, now, tz)
+            start, end, rrule, used_default_clock = _create_from_phrase(args, now, tz)
         except rtc_nlu.UnsupportedExpression as exc:
             print(f"create: {exc.reason}", file=sys.stderr)
             return 2
         except rtc_nlu.NluError as exc:
             print(f"create: 短语解析失败：{exc}", file=sys.stderr)
             return 2
+        rrule = _validate_rrule(rrule)
     else:
         if not args.start or not args.end:
             raise core.Validation("create: 结构化路径必须给 --start 与 --end；或用 --when 传中文短语")
@@ -347,9 +377,8 @@ def cmd_event_create(args: argparse.Namespace) -> int:
         if end <= start:
             raise core.Validation("create: --end 必须晚于 --start")
         _guard_structured_times("create", start, end, now=now, tz=tz, routine=routine)
-        rrule = args.rrule or None
-        if rrule is not None and not rrule.strip():
-            rrule = None
+        rrule = _validate_rrule(args.rrule)
+        used_default_clock = False
 
     owner = _parse_owner(args.owner)
     deadline = _parse_date_arg(args.deadline, "deadline") if args.deadline else None
@@ -362,7 +391,8 @@ def cmd_event_create(args: argparse.Namespace) -> int:
     envelope = _load_envelope_for_write(ws)
     digest = core.file_digest(_truth_path(ws))
 
-    uid = args.uid or events.new_uid()
+    uid = _validate_uid(args.uid) if args.uid is not None else events.new_uid()
+    assert uid is not None
     if events.get_event(envelope, uid) is not None:
         # 幂等：同 uid 重复 create 不产生第二条，rev / 审计 / history 都不涨。
         print(f"create: {uid} 已存在，未重复创建", file=sys.stderr)
@@ -402,6 +432,11 @@ def cmd_event_create(args: argparse.Namespace) -> int:
     _history(ACTION_CREATE, uid, now, note=title)
     _audit_record(ACTION_CREATE, uid, None, {"event": event}, now, reason=title)
     _echo_times("create", uid, start, end, tz)
+    if used_default_clock:
+        print(
+            "提示：--when 未指定时刻，已按默认 09:00 登记；如需改时刻，请在短语中写明时刻"
+            "（如「下周三下午3点」），或改用 --start / --end。"
+        )
     print(f"create: 已记录「{title}」（{uid}）", file=sys.stderr)
     return 0
 
@@ -447,7 +482,7 @@ def cmd_event_edit(args: argparse.Namespace) -> int:
     if args.deadline is not None:
         ev["deadline"] = _parse_date_arg(args.deadline, "deadline") if args.deadline else None
     if args.rrule is not None:
-        rrule = args.rrule.strip() or None
+        rrule = _validate_rrule(args.rrule)
         ev["rrule"] = rrule
         ev["kind"] = "recurring" if rrule else "once"
 

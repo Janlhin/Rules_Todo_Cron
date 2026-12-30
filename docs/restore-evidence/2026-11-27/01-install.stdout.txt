@@ -35,7 +35,7 @@
 [install] AGENTS.md: 已生成
 [install] tasks.md: 已生成
 [install] errors.md: 已生成
-[install] 每日备份目标：D:\RTC-Backup、E:\RTC-Backup（每个盘留最近 30 份）
+[install] 每日备份目标：<BACKUP_DRIVE>:\<BACKUP_DIR>（每个盘留最近 30 份）
 [install] 默认时刻表已就位：起床 08:10、早间 09:00、午间 12:00、晚间 19:00（用 set-time 改，别手改 JSON）
 
 [install] 4/5 宿主项目登记：未要求（加 --with-host 可让验收更顺）

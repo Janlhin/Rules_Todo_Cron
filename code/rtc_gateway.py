@@ -42,6 +42,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
@@ -82,6 +83,15 @@ ROLE_FAILURE = "failure"
 
 CONFIG_FILE = "state/gateway.json"
 
+# 渠道名只允许作为 outbox 下的单层目录名；挡掉路径遍历、绝对路径与隐藏目录。
+_CHANNEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def _validate_channel(channel: str) -> str:
+    if not isinstance(channel, str) or not _CHANNEL_RE.fullmatch(channel) or ".." in channel:
+        raise ValueError(f"非法渠道名：{channel!r}")
+    return channel
+
 
 @dataclass
 class GatewayConfig:
@@ -110,6 +120,8 @@ class GatewayConfig:
         adapter_for = data.get("adapter_for", {})
         if not isinstance(channels, list) or not all(isinstance(x, str) for x in channels):
             raise ValueError("gateway 配置 channels 必须是字符串数组")
+        for channel in channels:
+            _validate_channel(channel)
         if not isinstance(adapter_for, dict) or not all(
             isinstance(k, str) and isinstance(v, str) for k, v in adapter_for.items()
         ):
@@ -120,6 +132,8 @@ class GatewayConfig:
         failure_channel = data.get("failure_channel")
         if failure_channel is not None and not isinstance(failure_channel, str):
             raise ValueError("gateway 配置 failure_channel 必须是字符串或 null")
+        if failure_channel is not None:
+            _validate_channel(failure_channel)
         return cls(
             channels=list(channels),
             adapter_for=dict(adapter_for),
@@ -168,7 +182,11 @@ class FileAdapter:
     """本地文件 adapter：把消息追加到工作区里的 outbox，方便离线核对。"""
 
     def send(self, message: str, channel: str, config: GatewayConfig, at: datetime) -> AdapterOutcome:
-        out = rtc_core.WORKSPACE / "state" / "gateway-outbox" / channel / f"{at.date().isoformat()}.jsonl"
+        _validate_channel(channel)
+        base = (rtc_core.WORKSPACE / "state" / "gateway-outbox").resolve()
+        out = (base / channel / f"{at.date().isoformat()}.jsonl").resolve()
+        if not out.is_relative_to(base):
+            raise ValueError("渠道路径越界")
         out.parent.mkdir(parents=True, exist_ok=True)
         with out.open("a", encoding="utf-8", newline="\n") as fh:
             fh.write(

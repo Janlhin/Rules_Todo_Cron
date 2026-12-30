@@ -308,13 +308,18 @@ def legacy_to_jsc(legacy: dict[str, Any], *, time_zone: str) -> dict[str, Any]:
 
 
 def _rrule_string_to_rule(rrule_text: str) -> dict[str, Any] | None:
-    """复用 ``rtc_rrule`` 解析，落成 RFC 8984 recurrenceRule 对象；失败返回 None。"""
+    """复用 ``rtc_rrule`` 解析，落成 RFC 8984 recurrenceRule 对象（保留 BYDAY 序号）。
+
+    含 WKST 等无法无损表达的规则显式拒绝，绝不降级为更宽的规则。
+    """
     import rtc_rrule as rrule
 
     try:
         parsed = rrule.parse_rrule(rrule_text)
     except (ValueError, AttributeError):
         return None
+    if parsed.wkst != 0:
+        raise ValueError("RRULE 含 WKST：无法无损表达成 JSCalendar recurrenceRule，拒绝降级放宽")
     freq_map = {
         "YEARLY": "yearly",
         "MONTHLY": "monthly",
@@ -332,7 +337,12 @@ def _rrule_string_to_rule(rrule_text: str) -> dict[str, Any] | None:
     if parsed.until is not None:
         rule["until"] = parsed.until.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     if parsed.byday:
-        rule["byDay"] = [("MO", "TU", "WE", "TH", "FR", "SA", "SU")[spec.weekday] for spec in parsed.byday]
+        rule["byDay"] = [
+            f"{spec.ordinal}{('MO', 'TU', 'WE', 'TH', 'FR', 'SA', 'SU')[spec.weekday]}"
+            if spec.ordinal is not None
+            else ("MO", "TU", "WE", "TH", "FR", "SA", "SU")[spec.weekday]
+            for spec in parsed.byday
+        ]
     if parsed.bymonthday:
         rule["byMonthDay"] = list(parsed.bymonthday)
     if parsed.bymonth:
@@ -369,7 +379,12 @@ def jsc_to_legacy(event: dict[str, Any]) -> dict[str, Any]:
     end_iso = start_iso
     if duration != "PT0S":
         span = _duration_to_timedelta(duration)
-        end_dt = datetime.fromisoformat(start_iso) + span
+        try:
+            end_dt = datetime.fromisoformat(start_iso) + span
+        except OverflowError:
+            # 合法但未溢出 timedelta 的超长时长仍可能把终点推过 9999 年；降级为零时长，
+            # 不能让单条目录事件拖垮 load_catalog / jsc_to_legacy。
+            end_dt = datetime.fromisoformat(start_iso)
         end_iso = end_dt.isoformat()
 
     rrule = _ext(event, "rrule") or _native_rrule(event)
@@ -416,13 +431,23 @@ def _unit(part: str, unit: str) -> int:
 
 
 def _duration_to_timedelta(duration: str) -> timedelta:
+    """名义时长口径：年按 365 天、月按 30 天，与 ICS 桥接 ``_parse_duration`` 一致。"""
     if not jsc._valid_duration(duration):
         return timedelta(0)
     body = duration.lstrip("-")
     date_part, _, time_part = body.partition("T")
-    return timedelta(
-        days=_unit(date_part, "W") * 7 + _unit(date_part, "D"),
-        hours=_unit(time_part, "H"),
-        minutes=_unit(time_part, "M"),
-        seconds=_unit(time_part, "S"),
-    )
+    try:
+        return timedelta(
+            days=(
+                _unit(date_part, "W") * 7
+                + _unit(date_part, "Y") * 365
+                + _unit(date_part, "M") * 30
+                + _unit(date_part, "D")
+            ),
+            hours=_unit(time_part, "H"),
+            minutes=_unit(time_part, "M"),
+            seconds=_unit(time_part, "S"),
+        )
+    except (OverflowError, ValueError):
+        # 超大天数 / 超长数字串无法表达为 timedelta，按零时长降级，不抛未捕获异常（#356）。
+        return timedelta(0)

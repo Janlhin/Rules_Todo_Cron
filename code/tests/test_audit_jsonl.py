@@ -786,5 +786,95 @@ class AuditExpiryOnLadderTickCase(unittest.TestCase):
         self.assertNotIn("ladderFired", self.window(actual, "draft"))
 
 
+class TestArchiveAndTimestampRegression(unittest.TestCase):
+    """#367 轮转分片接线 / 备份 / 校验，#370 RFC 9557 时间戳回放。"""
+
+    def setUp(self):
+        import rtc_core as core
+
+        self.ws = Path(tempfile.mkdtemp(prefix="rtc-audit-arc-"))
+        (self.ws / "state").mkdir()
+        self.old_ws = core.WORKSPACE
+        core.WORKSPACE = self.ws
+        self.core = core
+
+    def tearDown(self):
+        self.core.WORKSPACE = self.old_ws
+        shutil.rmtree(self.ws, ignore_errors=True)
+
+    def read_lines(self) -> list[str]:
+        p = audit.audit_path()
+        return p.read_text(encoding="utf-8").splitlines() if p.exists() else []
+
+    def test_rotation_syncs_to_rtc_db_backup_and_verify(self):
+        import rtc_archive as archive
+        import rtc_db as state_db
+
+        old = os.environ.get("RTC_AUDIT_MAX_BYTES")
+        os.environ["RTC_AUDIT_MAX_BYTES"] = "1"
+        try:
+            stamps = [datetime.fromisoformat(f"2026-12-01T10:0{i}:00+08:00") for i in (0, 1, 2)]
+            for i, tag in enumerate(("first", "second", "third")):
+                audit.record(
+                    "plan", "-", actor=audit.ACTOR_PROGRAM, source="plan", new={"tag": tag}, ts=stamps[i]
+                )
+            shards = audit.archive_paths()
+            self.assertEqual(len(shards), 2)
+            self.assertNotEqual(shards[0].name, shards[1].name, "同秒多次轮转也不能撞名")
+            self.assertRegex(shards[0].name, r"audit-\d{8}T\d{6}-\d{6}-[0-9a-f]{8}\.jsonl\.gz")
+            self.assertEqual(
+                [r["new"]["tag"] for r in state_db.read_audit(self.ws)], ["first", "second", "third"]
+            )
+            self.assertEqual([e["new"]["tag"] for e in audit.read_events()], ["first", "second", "third"])
+            member_rels = {rel for _, rel in archive._regular_members()}
+            for shard in shards:
+                self.assertIn(f"state/archive/{shard.name}", member_rels)
+            report = lc.verify_stream(audit.audit_path(), lc.COMPONENT_AUDIT)
+            self.assertTrue(report.ok, [d.message for d in report.defects])
+            self.assertEqual(report.records, 3)
+        finally:
+            if old is None:
+                os.environ.pop("RTC_AUDIT_MAX_BYTES", None)
+            else:
+                os.environ["RTC_AUDIT_MAX_BYTES"] = old
+
+    def test_bad_gzip_shard_tolerated_by_read_events_and_verify(self):
+        audit.record("plan", "-", actor=audit.ACTOR_PROGRAM, source="plan", new={"tag": "alive"})
+        archive_dir = self.ws / "state" / "archive"
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        (archive_dir / "audit-20261201T100000-000009-deadbeef.jsonl.gz").write_bytes(b"not gzip")
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            events = audit.read_events()
+            report = lc.verify_stream(audit.audit_path(), lc.COMPONENT_AUDIT)
+        self.assertEqual([e["new"]["tag"] for e in events], ["alive"])
+        self.assertIn("archive-gzip", {d.code for d in report.defects})
+        self.assertIn("分片", err.getvalue())
+
+    def test_real_record_rfc9557_replay_and_diagnostic(self):
+        from zoneinfo import ZoneInfo
+
+        at = datetime(2026, 12, 21, 8, 0, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+        audit.record(
+            "plan",
+            "-",
+            actor=audit.ACTOR_PROGRAM,
+            source="plan",
+            new={"version": 1, "rev": 3, "windows": [{"id": "wake", "state": "pending"}]},
+            ts=at,
+        )
+        self.assertIn("[Asia/Shanghai]", self.read_lines()[0])
+        events = audit.read_events()
+        self.assertEqual(len(events), 1)
+        # 用真实 record() 写出的 [IANA] 信封按时点回放，不得丢事件。
+        rebuilt = audit.replay_state(events, at=at.isoformat())
+        self.assertEqual(rebuilt["rev"], 3)
+        self.assertEqual(rebuilt["windows"][0]["id"], "wake")
+        bad = [dict(events[0], ts="not-a-timestamp")]
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            rebuilt_bad = audit.replay_state(bad, at=at.isoformat())
+        self.assertEqual(rebuilt_bad["windows"], [])
+        self.assertIn("无法解析", err.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

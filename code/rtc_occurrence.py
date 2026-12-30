@@ -43,10 +43,11 @@ def _slug(uid: str, alias: str | None) -> str:
 
 
 def _label(ev: dict[str, Any], slug: str) -> str:
+    """窗口 label：剔除不可打印字符并折叠空白，防止外部 .ics SUMMARY 注入投递行。"""
     aliases = ev.get("aliases") or []
-    if aliases:
-        return str(aliases[0])
-    return str(ev.get("summary") or ev.get("title") or slug)
+    raw = str(aliases[0]) if aliases else str(ev.get("summary") or ev.get("title") or slug)
+    clean = "".join(ch if ch.isprintable() else " " for ch in raw)
+    return " ".join(clean.split()) or slug
 
 
 def _parse_dt(value: Any, fallback: tzinfo, what: str) -> datetime:
@@ -164,7 +165,7 @@ def occurrence_windows(
                     continue
                 seen.add(key)
                 out.append(_window_for(ev, uid, occ, duration, day.isoformat(), now))
-        except (rrule.RruleError, ValueError, TypeError, KeyError) as e:
+        except (rrule.RruleError, ValueError, TypeError, KeyError, OverflowError) as e:
             if errors is None:
                 raise
             errors.append(f"事件 {uid or '?'}：{e}")

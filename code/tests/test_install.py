@@ -137,7 +137,7 @@ class TestInstallRun(unittest.TestCase):
             rc = install.run(args)
         self.assertEqual(rc, 0)
 
-        expected = sorted([p.name for p in (REPO / "code").glob("*.py")] + ["metrics.mjs"])
+        expected = sorted(p.name for p in (REPO / "code").glob("*.py"))
         landed = sorted(p.name for p in (base / "scripts").glob("*") if p.is_file())
         self.assertEqual(landed, expected, "code/ 下的每个模块都该进宿主的 scripts 目录")
 
@@ -808,6 +808,140 @@ class TestReportJobDocs(unittest.TestCase):
         self.assertIn("留回执", text)
         self.assertIn("--window followup", text)
         self.assertIn("不覆盖别的", text)
+
+
+class TestInstallSafetyAndOverwrite(unittest.TestCase):
+    """#378 / #379 / #353：落点边界、符号链接、重装不覆盖与异常回滚。"""
+
+    def setUp(self):
+        self._drive_patch = mock.patch.object(install, "backup_targets_for", return_value=[])
+        self._drive_patch.start()
+        self.addCleanup(self._drive_patch.stop)
+
+    def _args(self, base: Path, **over) -> Namespace:
+        fields = {
+            "workspace": str(base / "ws"),
+            "harness_scripts_dir": str(base / "scripts"),
+            "harness_skills_dir": str(base / "skills"),
+            "code_src": None,
+            "tz_offset": "+08:00",
+            "dry_run": False,
+            "setup_cron": False,
+            "no_ics": True,
+            "no_git": True,
+            "force": False,
+            "skills_category": "rtc",
+        }
+        fields.update(over)
+        return Namespace(**fields)
+
+    def _run(self, args: Namespace) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = install.run(args)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_rejects_path_traversal_category(self):
+        base = Path(tempfile.mkdtemp(prefix="rtc-trav-"))
+        for bad in ("../escaped", "a/b", "a.b", "C:/abs", "/etc", "rtc;rm", "中文"):
+            with self.subTest(bad=bad):
+                rc, _, err = self._run(self._args(base, skills_category=bad))
+                self.assertEqual(rc, 3, bad)
+                self.assertIn("skills-category", err)
+        self.assertFalse((base / "escaped").exists(), "不得写到 skills_dir 之外")
+        self.assertFalse((base / "ws").exists(), "非法类别应在写任何文件前拒绝")
+
+    def test_valid_category_and_flat_layout(self):
+        base = Path(tempfile.mkdtemp(prefix="rtc-catok-"))
+        rc, _, err = self._run(self._args(base, skills_category="my_cat-1"))
+        self.assertEqual(rc, 0, err)
+        self.assertTrue((base / "skills" / "my_cat-1" / "alarm-clock" / "SKILL.md").is_file())
+        rc, _, err = self._run(self._args(base, skills_category=""))
+        self.assertEqual(rc, 0, err)
+        self.assertTrue((base / "skills" / "alarm-clock" / "SKILL.md").is_file())
+
+    def test_rejects_root_system_and_repo_as_workspace(self):
+        base = Path(tempfile.mkdtemp(prefix="rtc-root-"))
+        system = Path(os.environ.get("SYSTEMROOT") or "/etc") / "rtc-test-ws"
+        for bad in (Path(Path.cwd().anchor), system, REPO):
+            with self.subTest(bad=bad):
+                args = self._args(base, workspace=str(bad), force=True)
+                rc, _, err = self._run(args)
+                self.assertEqual(rc, 3, str(bad))
+                self.assertIn("拒绝", err)
+        self.assertFalse((base / "scripts").exists(), "非法 workspace 应在写任何文件前拒绝")
+
+    def test_rejects_symlink_targets(self):
+        base = Path(tempfile.mkdtemp(prefix="rtc-sym-"))
+        outside = base / "outside.txt"
+        outside.write_text("DO NOT TOUCH", encoding="utf-8")
+        skill = base / "skills" / "rtc" / "alarm-clock" / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        try:
+            skill.symlink_to(outside)
+        except OSError as e:
+            self.skipTest(f"当前环境不允许创建符号链接：{e}")
+        rc, _, err = self._run(self._args(base))
+        self.assertEqual(rc, 3, err)
+        self.assertEqual(outside.read_text(encoding="utf-8"), "DO NOT TOUCH", "不得跟随符号链接写目标")
+        self.assertTrue(skill.is_symlink(), "符号链接本身也不应被替换")
+
+    def test_write_text_rejects_symlink_even_without_os_privilege(self):
+        target = Path(tempfile.mkdtemp(prefix="rtc-symchk-")) / "SKILL.md"
+        with (
+            mock.patch.object(Path, "is_symlink", return_value=True),
+            self.assertRaises(install.InstallPathError),
+        ):
+            install._write_text(target, "覆盖")
+        self.assertFalse(target.exists(), "符号链接目标一律拒绝写入")
+
+    def test_rerun_keeps_modified_host_scripts_and_skills_unless_force(self):
+        base = Path(tempfile.mkdtemp(prefix="rtc-keephost-"))
+        args = self._args(base)
+        rc, _, err = self._run(args)
+        self.assertEqual(rc, 0, err)
+
+        script = base / "scripts" / "rtc.py"
+        skill = base / "skills" / "rtc" / "alarm-clock" / "SKILL.md"
+        script.write_text("# 用户改过的入口脚本\n", encoding="utf-8")
+        skill.write_text("# 用户改过的技能\n", encoding="utf-8")
+
+        rc, _, err = self._run(Namespace(**vars(args)))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(script.read_text(encoding="utf-8"), "# 用户改过的入口脚本\n", "重装覆盖了宿主脚本")
+        self.assertEqual(skill.read_text(encoding="utf-8"), "# 用户改过的技能\n", "重装覆盖了技能")
+        self.assertIn("内容不同，跳过", err, "跳过时应告警")
+        self.assertFalse(script.with_name("rtc.py.bak").exists(), "跳过不该写 .bak")
+
+        force_args = Namespace(**vars(args))
+        force_args.force = True
+        rc, _, err = self._run(force_args)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("rtc.py", script.read_text(encoding="utf-8"), "--force 应覆盖宿主脚本")
+        self.assertEqual(script.with_name("rtc.py.bak").read_text(encoding="utf-8"), "# 用户改过的入口脚本\n")
+        self.assertEqual(skill.with_name("SKILL.md.bak").read_text(encoding="utf-8"), "# 用户改过的技能\n")
+
+    def test_rollback_on_mid_install_failure(self):
+        """安装中途抛异常时按落盘清单回滚，不留半装文件（#379）。"""
+        base = Path(tempfile.mkdtemp(prefix="rtc-rollback-"))
+        with mock.patch.object(install, "write_install_manifest", side_effect=RuntimeError("模拟中断")):
+            rc, _, err = self._run(self._args(base))
+        self.assertEqual(rc, 1, err)
+        self.assertIn("已按本次落盘清单回滚", err)
+        for d in ("scripts", "skills", "ws"):
+            left = [p for p in (base / d).rglob("*") if p.is_file() or p.is_symlink()]
+            self.assertEqual(left, [], f"新装的 {d} 文件应回滚")
+
+        # 已有安装 + --force 覆盖后中断：应还原到覆盖前的用户内容
+        rc, _, err = self._run(self._args(base))
+        self.assertEqual(rc, 0, err)
+        script = base / "scripts" / "rtc.py"
+        script.write_text("# 用户改过的入口脚本\n", encoding="utf-8")
+        with mock.patch.object(install, "write_install_manifest", side_effect=RuntimeError("模拟中断")):
+            rc, _, err = self._run(self._args(base, force=True))
+        self.assertEqual(rc, 1, err)
+        self.assertEqual(script.read_text(encoding="utf-8"), "# 用户改过的入口脚本\n", "覆盖后异常须还原原文")
+        self.assertFalse(script.with_name("rtc.py.bak").exists(), "回滚应删掉本次新建的 .bak")
 
 
 if __name__ == "__main__":

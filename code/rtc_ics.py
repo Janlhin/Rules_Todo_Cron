@@ -38,6 +38,7 @@ from zoneinfo import ZoneInfo
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import rtc_clock  # noqa: E402
 import rtc_core as core  # noqa: E402
+import rtc_rrule  # noqa: E402
 
 
 class IcsError(ValueError):
@@ -54,12 +55,43 @@ class IcsConflict(Exception):
     """
 
 
+#: 外部 .ics 单文件大小上限（10 MiB）；超限抛 IcsError，避免畸形/膨胀文件耗尽内存（#375 / 🟡7）。
+MAX_ICS_BYTES = 10 * 1024 * 1024
+
+# RFC 5545 禁止除 TAB 外的 C0/C1 控制字符（含 U+2028/U+2029 行分隔符）；
+# 单独剔除，避免任何字段拼出新的属性行（#342/#352 + F-005）。
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u2028\u2029]")
+_CONTROL_CHARS_RE = _CONTROL_RE
+_PROP_NAME_RE = re.compile(r"^[A-Za-z0-9-]+$")
+_PARAM_VALUE_RE = re.compile(r"^[A-Za-z0-9._/+:-]+$")
+_TZID_RE = re.compile(r"^[A-Za-z0-9_+./:-]+$")
+# RRULE 不是 TEXT 属性，不能转义 ';' / ','；只接受白名单字符并交给 rtc_rrule 做语法校验。
+_RRULE_CHARS_RE = re.compile(r"^[A-Za-z0-9=;,:+\- \t]+$")
+_STATUS_RE = re.compile(r"^[A-Z]+$")
+# 外部 .ics 的 unknown 行只允许回灌安全 X-* 扩展属性，属性名限定 [A-Za-z0-9-]+。
+_UNKNOWN_EXT_RE = re.compile(r"X-[A-Za-z0-9-]+", re.IGNORECASE)
+
+
+def _assert_content_line(line: str, label: str = "ICS 属性行") -> None:
+    """单行/控制字符守卫：``fold`` 与属性写出前都必须通过（#342/#352 注入防护）。"""
+    if "\r" in line or "\n" in line or _CONTROL_RE.search(line):
+        raise IcsError(f"{label} 含 CR/LF/NUL 或控制字符，拒绝写出（ICS 注入防护）")
+
+
+def _clean_prop_value(value: Any) -> str:
+    """属性值兜底净化：删掉 CR/LF 与控制字符，防止 CRLF 属性注入。"""
+    raw = str(value or "").replace("\r\n", "").replace("\r", "").replace("\n", "")
+    return _CONTROL_RE.sub("", raw)
+
+
 def ics_escape(text: str) -> str:
-    return str(text).replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,").replace("\n", "\\n")
+    """旧导出路径的 TEXT 转义；与 ``escape_text`` 同口径（含 CR 归一化）。"""
+    return escape_text(str(text))
 
 
 def fold(line: str) -> str:
-    """RFC 5545 折行：>75 字节折行，续行以空格开头。"""
+    """RFC 5545 折行：>75 字节折行，续行以空格开头；拒绝含 CR/LF/NUL 的多行输入。"""
+    _assert_content_line(line)
     raw = line.encode("utf-8")
     if len(raw) <= 75:
         return line
@@ -97,7 +129,10 @@ def uid_for(w: dict[str, Any], start: str) -> str:
 
 def _parse_aware(iso: str) -> datetime:
     """解析 ISO 时间；裸本地时间（理论上不该出现）先按 UTC 兜住，不落成浮动时间。"""
-    dt = datetime.fromisoformat(iso)
+    try:
+        dt = datetime.fromisoformat(iso)
+    except (ValueError, OverflowError) as exc:
+        raise IcsError(f"非法 ISO 时刻：{iso!r}") from exc
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=UTC)
     return dt
@@ -203,6 +238,7 @@ def _vtimezone_lines(tzname: str, year: int) -> list[str]:
     误判成固定区。规律稳定的切换（如美国「11 月第 1 个周日」）带 RRULE；
     不稳定的时区退化成单年显式观测。
     """
+    _validate_tzid(tzname)
     zi = ZoneInfo(tzname)
     jan = datetime(year, 1, 15, 12, tzinfo=zi).utcoffset() or timedelta(0)
     jul = datetime(year, 7, 15, 12, tzinfo=zi).utcoffset() or timedelta(0)
@@ -237,11 +273,12 @@ def _vtimezone_lines(tzname: str, year: int) -> list[str]:
 def _render_dt(prefix: str, dt: datetime, zi: ZoneInfo | None, tzid: str | None) -> tuple[str, str | None]:
     """渲染 DTSTART/DTEND。返回 (属性行, 用到的 TZID；Z 形式为 None)。绝不输出浮动时间。"""
     if dt.utcoffset() == timedelta(0):
-        return f"{prefix}:{dt.astimezone(UTC).strftime('%Y%m%dT%H%M%SZ')}", None
+        return _prop(prefix, dt.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ"), escape=False), None
     if zi is not None and tzid:
         local = dt.astimezone(zi)
-        return f"{prefix};TZID={tzid}:{local.strftime('%Y%m%dT%H%M%S')}", tzid
-    return f"{prefix}:{dt.astimezone(UTC).strftime('%Y%m%dT%H%M%SZ')}", None
+        safe_tzid = _validate_tzid(tzid)
+        return _prop(prefix, local.strftime("%Y%m%dT%H%M%S"), {"TZID": safe_tzid}, escape=False), safe_tzid
+    return _prop(prefix, dt.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ"), escape=False), None
 
 
 def export_calendar(workspace: Path) -> str:
@@ -289,9 +326,9 @@ def export_calendar(workspace: Path) -> str:
         start_line, used_tz = _render_dt("DTSTART", start_dt, zi, tzid)
         ve = [
             "BEGIN:VEVENT",
-            f"UID:{uid_for(w, start)}",
-            f"DTSTAMP:{stamp}",
-            f"SEQUENCE:{int(w.get('seq') or 0)}",
+            _prop("UID", uid_for(w, start)),
+            _prop("DTSTAMP", stamp, escape=False),
+            _prop("SEQUENCE", str(int(w.get("seq") or 0)), escape=False),
             start_line,
         ]
         if end:
@@ -301,20 +338,17 @@ def export_calendar(workspace: Path) -> str:
             used_tz = used_tz or end_tz
         if used_tz and used_tz not in vtz:
             vtz[used_tz] = _vtimezone_lines(used_tz, start_dt.year)
-        ve.append(f"SUMMARY:{ics_escape(w.get('label') or w.get('id', '提醒'))}")
+        ve.append(_prop("SUMMARY", str(w.get("label") or w.get("id", "提醒"))))
         status = w.get("state", "")
         # VEVENT 的 STATUS 只有 TENTATIVE / CONFIRMED / CANCELLED 三个值。
         # COMPLETED 是 VTODO（待办）的语义，日历客户端会当成陌生值。
         # 所以「已响过」不能写进 STATUS，改用自定义字段保住原状态。
-        if status == "cancelled":
-            ve.append("STATUS:CANCELLED")
-        else:
-            ve.append("STATUS:CONFIRMED")
-        ve.append(f"X-RTC-STATE:{status or 'unknown'}")
+        ve.append(_prop("STATUS", "CANCELLED" if status == "cancelled" else "CONFIRMED", escape=False))
+        ve.append(_prop("X-RTC-STATE", _clean_prop_value(status or "unknown")))
         note = f"RTC 状态: {status}; 响铃 {w.get('fireCount', 0)} 次"
         if w.get("missedReason"):
             note += f"; 漏响原因: {w['missedReason']}"
-        ve.append(f"DESCRIPTION:{ics_escape(note)}")
+        ve.append(_prop("DESCRIPTION", note))
         ve.append("END:VEVENT")
         events.append(ve)
 
@@ -406,16 +440,27 @@ def ics_path(workspace: Path, year: int) -> Path:
 
 
 def escape_text(text: str) -> str:
-    """RFC 5545 §3.3.11 文本转义：反斜杠、分号、逗号、换行。"""
+    """RFC 5545 §3.3.11 文本转义：反斜杠、分号、逗号、CR/LF（归一化后转义）。
+
+    CR/LF 按标准转义为 ``\\n``；其余 C0/C1 控制字符（NUL/ESC/U+2028 等）
+    直接拒绝写出，避免畸形文本污染 ICS 流（#342/#352 + F-005）。
+    """
+    raw = str(text)
+    if _CONTROL_RE.search(raw.replace("\r", "").replace("\n", "")):
+        raise IcsError("ICS TEXT 含 NUL/控制字符，拒绝写出（注入防护）")
     return (
-        str(text)
-        .replace("\\", "\\\\")
+        raw.replace("\\", "\\\\")
         .replace(";", "\\;")
         .replace(",", "\\,")
         .replace("\r\n", "\n")
         .replace("\r", "\n")
         .replace("\n", "\\n")
     )
+
+
+def _safe_rrule(raw: Any) -> str:
+    """输出 RRULE 前的最后一道校验：拒绝控制字符与非法语法，绝不转义分号逗号。"""
+    return _validate_rrule(str(raw or "").strip())
 
 
 def unescape_text(value: str) -> str:
@@ -467,8 +512,12 @@ def split_text_list(value: str) -> list[str]:
 
 
 def unfold(text: str) -> list[str]:
-    """折行还原：CRLF 归一为 LF；续行（行首空格 / tab）并入上一行。"""
-    norm = text.replace("\r\n", "\n").replace("\r", "\n")
+    """折行还原：CRLF 归一为 LF；续行（行首空格 / tab）并入上一行。
+
+    Windows 下 ``Path.write_text`` 默认会把 CRLF 再转一次成 ``CRCRLF``，
+    这里把连续 CR 一并归一，避免折行续行被误拆成孤立属性行。
+    """
+    norm = re.sub(r"\r+\n|\r", "\n", text)
     lines: list[str] = []
     for raw in norm.split("\n"):
         if raw[:1] in (" ", "\t") and lines:
@@ -478,28 +527,110 @@ def unfold(text: str) -> list[str]:
     return lines
 
 
+def _validate_tzid(value: str) -> str:
+    """TZID 白名单（IANA 名与常见扩展）：拒绝 CR/LF/NUL、参数分隔符与引号。"""
+    if not _TZID_RE.fullmatch(value):
+        raise IcsError(f"TZID 含非法字符，拒绝解析/写出：{value!r}")
+    return value
+
+
+def _validate_rrule(value: str) -> str:
+    """RRULE 是 RECUR 值而非 TEXT，不能做 TEXT 转义；字符白名单 + RFC 5545 语法校验。"""
+    if not _RRULE_CHARS_RE.fullmatch(value):
+        raise IcsError(f"RRULE 含非法字符（CR/LF/NUL/引号等），拒绝写出：{value!r}")
+    try:
+        rtc_rrule.parse_rrule(value)
+    except rtc_rrule.RruleError as exc:
+        raise IcsError(f"RRULE 非法：{exc}") from exc
+    return value
+
+
+def _validate_unknown_line(line: str) -> str:
+    """unknown 原始行只允许单条合法属性行，禁止 BEGIN/END 成分注入。"""
+    _assert_content_line(line, "unknown 原始属性行")
+    name, _params, _value = _split_property(line)
+    if not _PROP_NAME_RE.fullmatch(name) or name in ("BEGIN", "END"):
+        raise IcsError(f"unknown 原始行不是合法 ICS 属性：{line!r}")
+    return line
+
+
 def _split_property(line: str) -> tuple[str, dict[str, str], str]:
-    """拆一条属性行：``NAME[;PARAM=VALUE]*:VALUE``。返回 (大写属性名, 参数, 值)。"""
-    colon = line.find(":")
+    """拆一条属性行：``NAME[;PARAM=VALUE]*:VALUE``（引号感知，RFC 5545 §3.1）。
+
+    只在引号外按 ``;`` / ``:`` 切分，避免 ``TZID="America/New_York"``、带引号
+    分号参数或 ``ATTACH;VALUE=URI:http://...`` 被误拆；参数值去掉包裹引号。
+    """
+    in_quote = False
+    colon = -1
+    for idx, ch in enumerate(line):
+        if ch == '"':
+            in_quote = not in_quote
+        elif ch == ":" and not in_quote:
+            colon = idx
+            break
     if colon < 0:
+        if in_quote:
+            raise IcsError(f"ICS 属性行引号未闭合：{line!r}")
         return line.upper(), {}, ""
     head, value = line[:colon], line[colon + 1 :]
-    parts = head.split(";")
+    parts: list[str] = []
+    buf: list[str] = []
+    in_quote = False
+    for ch in head:
+        if ch == '"':
+            in_quote = not in_quote
+            buf.append(ch)
+        elif ch == ";" and not in_quote:
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    if in_quote:
+        raise IcsError(f"ICS 属性参数引号未闭合：{line!r}")
+    parts.append("".join(buf))
     name = parts[0].upper()
     params: dict[str, str] = {}
     for param in parts[1:]:
         if "=" in param:
             k, v = param.split("=", 1)
-            params[k.upper()] = v
+            params[k.upper()] = v.strip('"')
     return name, params, value
 
 
+_DATE_RE = re.compile(r"^[0-9]{8}$")
+_DATETIME_RE = re.compile(r"^([0-9]{8})T([0-9]{6})(Z?)$")
+
+
 def _parse_dt(value: str, params: dict[str, str]) -> datetime:
-    """解析 ICS 时刻：``...Z`` 为 UTC；``TZID=...`` 用 IANA 时区还原；裸本地时间钉 UTC。"""
-    if value.endswith("Z"):
-        return datetime.strptime(value, "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)
-    tzid = params.get("TZID")
-    dt = datetime.strptime(value, "%Y%m%dT%H%M%S")
+    """解析 ICS DATE / DATE-TIME（RFC 5545 §3.3.4 / §3.3.5）。
+
+    - ``VALUE=DATE``：``YYYYMMDD`` → 当日 00:00；``DTEND;VALUE=DATE`` 为排他
+      边界（次日 00:00），由调用方按 RFC 语义保留为 ``end``。
+    - ``VALUE=DATE-TIME``（或缺省）：``YYYYMMDDTHHMMSS[Z]``。
+    - ``Z`` 为 UTC；``TZID=...`` 用 IANA 时区还原；裸本地时间钉 UTC。
+    非法值统一抛 ``IcsError``，不允许裸 ``ValueError`` / ``OverflowError`` 穿透。
+    """
+    value_type = str(params.get("VALUE") or "").strip().upper()
+    if value_type and value_type not in ("DATE", "DATE-TIME"):
+        raise IcsError(f"不支持的 ICS 日期值类型 VALUE={value_type!r}")
+    tzid = str(params.get("TZID") or "").strip() or None
+    if tzid is not None:
+        _validate_tzid(tzid)
+    try:
+        if value_type == "DATE":
+            if not _DATE_RE.fullmatch(value):
+                raise ValueError(f"VALUE=DATE 需为 YYYYMMDD：{value!r}")
+            dt = datetime.strptime(value, "%Y%m%d")
+        else:
+            match = _DATETIME_RE.fullmatch(value)
+            if not match:
+                raise ValueError(f"ICS DATE-TIME 格式非法：{value!r}")
+            day, clock, zulu = match.groups()
+            dt = datetime.strptime(f"{day}T{clock}", "%Y%m%dT%H%M%S")
+            if zulu:
+                return dt.replace(tzinfo=UTC)
+    except (ValueError, OverflowError) as exc:
+        raise IcsError(f"无法解析 ICS 日期时间 {value!r}：{exc}") from exc
     if tzid:
         zi = core._load_zoneinfo(tzid)
         if zi is not None:
@@ -547,8 +678,8 @@ def _dt_prop(
 ) -> tuple[str, str | None]:
     val, used = _format_dt(dt, tzid, offset)
     if used:
-        return f"{prefix};TZID={used}:{val}", used
-    return f"{prefix}:{val}", None
+        return _prop(prefix, val, {"TZID": _validate_tzid(used)}, escape=False), used
+    return _prop(prefix, val, escape=False), None
 
 
 def _normalize_dtstamp(raw: Any) -> str:
@@ -573,24 +704,43 @@ def _normalize_dtstamp(raw: Any) -> str:
     return rtc_clock.utcnow().strftime("%Y%m%dT%H%M%SZ")
 
 
-def _prop(name: str, value: str, params: dict[str, str] | None = None) -> str:
+def _prop(name: str, value: str, params: dict[str, str] | None = None, *, escape: bool = True) -> str:
+    """渲染单条 ICS 属性行（#342/#352 注入防护）。
+
+    所有属性值统一走 ``escape_text``（TEXT 语义）；``escape=False`` 仅用于
+    DATE/DATE-TIME/RECUR/枚举等结构化值，调用方需先过对应白名单，且本函数仍
+    强制断言单行无 CR/LF/NUL。参数名/值同样走白名单，防止通过参数注入新属性。
+    """
+    if not _PROP_NAME_RE.fullmatch(name):
+        raise IcsError(f"非法 ICS 属性名：{name!r}")
+    param_str = ""
     if params:
-        param_str = ";".join(f"{k}={v}" for k, v in params.items())
-        return f"{name};{param_str}:{value}"
-    return f"{name}:{value}"
+        pieces: list[str] = []
+        for k, v in params.items():
+            if not _PROP_NAME_RE.fullmatch(k) or not _PARAM_VALUE_RE.fullmatch(v):
+                raise IcsError(f"非法 ICS 参数：{k}={v!r}")
+            pieces.append(f"{k}={v}")
+        param_str = ";" + ";".join(pieces)
+    if escape:
+        value = escape_text(value)
+    _assert_content_line(value, f"{name} 属性值")
+    return f"{name}{param_str}:{value}"
 
 
 def event_to_vevent(event: dict[str, Any]) -> list[str]:
     """Event 字典 → VEVENT 属性行（未折行；落盘前统一过 ``fold``）。"""
-    start = datetime.fromisoformat(str(event["start"]))
-    end = datetime.fromisoformat(str(event["end"]))
+    try:
+        start = datetime.fromisoformat(str(event["start"]))
+        end = datetime.fromisoformat(str(event["end"]))
+    except (ValueError, OverflowError) as exc:
+        raise IcsError(f"事件 {event.get('uid')!r} 起止时间非法：{exc}") from exc
     tzid = str(event.get("tzid") or "").strip() or None
     offset = str(event.get("tzOffset") or "").strip() or None
 
     lines = ["BEGIN:VEVENT"]
     lines.append(_prop("UID", str(event["uid"])))
     dtstamp = _normalize_dtstamp(event.get("dtstamp"))
-    lines.append(_prop("DTSTAMP", dtstamp))
+    lines.append(_prop("DTSTAMP", _clean_prop_value(dtstamp), escape=False))
 
     start_line, used_tz = _dt_prop("DTSTART", start, tzid, offset)
     lines.append(start_line)
@@ -602,11 +752,11 @@ def event_to_vevent(event: dict[str, Any]) -> list[str]:
     # 旧投影窗口只带 ``summary``，CLI 新事件只带 ``title``；直接退 uid 会把 SUMMARY
     # 写成一串 UUID（issue #160 之一）。
     summary = str(event.get("title") or event.get("summary") or event.get("uid"))
-    lines.append(_prop("SUMMARY", escape_text(summary)))
+    lines.append(_prop("SUMMARY", summary))
 
     rrule = event.get("rrule")
     if rrule:
-        lines.append(_prop("RRULE", str(rrule)))
+        lines.append(_prop("RRULE", _safe_rrule(rrule), escape=False))
 
     status = str(event.get("status") or "scheduled")
     kind = str(event.get("kind") or "once")
@@ -614,41 +764,57 @@ def event_to_vevent(event: dict[str, Any]) -> list[str]:
     # 执行状态，留在 alarms.json / history，不写进日程定义；一次性事件的
     # done / cancelled 仍允许表达。
     if kind != "recurring":
-        lines.append(_prop("STATUS", _STATUS_TO_ICS.get(status, "CONFIRMED")))
-        lines.append(_prop("X-RTC-STATUS", escape_text(status)))
+        ics_status = _STATUS_TO_ICS.get(status, "CONFIRMED")
+        if not _STATUS_RE.fullmatch(ics_status):
+            raise IcsError(f"非法 VEVENT STATUS：{ics_status!r}")
+        lines.append(_prop("STATUS", ics_status, escape=False))
+        lines.append(_prop("X-RTC-STATUS", status))
 
     categories = event.get("categories") or []
     if categories:
-        lines.append(_prop("CATEGORIES", ",".join(escape_text(str(c)) for c in categories)))
+        cat_value = ",".join(escape_text(str(c)) for c in categories)
+        lines.append(_prop("CATEGORIES", cat_value, escape=False))
 
-    lines.append(_prop("X-RTC-KIND", str(event.get("kind") or "once")))
-    lines.append(_prop("X-RTC-OWNER", str(event.get("owner") or "self")))
+    lines.append(_prop("X-RTC-KIND", _clean_prop_value(event.get("kind") or "once")))
+    lines.append(_prop("X-RTC-OWNER", _clean_prop_value(event.get("owner") or "self")))
 
     deadline = event.get("deadline")
     if deadline:
-        lines.append(_prop("X-RTC-DEADLINE", str(deadline)))
+        lines.append(_prop("X-RTC-DEADLINE", _clean_prop_value(deadline)))
 
     policy = event.get("reminderPolicy")
     if policy is not None:
-        lines.append(_prop("X-RTC-REMINDERPOLICY", escape_text(json.dumps(policy, ensure_ascii=False))))
+        lines.append(_prop("X-RTC-REMINDERPOLICY", json.dumps(policy, ensure_ascii=False)))
 
     aliases = event.get("aliases") or []
     if aliases:
-        lines.append(_prop("X-RTC-ALIASES", ",".join(escape_text(str(a)) for a in aliases)))
+        alias_value = ",".join(escape_text(str(a)) for a in aliases)
+        lines.append(_prop("X-RTC-ALIASES", alias_value, escape=False))
 
     rev = event.get("rev")
     if rev is not None:
-        lines.append(_prop("X-RTC-REV", str(rev)))
+        lines.append(_prop("X-RTC-REV", _clean_prop_value(rev)))
 
     if used_tz:
-        lines.append(_prop("X-RTC-TZID", used_tz))
+        lines.append(_prop("X-RTC-TZID", _validate_tzid(_clean_prop_value(used_tz)), escape=False))
 
     cross = event.get("crossYear")
     if cross:
-        lines.append(_prop("X-RTC-CROSS-YEAR", str(cross)))
+        lines.append(_prop("X-RTC-CROSS-YEAR", _clean_prop_value(cross)))
 
     for raw in event.get("unknown") or []:
-        lines.append(str(raw))
+        text = str(raw)
+        # 原始行含换行就已经是多条属性，不能拆开回灌（会拼出伪造 VEVENT）。
+        if "\r" in text or "\n" in text or _CONTROL_RE.search(text):
+            continue
+        line = _clean_prop_value(text)
+        if not line or ":" not in line:
+            continue
+        # 仅带回安全 X-* 扩展属性；BEGIN/END/RRULE/UID/DTSTART/ACTION/TRIGGER/
+        # DESCRIPTION/URL/ATTACH 等结构与敏感属性一律丢弃（防止外部 .ics 结构行注入）。
+        if not _UNKNOWN_EXT_RE.fullmatch(_split_property(line)[0]):
+            continue
+        lines.append(_validate_unknown_line(line))
 
     lines.append("END:VEVENT")
     return lines
@@ -666,6 +832,11 @@ def _collect_vtz(events: list[dict[str, Any]], year: int) -> dict[str, list[str]
 
 def render_calendar(events: list[dict[str, Any]], *, year: int) -> str:
     """把一年的事件渲染成完整 VCALENDAR 文本（CRLF、75 octet 折行、UTF-8 无 BOM）。"""
+    # 落盘入口 fail-closed：unknown 原始行若含 CR/LF/控制字符或结构行，直接拒绝写出
+    # （#342/#352）；单事件投影 event_to_vevent 则按 F-005 只回灌安全 X-* 扩展属性。
+    for ev in events:
+        for raw in ev.get("unknown") or []:
+            _validate_unknown_line(str(raw))
     lines = [
         "BEGIN:VCALENDAR",
         "VERSION:2.0",
@@ -754,9 +925,17 @@ def event_from_vevent(vevent: dict[str, Any]) -> dict[str, Any]:
     start_params = props["DTSTART"][0][0] if "DTSTART" in props else {}
     end_params = props["DTEND"][0][0] if "DTEND" in props else {}
     start = _parse_dt(start_raw or "", start_params)
-    end = _parse_dt(end_raw or start_raw or "", end_params)
+    if end_raw:
+        end = _parse_dt(end_raw, end_params)
+    elif str(start_params.get("VALUE") or "").strip().upper() == "DATE":
+        # RFC 5545：VALUE=DATE 且无 DTEND/DURATION 时持续一天。
+        end = start + timedelta(days=1)
+    else:
+        end = start
 
     tzid = start_params.get("TZID") or _first(props, "X-RTC-TZID")
+    if tzid:
+        _validate_tzid(str(tzid))
     status_raw = _first(props, "X-RTC-STATUS")
     if not status_raw:
         status_raw = _ICS_TO_STATUS.get(_first(props, "STATUS") or "", "scheduled")
@@ -778,7 +957,9 @@ def event_from_vevent(vevent: dict[str, Any]) -> dict[str, Any]:
     rev_raw = _first(props, "X-RTC-REV")
     cross = _first(props, "X-RTC-CROSS-YEAR")
 
-    unknown = [line for line in vevent["raw"] if _split_property(line)[0] not in _KNOWN_PROPS]
+    unknown = [
+        _validate_unknown_line(line) for line in vevent["raw"] if _split_property(line)[0] not in _KNOWN_PROPS
+    ]
 
     rrule = _first(props, "RRULE")
     # 普通日历没有 X-RTC-KIND；有例外或多条规则时不能只展开第一条。
@@ -788,7 +969,7 @@ def event_from_vevent(vevent: dict[str, Any]) -> dict[str, Any]:
         and not (props.keys() & {"EXDATE", "EXRULE", "RDATE", "RECURRENCE-ID"})
     )
     event: dict[str, Any] = {
-        "uid": _first(props, "UID") or "",
+        "uid": unescape_text(_first(props, "UID") or ""),
         "kind": _first(props, "X-RTC-KIND") or ("recurring" if simple_series else "once"),
         "start": start.isoformat(),
         "end": end.isoformat(),
@@ -805,26 +986,65 @@ def event_from_vevent(vevent: dict[str, Any]) -> dict[str, Any]:
         "unknown": unknown,
     }
     if rev_raw is not None:
-        event["rev"] = int(rev_raw) if rev_raw.isdigit() else rev_raw
+        # str.isdigit() 对 "²"、全角数字等为真但 int() 抛 ValueError（#375）；仅认 ASCII 数字。
+        if re.fullmatch(r"[0-9]+", rev_raw):
+            try:
+                event["rev"] = int(rev_raw)
+            except ValueError as exc:
+                raise IcsError(f"X-RTC-REV 数值超出可解析范围：{rev_raw!r}") from exc
+        else:
+            event["rev"] = rev_raw
     if cross:
         event["crossYear"] = cross
     return event
 
 
 def parse_events(text: str) -> list[dict[str, Any]]:
-    """解析日历流，返回 Event 字典列表。"""
-    return [event_from_vevent(v) for v in parse_calendar(text)["events"]]
+    """解析日历流，返回 Event 字典列表；畸形输入统一抛 ``IcsError``。"""
+    try:
+        calendar = parse_calendar(text)
+    except (ValueError, OverflowError) as exc:
+        raise IcsError(f"日历流解析失败：{exc}") from exc
+    out: list[dict[str, Any]] = []
+    for idx, vevent in enumerate(calendar["events"], 1):
+        try:
+            out.append(event_from_vevent(vevent))
+        except (ValueError, OverflowError) as exc:
+            raise IcsError(f"第 {idx} 个 VEVENT 解析失败：{exc}") from exc
+    return out
 
 
 def read_file(path: Path) -> list[dict[str, Any]]:
-    """读一个年份 .ics 文件；文件缺失返回空列表。"""
+    """读一个年份 .ics 文件；文件缺失返回空列表；坏文件受控抛 ``IcsError``。"""
     if not path.exists():
         return []
-    return parse_events(path.read_text(encoding="utf-8"))
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        raise IcsError(f"无法读取日历文件 {path}：{exc}") from exc
+    if size > MAX_ICS_BYTES:
+        raise IcsError(f"日历文件 {path.name} 大小 {size} 字节超过上限 {MAX_ICS_BYTES}，拒绝读取")
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise IcsError(f"无法读取日历文件 {path}：{exc}") from exc
+    if len(raw) > MAX_ICS_BYTES:
+        raise IcsError(f"日历文件 {path.name} 超过上限 {MAX_ICS_BYTES} 字节，拒绝读取")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise IcsError(f"日历文件 {path.name} 非 UTF-8 编码：{exc}") from exc
+    try:
+        return parse_events(text)
+    except (ValueError, OverflowError) as exc:
+        raise IcsError(f"日历文件 {path.name} 解析失败：{exc}") from exc
 
 
 def _year_of(iso: str) -> int:
-    return datetime.fromisoformat(iso).year
+    try:
+        return datetime.fromisoformat(iso).year
+    except (ValueError, OverflowError) as exc:
+        raise IcsError(f"事件时间 ISO 格式非法：{iso!r}") from exc
 
 
 # 文件名 -> 内容摘要；None 表示「当时该文件不存在」。
@@ -979,9 +1199,9 @@ def task_to_vtodo(row: dict[str, Any]) -> list[str]:
     """把一条待办行（state/tasks.db 口径）转成 VTODO 行（只读派生，#275）。"""
     lines = [
         "BEGIN:VTODO",
-        f"UID:{row['id']}@rtc-kit",
-        f"SUMMARY:{escape_text(row.get('title') or '')}",
-        f"DTSTAMP:{_vtodo_stamp(row.get('updated_ts'))}",
+        _prop("UID", f"{row['id']}@rtc-kit"),
+        _prop("SUMMARY", str(row.get("title") or "")),
+        _prop("DTSTAMP", _vtodo_stamp(row.get("updated_ts")), escape=False),
     ]
     status = row.get("status")
     if status == "done":
@@ -993,9 +1213,12 @@ def task_to_vtodo(row: dict[str, Any]) -> list[str]:
     else:
         lines.append("STATUS:NEEDS-ACTION")
     if row.get("due_date"):
-        lines.append("DUE;VALUE=DATE:" + str(row["due_date"]).replace("-", ""))
+        due = str(row["due_date"]).replace("-", "")
+        if not _DATE_RE.fullmatch(due):
+            raise IcsError(f"DUE;VALUE=DATE 非法：{row['due_date']!r}")
+        lines.append(_prop("DUE", due, {"VALUE": "DATE"}, escape=False))
     if row.get("category"):
-        lines.append(f"CATEGORIES:{escape_text(row['category'])}")
+        lines.append(_prop("CATEGORIES", str(row["category"])))
     if str(row.get("id", "")).startswith("td-daily-"):
         lines.append("RRULE:FREQ=DAILY")
     lines.append("END:VTODO")

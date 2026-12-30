@@ -223,5 +223,63 @@ class TestHookScriptRealRun(RtcCase):
         self.assertIn("attemptAt", hb, "bootstrap 真的跑过才会刷新心跳")
 
 
+class TestBootHookPathEscaping(unittest.TestCase):
+    """#354 / #19：开机钩子路径按目标语言转义，含引号/空格也不破坏语法或注入。"""
+
+    def test_escapers_quote_for_each_target_language(self):
+        tricky = Path('/tmp/O\'Brien "quoted" dir')
+        ps = install.substitute_skill(
+            "$Workspace = '{{WORKSPACE_DIR}}'",
+            tricky,
+            tricky,
+            escape=install._escape_ps_single_quote,
+        )
+        self.assertIn("O''Brien", ps, "PowerShell 单引号应翻倍")
+        self.assertIn("$Workspace = '", ps)
+
+        unit = install.substitute_skill(
+            'WorkingDirectory="{{WORKSPACE_DIR}}"\nExecStart=python3 "{{CODE_DIR}}/rtc.py"',
+            tricky,
+            tricky,
+            escape=install._escape_systemd_value,
+        )
+        self.assertIn('\\"quoted\\"', unit, "systemd 双引号值应转义内部引号")
+        self.assertIn('WorkingDirectory="', unit)
+
+        schtasks = install.substitute_skill(
+            '/TR "pwsh -File \\"{{WORKSPACE_DIR}}\\hooks\\rtc-boot-wake.ps1\\""',
+            tricky,
+            tricky,
+            escape=install._escape_schtasks_arg,
+        )
+        self.assertIn('\\\\\\"', schtasks, "schtasks /TR 内引号需按两层命令行规则转义")
+
+    def test_generated_hooks_with_quote_and_space_in_workspace(self):
+        base = Path(tempfile.mkdtemp(prefix="rtc-i354-")) / "O'Brien ws"
+        ws, scripts, skills = base / "ws", base / "scripts", base / "skills"
+        with mock.patch.object(install, "backup_targets_for", return_value=[]):
+            rc, out = _install(ws, scripts, skills, boot_hook=True)
+        self.assertEqual(rc, 0, out)
+
+        ps1 = (ws / "hooks" / "rtc-boot-wake.ps1").read_text(encoding="utf-8")
+        self.assertIn("O''Brien ws", ps1, "PowerShell 单引号未转义会导致语法错误/命令注入")
+        self.assertNotIn(f"'{ws}'", ps1)
+        self.assertIn("$env:RTC_WORKSPACE", ps1, "支持环境变量覆盖路径")
+        self.assertIn("$env:RTC_CODE_DIR", ps1)
+        self.assertEqual(install.remaining_placeholders(ps1), [])
+
+        unit = (ws / "hooks" / "rtc-boot-wake.service").read_text(encoding="utf-8")
+        esc_ws = install._escape_systemd_value(str(ws))
+        esc_scripts = install._escape_systemd_value(str(scripts))
+        self.assertIn(f'WorkingDirectory="{esc_ws}"', unit, "含空格的 systemd 路径必须加引号")
+        sep = "\\" if os.sep == "\\" else "/"
+        self.assertIn(f'"{esc_scripts}{sep}rtc.py"', unit, "ExecStart 可执行路径必须加引号")
+        self.assertEqual(install.remaining_placeholders(unit), [])
+
+        schtasks = (ws / "hooks" / "rtc-boot-wake.schtasks.txt").read_text(encoding="utf-8")
+        self.assertIn("rtc-boot-wake.ps1", schtasks)
+        self.assertEqual(install.remaining_placeholders(schtasks), [])
+
+
 if __name__ == "__main__":
     unittest.main()
