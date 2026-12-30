@@ -302,6 +302,25 @@ class IcsExportCase(unittest.TestCase):
         out = rtc_ics.export_calendar(self.ws)
         self.assertNotIn("BEGIN:VEVENT", out)
 
+    def test_crlf_in_uid_and_label_cannot_inject_vevent(self):
+        """#342/#352：ocid / label 含 CRLF 时只转义，不得伪造 VEVENT。"""
+        self.write_state(
+            [
+                {
+                    "id": "wake",
+                    "ocid": "u1\r\nBEGIN:VEVENT\r\nUID:injected",
+                    "label": "起床\r\nBEGIN:VEVENT\r\nUID:injected2",
+                    "start": "2026-11-18T07:00:00+08:00",
+                    "state": "pending",
+                    "fireCount": 0,
+                }
+            ]
+        )
+        out = rtc_ics.export_calendar(self.ws)
+        lines = rtc_ics.unfold(out)
+        self.assertEqual(lines.count("BEGIN:VEVENT"), 1)
+        self.assertEqual(lines.count("END:VEVENT"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

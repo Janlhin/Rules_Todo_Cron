@@ -12,7 +12,13 @@ $PSNativeCommandUseErrorActionPreference = $false
 $root = Split-Path -Parent $PSScriptRoot
 Push-Location $root
 try {
-    $files = @(git ls-files | Where-Object { $_ -match '\.md$' })
+    $tracked = @(git ls-files)
+    if ($LASTEXITCODE -ne 0) {
+        # git ls-files 非 0 = 仓库损坏 / 锁 / 权限问题；不能当成「没有断链」放行
+        [Console]::Error.WriteLine("git ls-files 读取失败（exit $LASTEXITCODE）：无法确认文档链接")
+        exit 1
+    }
+    $files = @($tracked | Where-Object { $_ -match '\.md$' })
     $broken = @()
     $linkRe = [regex]'\]\(([^)\s]+)'
 

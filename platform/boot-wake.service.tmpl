@@ -6,6 +6,7 @@ After=network.target
 Type=oneshot
 # 系统级 unit 绝不以 root 执行用户可写目录中的脚本（H4）；
 # 作为 systemctl --user unit 使用时 User= 被 systemd 忽略，仍是非特权运行。
+# 路径中的 " / $ / % 由 install.py 按 systemd 单元值规则转义或拒绝（M9）。
 User={{RTC_RUN_USER}}
 WorkingDirectory="{{WORKSPACE_DIR}}"
 ExecStart=python3 "{{CODE_DIR}}/rtc.py" --workspace "{{WORKSPACE_DIR}}" due --bootstrap

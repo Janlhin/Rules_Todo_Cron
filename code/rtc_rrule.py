@@ -20,10 +20,13 @@
     BYDAY      MO/TU/WE/TH/FR/SA/SU，可带序号前缀 ``1MO`` / ``-1FR``（序号仅 MONTHLY/YEARLY 有效）
     BYMONTHDAY 1..31 或负数（-1 = 当月最后一天）
     BYMONTH    1..12
+    BYSETPOS   非零整数 -366..366，在 FREQ 周期内对候选集取第 n 个（-1 = 最后一个）
     WKST       MO/TU/WE/TH/FR/SA/SU，默认 MO
+    X-RTC-CALENDAR  RFC 5545 X- 扩展：``CN-WORKDAY`` 在 BYSETPOS 前按中国法定节假日 /
+               调休口径过滤候选日（沿用 ``rtc_holidays``）；须与 BYSETPOS 同用
 
-未支持（如需要另开提案）：BYSETPOS、BYHOUR/BYMINUTE/BYSECOND、BYSECOND、
-BYWEEKNO、BYYEARDAY、EXRULE、RDATE、半日时长/时长派生。
+未支持（如需要另开提案）：BYHOUR/BYMINUTE/BYSECOND、BYWEEKNO、BYYEARDAY、
+EXRULE、RDATE、半日时长/时长派生。
 
 防御：条数与最大扫描年数双硬上限，超限抛 ExpansionLimit；任何非法输入抛 RruleError，
 不静默返回空列表。
@@ -38,6 +41,8 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta, tzinfo
 from typing import Literal, NoReturn
 from zoneinfo import ZoneInfo
+
+import rtc_holidays as holidays
 
 __all__ = ["RruleError", "ExpansionLimit", "ByDay", "Rrule", "parse_rrule", "expand_occurrences"]
 
@@ -81,7 +86,9 @@ class Rrule:
     byday: tuple[ByDay, ...] = ()
     bymonthday: tuple[int, ...] = ()
     bymonth: tuple[int, ...] = ()
+    bysetpos: tuple[int, ...] = ()
     wkst: int = 0
+    calendar: str | None = None
 
 
 # --------------------------------------------------------------------------- #
@@ -218,6 +225,22 @@ def parse_rrule(text: str) -> Rrule:
         _parse_int_list(pairs.pop("BYMONTHDAY", ""), "BYMONTHDAY", -31, 31) if "BYMONTHDAY" in pairs else ()
     )
     bymonth = _parse_int_list(pairs.pop("BYMONTH", ""), "BYMONTH", 1, 12) if "BYMONTH" in pairs else ()
+    bysetpos = (
+        _parse_int_list(pairs.pop("BYSETPOS", ""), "BYSETPOS", -366, 366) if "BYSETPOS" in pairs else ()
+    )
+    if 0 in bysetpos:
+        _fail("BYSETPOS 不允许 0（正数为第 n 个，负数为倒数第 n 个）")
+    if bysetpos and not (byday or bymonthday or bymonth):
+        _fail("BYSETPOS 须与 BYDAY / BYMONTHDAY / BYMONTH 之一同用")
+
+    calendar: str | None = None
+    if "X-RTC-CALENDAR" in pairs:
+        cal = pairs.pop("X-RTC-CALENDAR").strip().upper()
+        if cal != "CN-WORKDAY":
+            _fail(f"未支持的工作日历 X-RTC-CALENDAR={cal!r}（仅支持 CN-WORKDAY）")
+        if not bysetpos:
+            _fail("X-RTC-CALENDAR 须与 BYSETPOS 同用，避免候选日语义不明")
+        calendar = cal
 
     wkst = 0
     if "WKST" in pairs:
@@ -238,7 +261,9 @@ def parse_rrule(text: str) -> Rrule:
         byday=byday,
         bymonthday=bymonthday,
         bymonth=bymonth,
+        bysetpos=bysetpos,
         wkst=wkst,
+        calendar=calendar,
     )
 
 
@@ -393,7 +418,82 @@ def _normalize_until(until: datetime | None, dtstart: datetime) -> datetime | No
     return until
 
 
+def _period_key(d: date, rrule: Rrule, start_date: date) -> tuple[int, ...]:
+    """候选日所属的 FREQ + INTERVAL 周期编号；BYSETPOS 按此分组定位。"""
+    if rrule.freq == "DAILY":
+        return ((d - start_date).days // rrule.interval,)
+    if rrule.freq == "WEEKLY":
+        anchor0 = start_date - timedelta(days=(start_date.weekday() - rrule.wkst) % 7)
+        return (((d - anchor0).days // 7) // rrule.interval,)
+    if rrule.freq == "MONTHLY":
+        month_index = (d.year - start_date.year) * 12 + d.month - start_date.month
+        return (month_index // rrule.interval,)
+    return ((d.year - start_date.year) // rrule.interval,)
+
+
+def _cn_workday(d: date) -> bool:
+    """中国法定节假日 / 调休口径：内置表优先，无数据年份退回周一至周五。"""
+    hit = holidays.china_override(d)
+    if hit is not None:
+        return hit[0] == "workday"
+    return d.weekday() < 5
+
+
+def _select_from_bucket(bucket: list[date], rrule: Rrule) -> list[date]:
+    """在一个 FREQ 周期内按工作日历过滤，再按 BYSETPOS 取第 n 个。"""
+    pool = sorted(set(bucket))
+    if rrule.calendar == "CN-WORKDAY":
+        pool = [d for d in pool if _cn_workday(d)]
+    if not rrule.bysetpos:
+        return pool
+    picked: set[date] = set()
+    for pos in rrule.bysetpos:
+        idx = pos - 1 if pos > 0 else len(pool) + pos
+        if 0 <= idx < len(pool):
+            picked.add(pool[idx])
+    return sorted(picked)
+
+
+def _period_start(d: date, rrule: Rrule) -> date:
+    """``d`` 所在 FREQ 周期的起点，供 BYSETPOS 在全周期内定位。"""
+    if rrule.freq == "WEEKLY":
+        return d - timedelta(days=(d.weekday() - rrule.wkst) % 7)
+    if rrule.freq == "MONTHLY":
+        return date(d.year, d.month, 1)
+    if rrule.freq == "YEARLY":
+        return date(d.year, 1, 1)
+    return d
+
+
 def _iter_dates(dtstart: datetime, rrule: Rrule) -> Iterator[date]:
+    """按 FREQ 产出最终日期（升序），必要时应用工作日历与 BYSETPOS。"""
+    start_date = dtstart.date()
+    if not rrule.bysetpos and rrule.calendar is None:
+        yield from _raw_iter_dates(dtstart, rrule)
+        return
+    # BYSETPOS 须在完整周期内计算：从周期起点生成候选，定位后再滤掉 DTSTART 之前的日期。
+    period_start = _period_start(start_date, rrule)
+    seed = datetime.combine(period_start, dtstart.time(), tzinfo=dtstart.tzinfo)
+    bucket: list[date] = []
+    current_key: tuple[int, ...] | None = None
+
+    def emit(items: list[date]) -> Iterator[date]:
+        for day in _select_from_bucket(items, rrule):
+            if day >= start_date:
+                yield day
+
+    for candidate in _raw_iter_dates(seed, rrule):
+        key = _period_key(candidate, rrule, period_start)
+        if current_key is not None and key != current_key:
+            yield from emit(bucket)
+            bucket = []
+        current_key = key
+        bucket.append(candidate)
+    if bucket:
+        yield from emit(bucket)
+
+
+def _raw_iter_dates(dtstart: datetime, rrule: Rrule) -> Iterator[date]:
     """按 FREQ 产出候选日期（升序）；越界日期跳过，不挪到次月/次日。"""
     start_date = dtstart.date()
     first_year = start_date.year

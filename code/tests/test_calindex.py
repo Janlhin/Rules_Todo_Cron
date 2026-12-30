@@ -116,6 +116,19 @@ class CalindexCase(unittest.TestCase):
         self.assertEqual(calindex.all_events(self.ws), [])
         self.assertIsNone(calindex.get_event(self.ws, "nope@rtc-kit"))
 
+    def test_malformed_external_ics_raises_controlled_ics_error(self):
+        """#375：坏日期不得抛裸 ValueError，且重建失败必须保留旧索引。"""
+        calindex.rebuild(self.ws)
+        before = calindex.all_events(self.ws)
+        path = ics.ics_path(self.ws, 2026)
+        body = path.read_text(encoding="utf-8")
+        self.assertIn("DTSTART:20261117T230000Z", body)
+        bad_body = body.replace("DTSTART:20261117T230000Z", "DTSTART:20261340T230000Z")
+        path.write_text(bad_body, encoding="utf-8")
+        with self.assertRaisesRegex(ics.IcsError, "2026.ics"):
+            calindex.rebuild(self.ws)
+        self.assertEqual(calindex.all_events(self.ws), before)
+
 
 if __name__ == "__main__":
     unittest.main()

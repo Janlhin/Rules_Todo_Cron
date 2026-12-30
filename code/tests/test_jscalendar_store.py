@@ -164,6 +164,20 @@ class BridgeRoundtripCase(unittest.TestCase):
         back = store.jsc_to_legacy(jsc_event)
         self.assertEqual(back["unknown"], {"X-OTHER": "42"})
 
+    def test_byday_ordinal_preserved_and_wkst_rejected(self) -> None:
+        rule = store._rrule_string_to_rule("FREQ=MONTHLY;BYDAY=1MO,-1FR")
+        assert rule is not None
+        self.assertEqual(rule["byDay"], ["1MO", "-1FR"])
+        with self.assertRaises(ValueError):
+            store._rrule_string_to_rule("FREQ=WEEKLY;BYDAY=MO;WKST=SU")
+
+    def test_duration_to_timedelta_nominal_year_month(self) -> None:
+        from datetime import timedelta
+
+        self.assertEqual(store._duration_to_timedelta("P1M"), timedelta(days=30))
+        self.assertEqual(store._duration_to_timedelta("P1Y"), timedelta(days=365))
+        self.assertEqual(store._duration_to_timedelta("PT1H30M"), timedelta(hours=1, minutes=30))
+
 
 class MigrationCase(unittest.TestCase):
     def setUp(self) -> None:

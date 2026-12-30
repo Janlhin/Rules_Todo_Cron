@@ -7,8 +7,8 @@
 用户视角只有一条命令：装完之后，两分钟内会在他的渠道里收到一条测试提醒。
 
 职责（按 run() 里的五个步骤）：
-  1. 把 code/rtc.py 与三个入口脚本拷进 Harness 的 scripts 目录（覆盖，幂等）；
-  2. 把仓库里所有技能的 {{...}} 占位符填死，写进 Harness 的 skills 目录；
+  1. 把主入口与三个入口脚本拷进 Harness 的 scripts 目录（存在且不同则跳过，--force 才覆盖并留 .bak）；
+  2. 把仓库里所有技能的 {{...}} 占位符填死，写进 Harness 的 skills 目录（同样受 --force 保护）；
   3. 搭工作区骨架：routines.json / AGENTS.md / tasks.md / errors.md
      —— **已存在的文件一律不覆盖**（除非 --force），因为那是用户的真实数据；
   4. （可选 --with-host）把工作区登记成本宿主的一个项目，避免会话在别处找文件；
@@ -29,7 +29,8 @@
   - --no-ics / --no-git 可显式关掉对应默认层。
   - --dry-run 只打印将要做什么，不写任何文件。
   - 装完写 <workspace>/state/installed.json（version / tzdata / installedAt / harness），
-    回滚时按它比对到当时的版本，不靠记忆；重复安装幂等覆盖，写失败只告警不挡安装。
+    回滚时按它比对到当时的版本，不靠记忆；重复安装幂等覆盖，写失败只告警不挡安装；
+    安装中途异常时按本次落盘清单回滚，覆盖前的 .bak 保留在同目录。
   - 时区：不给 --timezone 时先探测本机（TZ 环境变量 → /etc/localtime → /etc/timezone
     → Windows 注册表），在真人终端里打印探测值并请用户确认一次，回车即采用；
     --yes（别名 --non-interactive）直接采用探测值、绝不提问，供 CI / 宿主调用。
@@ -490,14 +491,29 @@ def _normalize_separators(text: str, roots: list[str]) -> str:
     return text
 
 
-def substitute_skill(template: str, code_dir: Path, workspace: Path) -> str:
-    """替换路径占位符，产出「可直接照着跑」的现场文本（不留混斜线）。"""
+def substitute_skill(
+    template: str,
+    code_dir: Path,
+    workspace: Path,
+    *,
+    escape: Callable[[str], str] | None = None,
+    normalize: bool = True,
+) -> str:
+    """替换路径占位符，产出「可直接照着跑」的现场文本（不留混斜线）。
+
+    ``escape`` 按目标语言对路径字面量转义（PowerShell 单引号、schtasks 双引号、
+    systemd 单元值），避免路径含引号/特殊字符时生成非法脚本或注入（#354 / #19）。
+    """
     values = _placeholders_for(code_dir, workspace)
+    if escape is not None:
+        values = {key: escape(val) for key, val in values.items()}
     # 先替「占位符 + 斜杠」，再替裸占位符——否则 `{{X}}/sub` 会变成 `dir/sub`
     for key, val in values.items():
         template = template.replace(key + "/", val.rstrip("/") + os.sep)
     for key, val in values.items():
         template = template.replace(key, val)
+    if not normalize:
+        return template
     return _normalize_separators(template, list(values.values()))
 
 
@@ -563,8 +579,19 @@ def _default_run_user(scripts_dir: Path, workspace: Path) -> str | None:
     return name if _valid_systemd_user(name) else None
 
 
-def substitute_boot_hook(template: str, code_dir: Path, workspace: Path, run_user: str | None = None) -> str:
-    """渲染开机钩子模板：路径按上下文转义、注入非 root 运行用户（H4 + M9）。"""
+def substitute_boot_hook(
+    template: str,
+    code_dir: Path,
+    workspace: Path,
+    run_user: str | None = None,
+    *,
+    escape: Callable[[str], str] | None = None,
+) -> str:
+    """渲染开机钩子模板：路径按上下文单遍转义、注入非 root 运行用户（H4 + M9 / #354）。
+
+    引号上下文用更严格的 ``_escape_quoted_path``（拒绝 schtasks/systemd 的 %、转义 $）；
+    ``escape`` 供无引号占位符沿用目标语言转义器（#354 / #19）。
+    """
     values = _placeholders_for(code_dir, workspace)
     # 运行用户由调用方（install_boot_hook）解析并校验，此处绝不静默回退到 root
     text = template.replace("{{RTC_RUN_USER}}", run_user) if run_user else template
@@ -577,7 +604,9 @@ def substitute_boot_hook(template: str, code_dir: Path, workspace: Path, run_use
         tail = match.group("tail") or ""
         if os.sep != "/":
             tail = tail.replace("/", os.sep)
-        return quote + _escape_quoted_path(val + tail, quote)
+        if quote:
+            return quote + _escape_quoted_path(val + tail, quote)
+        return escape(val + tail) if escape is not None else val + tail
 
     # 单遍替换：已插入的路径值绝不再扫描展开，避免值里字面含 {{...}} 时二次代入（M9）。
     text = _BOOT_PLACEHOLDER_RE.sub(_sub, text)
@@ -597,8 +626,85 @@ def remaining_placeholders(text: str) -> list[str]:
     return sorted(set(re.findall(r"\{\{[A-Z][A-Z0-9_]*\}\}", text)))
 
 
+class InstallPathError(ValueError):
+    """安装落点越出允许目录、命中符号链接或根目录不合法等安全拒绝（#378）。"""
+
+
+_VALID_CATEGORY_RE = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def validate_skills_category(category: str) -> str:
+    """``--skills-category`` 只允许 ``[A-Za-z0-9_-]+`` 或空串（空串=平铺）。"""
+    if not isinstance(category, str) or (category and _VALID_CATEGORY_RE.fullmatch(category) is None):
+        raise InstallPathError(f"--skills-category 非法：{category!r}；只允许 [A-Za-z0-9_-]+ 或空串")
+    return category
+
+
+def _assert_within(path: Path, base: Path) -> Path:
+    """落点解析后必须严格位于 base 内，且自身不是符号链接（#378）。"""
+    root = base.resolve()
+    resolved = path.resolve()
+    if resolved == root or not resolved.is_relative_to(root):
+        raise InstallPathError(f"落点越出允许目录：{path}（允许根目录：{root}）")
+    if path.is_symlink():
+        raise InstallPathError(f"拒绝写入符号链接目标：{path}")
+    return resolved
+
+
+def _system_roots() -> list[Path]:
+    """不接受作为安装目标的常见系统目录。"""
+    candidates = [
+        "/etc",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib64",
+        "/boot",
+        "/dev",
+        "/proc",
+        "/sys",
+        "/System",
+        "/Library",
+        "/Applications",
+    ]
+    if os.name == "nt":
+        for key in ("SystemRoot", "WINDIR"):
+            val = os.environ.get(key)
+            if val:
+                candidates.append(val)
+        candidates.extend([r"C:\Program Files", r"C:\Program Files (x86)", r"C:\ProgramData"])
+    return [Path(c).resolve() for c in candidates]
+
+
+def _validate_install_base(path: Path, label: str, *, reject_repo: bool = False) -> Path:
+    """拒绝盘根、系统目录、源码仓库根作为落点根目录（#378）。"""
+    resolved = path.resolve()
+    if resolved == Path(resolved.anchor):
+        raise InstallPathError(f"拒绝把盘根/文件系统根当作 {label}：{path}")
+    for root in _system_roots():
+        if resolved == root or root in resolved.parents:
+            raise InstallPathError(f"拒绝把系统目录当作 {label}：{path}")
+    if reject_repo and resolved == Path(__file__).resolve().parent:
+        raise InstallPathError(f"拒绝把源码仓库根当作 {label}：{path}")
+    return resolved
+
+
+def _read_text_exact(path: Path) -> str:
+    """按原样读 UTF-8 文本，不做换行符转换（保证逐字节比较与复制）。"""
+    return path.read_bytes().decode("utf-8")
+
+
 def install_skills(
-    repo: Path, skills_dir: Path, scripts_dir: Path, workspace: Path, dry_run: bool, category: str = "rtc"
+    repo: Path,
+    skills_dir: Path,
+    scripts_dir: Path,
+    workspace: Path,
+    dry_run: bool,
+    category: str = "rtc",
+    *,
+    force: bool = False,
+    journal: _InstallJournal | None = None,
 ) -> list[str]:
     """把仓库里**所有**带 SKILL.md 的技能接地后写进 Harness。
 
@@ -608,18 +714,29 @@ def install_skills(
     目录形状必须是 ``<skills>/<category>/<skill>/SKILL.md``：Hermes 按**父目录**识别
     技能归属（现有技能全都长成 ``productivity/pdf/SKILL.md``）。以前平铺写
     ``<skills>/<skill>/SKILL.md``，文件都在，宿主却看不见——这就是 D-01。
+
+    #379：已存在且内容不同的技能默认跳过并告警，只有 ``--force`` 才覆盖（留 .bak）。
     """
-    installed = []
+    validate_skills_category(category)
+    j = journal if journal is not None else _InstallJournal()
+    installed: list[str] = []
     for tpl in sorted((repo / "skills").glob("*/SKILL.md")):
         name = tpl.parent.name
         text = substitute_skill(tpl.read_text(encoding="utf-8"), scripts_dir, workspace)
         leftovers = remaining_placeholders(text)
         dst = (skills_dir / category / name / "SKILL.md") if category else (skills_dir / name / "SKILL.md")
+        _assert_within(dst, skills_dir)
+        label = f"技能 {category + '/' if category else ''}{name}"
         if dry_run:
-            print(f"[install] 将写入技能 {dst}")
+            print(f"[install] 将写入{label} {dst}")
         else:
-            _write_text(dst, text)
-            print(f"[install] 已写入技能 {category + '/' if category else ''}{name}")
+            state = _write_managed(dst, text, j, force=force, label=label)
+            if state == "created":
+                print(f"[install] 已写入{label}")
+            elif state == "overwritten":
+                print(f"[install] 已覆盖{label}（原内容已备份 .bak）")
+            else:
+                print(f"[install] {label}已存在，跳过")
         if leftovers:
             shown = "、".join(leftovers[:3])
             more = f" 等 {len(leftovers)} 处" if len(leftovers) > 3 else ""
@@ -647,15 +764,17 @@ def default_routine(
 
 
 def _write_text(path: Path, text: str) -> None:
-    """原子写文本：唯一随机临时名 + O_EXCL，绝不跟随预置的 .tmp 符号链接（M8）。
+    """原子写文本：拒绝符号链接目标 + 唯一随机临时名与 O_EXCL（M8 / #353 / #378）。
 
-    mkstemp 用 O_CREAT|O_EXCL 创建临时文件，`os.replace` 只替换目录项本身，
-    即使目标路径是符号链接也只换掉链接而不会写穿到链接指向的文件。
+    mkstemp 用 O_CREAT|O_EXCL 创建临时文件，绝不跟随预置的 .tmp 符号链接；
+    `os.replace` 只替换目录项本身，写前后均复核目标是否是符号链接。
     """
+    if path.is_symlink():
+        raise InstallPathError(f"拒绝写入符号链接目标：{path}")
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
             f.write(text)
         # mkstemp 在 POSIX 下固定 0600；按当前 umask 放开，避免 root/不同用户
         # 安装时生成的 hooks/skills 对 systemd 的非 root 运行用户不可读（H4）。
@@ -665,11 +784,87 @@ def _write_text(path: Path, text: str) -> None:
             finally:
                 os.umask(umask)
             os.chmod(tmp_name, 0o666 & ~umask)
+        if path.is_symlink():
+            raise InstallPathError(f"拒绝写入符号链接目标：{path}")
         os.replace(tmp_name, path)
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(tmp_name)
         raise
+
+
+class _InstallJournal:
+    """记录本次运行实际落盘的文件，异常时逆序回滚（#379）。"""
+
+    def __init__(self) -> None:
+        self._entries: list[tuple[Path, str | None]] = []
+        self._seen: set[Path] = set()
+
+    def record(self, path: Path, previous: str | None) -> None:
+        """只记第一次落盘前的原内容；``previous=None`` 表示原本不存在。"""
+        if path not in self._seen:
+            self._seen.add(path)
+            self._entries.append((path, previous))
+
+    def rollback(self) -> list[str]:
+        """逆序还原；返回无法自动还原的条目说明。"""
+        failures: list[str] = []
+        for path, previous in reversed(self._entries):
+            try:
+                if previous is None:
+                    if path.is_symlink() or path.exists():
+                        path.unlink()
+                else:
+                    _write_text(path, previous)
+            except Exception as e:  # noqa: BLE001 - 回滚要尽最大努力并如实报告失败
+                failures.append(f"{path}：{e}")
+        return failures
+
+
+def _write_managed(
+    path: Path,
+    text: str,
+    journal: _InstallJournal,
+    *,
+    force: bool = False,
+    label: str = "文件",
+) -> str:
+    """默认「存在且内容不同则跳过并告警」，``--force`` 才覆盖（#379）。
+
+    覆盖前在同目录留 ``<name>.bak``，并把原内容记入 journal 供异常回滚。
+    返回 ``"created" | "skipped" | "overwritten"``。
+    """
+    if path.is_symlink():
+        raise InstallPathError(f"拒绝写入符号链接目标：{path}")
+    if path.exists():
+        try:
+            old = _read_text_exact(path)
+        except (OSError, UnicodeDecodeError) as e:
+            raise InstallPathError(f"无法读取已存在的{label}：{path}（{e}）") from e
+        if old == text:
+            journal.record(path, old)
+            return "skipped"
+        if not force:
+            print(
+                f"[install] ⚠ {label}已存在且内容不同，跳过（不覆盖你的修改）：{path}；确需覆盖请加 --force",
+                file=sys.stderr,
+            )
+            journal.record(path, old)
+            return "skipped"
+        bak = path.with_name(path.name + ".bak")
+        if bak.exists():
+            if not bak.is_symlink():
+                with contextlib.suppress(OSError, UnicodeDecodeError):
+                    journal.record(bak, _read_text_exact(bak))  # 无法读取的旧备份不纳入回滚
+        else:
+            journal.record(bak, None)
+        _write_text(bak, old)
+        journal.record(path, old)
+        _write_text(path, text)
+        return "overwritten"
+    journal.record(path, None)
+    _write_text(path, text)
+    return "created"
 
 
 # ---------------------------------------------------------------- 安装留痕
@@ -732,13 +927,22 @@ def install_manifest(scripts_dir: Path, repo: Path, harness: str | None = None) 
     }
 
 
-def write_install_manifest(workspace: Path, manifest: dict[str, Any], dry_run: bool) -> Path | None:
+def write_install_manifest(
+    workspace: Path, manifest: dict[str, Any], dry_run: bool, journal: _InstallJournal | None = None
+) -> Path | None:
     """写 ``<workspace>/state/installed.json``：重复安装幂等覆盖，写失败不挡安装。"""
     path = workspace / INSTALL_MANIFEST_REL
+    _assert_within(path, workspace)
     body = json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"
     if dry_run:
         print(f"[install] 将写入安装留痕 {path}：{json.dumps(manifest, ensure_ascii=False)}")
         return None
+    j = journal if journal is not None else _InstallJournal()
+    try:
+        previous: str | None = _read_text_exact(path) if path.is_file() and not path.is_symlink() else None
+    except (OSError, UnicodeDecodeError):
+        previous = None
+    j.record(path, previous)
     try:
         _write_text(path, body)
     except OSError as e:
@@ -797,7 +1001,13 @@ def backup_config_for(workspace: Path, no_git: bool = False) -> dict[str, Any]:
     return cfg
 
 
-def ensure_backup_defaults(workspace: Path, dry_run: bool, no_git: bool = False) -> list[str]:
+def ensure_backup_defaults(
+    workspace: Path,
+    dry_run: bool,
+    no_git: bool = False,
+    *,
+    journal: _InstallJournal | None = None,
+) -> list[str]:
     """给已存在的 backup.json 补默认层，不覆盖用户已经写过的值。
 
     老安装器生成的配置没有 `git` 段；重装时如果只「跳过已存在」，Git 层永远
@@ -807,9 +1017,11 @@ def ensure_backup_defaults(workspace: Path, dry_run: bool, no_git: bool = False)
     path = workspace / "rules" / "backup.json"
     if not path.is_file():
         return []
+    _assert_within(path, workspace)
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        raw = _read_text_exact(path)
+        data = json.loads(raw)
+    except (OSError, ValueError, UnicodeDecodeError):
         return []
     if not isinstance(data, dict):
         return []
@@ -830,6 +1042,8 @@ def ensure_backup_defaults(workspace: Path, dry_run: bool, no_git: bool = False)
             data["git"] = git
             added.append("git")
     if added and not dry_run:
+        j = journal if journal is not None else _InstallJournal()
+        j.record(path, raw)
         _write_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
     return added
 
@@ -870,6 +1084,8 @@ def scaffold_workspace(
     timezone: str = DEFAULT_TZ,
     tz_offset: str = DEFAULT_OFFSET,
     timezone_source: str = "default",
+    *,
+    journal: _InstallJournal | None = None,
 ) -> dict[str, str]:
     """搭工作区骨架。已存在的**用户文件**一律不覆盖（除非 force）。
 
@@ -898,9 +1114,11 @@ def scaffold_workspace(
     if tasks_tpl.is_file():
         files["tasks.md"] = substitute_skill(tasks_tpl.read_text(encoding="utf-8"), code_dir, workspace)
 
+    j = journal if journal is not None else _InstallJournal()
     result = {}
     for rel, text in files.items():
         dest = workspace / rel
+        _assert_within(dest, workspace)
         if dest.exists() and not force:
             result[rel] = "skipped"
             continue
@@ -908,6 +1126,13 @@ def scaffold_workspace(
             result[rel] = "planned"
             continue
         existed = dest.exists()
+        previous: str | None = None
+        if existed and not dest.is_symlink():
+            try:
+                previous = _read_text_exact(dest)
+            except (OSError, UnicodeDecodeError):
+                previous = None
+        j.record(dest, previous)
         _write_text(dest, text)
         result[rel] = "overwritten" if existed else "created"
     return result
@@ -1062,17 +1287,55 @@ BOOT_HOOK_TEMPLATES = (
 )
 
 
+def _escape_ps_single_quote(value: str) -> str:
+    """PowerShell 单引号字面量：``'`` → ``''``（#354 / #19）。"""
+    return value.replace("'", "''")
+
+
+def _escape_schtasks_arg(value: str) -> str:
+    """schtasks /TR 内双引号路径的转义（cmd → schtasks CRT → 任务命令行，#354 / #19）。"""
+    # Windows 路径不允许 "，但防御性地按两层 CommandLineToArgvW 规则转义；
+    # 紧邻 " 的反斜杠也要成对翻倍，避免吞掉闭合引号。
+    return re.sub(r'(\\*)"', lambda m: "\\" * (2 * len(m.group(1)) + 3) + '"', value)
+
+
+def _escape_systemd_value(value: str) -> str:
+    """systemd 单元值中双引号内的转义（#354 / #19 / M9）。
+
+    与 ``substitute_boot_hook`` 的 systemd 引号上下文保持同一规则：$ 写 $$、% 拒绝，
+    POSIX 下反斜杠成对翻倍；Windows 上生成的 unit 文本仍按字面路径保留单反斜杠。
+    """
+    return _escape_quoted_path(value, '"')
+
+
+BOOT_HOOK_ESCAPES: dict[str, Callable[[str], str]] = {
+    "platform/boot-wake.ps1.tmpl": _escape_ps_single_quote,
+    "platform/boot-wake.schtasks.txt.tmpl": _escape_schtasks_arg,
+    "platform/boot-wake.service.tmpl": _escape_systemd_value,
+}
+
+
 def install_boot_hook(
-    repo: Path, scripts_dir: Path, workspace: Path, dry_run: bool, run_user: str | None = None
+    repo: Path,
+    scripts_dir: Path,
+    workspace: Path,
+    dry_run: bool,
+    run_user: str | None = None,
+    *,
+    force: bool = False,
+    journal: _InstallJournal | None = None,
 ) -> list[str]:
     """生成开机/登录唤醒钩子生成物（issue #104）。
 
     模板里只有 ``{{CODE_DIR}}`` / ``{{WORKSPACE_DIR}}`` / ``{{RTC_RUN_USER}}`` 占位符；
-    安装时按目标语法转义填死写进 ``<workspace>/hooks/``。systemd 系统级 unit 绝不以
+    安装时按目标语法单遍转义填死写进 ``<workspace>/hooks/``。systemd 系统级 unit 绝不以
     root 运行用户可写目录中的脚本（H4）；无法确定非 root 用户时跳过 unit 生成。
     脚本顺序固定：先 ``due --bootstrap`` 修账本，再 ``rtc_wake.py`` 出素材。
+
+    #379：已存在且内容不同的钩子文件默认跳过并告警，``--force`` 才覆盖（留 .bak）。
     """
     hooks_dir = workspace / "hooks"
+    j = journal if journal is not None else _InstallJournal()
     if run_user is not None:
         if not _valid_systemd_user(run_user):
             print(f"[install] 拒绝非法/root systemd 运行用户 {run_user!r}，跳过 unit 生成", file=sys.stderr)
@@ -1087,16 +1350,29 @@ def install_boot_hook(
         if not tpl.is_file():
             print(f"[install] 跳过开机钩子模板缺失：{rel}", file=sys.stderr)
             continue
+        dst = hooks_dir / dst_name
+        _assert_within(dst, hooks_dir)
         try:
-            text = substitute_boot_hook(tpl.read_text(encoding="utf-8"), scripts_dir, workspace, user)
+            text = substitute_boot_hook(
+                tpl.read_text(encoding="utf-8"),
+                scripts_dir,
+                workspace,
+                user,
+                escape=BOOT_HOOK_ESCAPES.get(rel),
+            )
         except ValueError as e:
             print(f"[install] 跳过开机钩子 {dst_name}：{e}", file=sys.stderr)
             continue
         if dry_run:
-            print(f"[install] 将写入开机钩子 {hooks_dir / dst_name}")
+            print(f"[install] 将写入开机钩子 {dst}")
         else:
-            _write_text(hooks_dir / dst_name, text)
-            print(f"[install] 已写入开机钩子 {dst_name}")
+            state = _write_managed(dst, text, j, force=force, label=f"开机钩子 {dst_name}")
+            if state == "created":
+                print(f"[install] 已写入开机钩子 {dst_name}")
+            elif state == "overwritten":
+                print(f"[install] 已覆盖开机钩子 {dst_name}（原内容已备份 .bak）")
+            else:
+                print(f"[install] 开机钩子 {dst_name}已存在，跳过")
         generated.append(dst_name)
     return generated
 
@@ -1157,6 +1433,26 @@ def optional_cron_templates(args: argparse.Namespace) -> list[str]:
 
 
 def run(args: argparse.Namespace) -> int:
+    """安装入口：安全拒绝与异常回滚都在这一层兜底（#378 / #379）。"""
+    journal = _InstallJournal()
+    try:
+        return _run_install(args, journal)
+    except InstallPathError as e:
+        print(f"[install] 拒绝执行：{e}", file=sys.stderr)
+        return 3
+    except Exception as e:  # noqa: BLE001 - 安装中断必须回滚并给出清晰半装状态
+        print(f"[install] 安装中断：{e}", file=sys.stderr)
+        failures = journal.rollback()
+        if failures:
+            print("[install] 自动回滚未完成，请手工恢复以下文件：", file=sys.stderr)
+            for item in failures:
+                print(f"  - {item}", file=sys.stderr)
+        else:
+            print("[install] 已按本次落盘清单回滚本次改动（.bak 保留在同目录）。", file=sys.stderr)
+        return 1
+
+
+def _run_install(args: argparse.Namespace, journal: _InstallJournal) -> int:
     repo = Path(__file__).resolve().parent
     code_src = Path(args.code_src) if args.code_src else (repo / "code")
     scripts_dir = Path(args.harness_scripts_dir) if args.harness_scripts_dir else default_scripts_dir()
@@ -1166,6 +1462,11 @@ def run(args: argparse.Namespace) -> int:
     force = bool(getattr(args, "force", False))
     no_ics = bool(getattr(args, "no_ics", False))
     no_git = bool(getattr(args, "no_git", False))
+    # 落点合法性先于一切写入（#378）：类别、盘根/系统目录/仓库根。
+    category = validate_skills_category(getattr(args, "skills_category", "rtc"))
+    _validate_install_base(workspace, "--workspace", reject_repo=True)
+    _validate_install_base(scripts_dir, "--harness-scripts-dir")
+    _validate_install_base(skills_dir, "--harness-skills-dir")
 
     # --tz-offset 会拼进 shell 命令；只接受 +HH:MM / -HH:MM，避免命令注入。
     tz_offset_arg = getattr(args, "tz_offset", None)
@@ -1222,27 +1523,33 @@ def run(args: argparse.Namespace) -> int:
     if not dry_run:
         scripts_dir.mkdir(parents=True, exist_ok=True)
     # 拷贝清单按 code/ 实际 *py 枚举，不再手写：模块会新增，手写清单必然漏
-    # （`rtc_ics.py` 就这么漏过一次——装完宿主的 `ics` 命令直接没有）。`metrics.mjs`
-    # 是可选旁路统计，不是 .py 但同样必须拷，否则技能里的 node 调用摸空。
-    to_copy = sorted(p.name for p in code_src.glob("*.py")) + ["metrics.mjs"]
+    # （`rtc_ics.py` 就这么漏过一次——装完宿主的 `ics` 命令直接没有）。
+    to_copy = sorted(p.name for p in code_src.glob("*.py"))
     for fname in to_copy:
         src = code_src / fname
         if not src.is_file():
             print(f"[install] 跳过（源码缺失）：{src}", file=sys.stderr)
             continue
         dst = scripts_dir / fname
+        _assert_within(dst, scripts_dir)
+        text = _read_text_exact(src)
         if dry_run:
             print(f"[install] 将拷贝 {src} -> {dst}")
         else:
-            shutil.copyfile(src, dst)
-            print(f"[install] 已拷贝 {fname}")
+            state = _write_managed(dst, text, journal, force=force, label=f"宿主脚本 {fname}")
+            if state == "created":
+                print(f"[install] 已拷贝 {fname}")
+            elif state == "overwritten":
+                print(f"[install] 已覆盖 {fname}（原内容已备份 .bak）")
+            else:
+                print(f"[install] 已存在，跳过宿主脚本 {fname}（未覆盖你的修改）")
 
     # 2/5 技能
     print("\n[install] 2/5 接地技能")
     tpl_root = repo / "skills"
     if tpl_root.is_dir():
         names = install_skills(
-            repo, skills_dir, scripts_dir, workspace, dry_run, str(getattr(args, "skills_category", "rtc"))
+            repo, skills_dir, scripts_dir, workspace, dry_run, category, force=force, journal=journal
         )
         print(f"[install] 技能共 {len(names)} 个：{'、'.join(names)}")
     else:
@@ -1251,7 +1558,7 @@ def run(args: argparse.Namespace) -> int:
     # 3/5 工作区骨架
     print("\n[install] 3/5 搭工作区骨架")
     scaffold = scaffold_workspace(
-        repo, scripts_dir, workspace, dry_run, force, no_git, tz_name, tz_off, tz_source
+        repo, scripts_dir, workspace, dry_run, force, no_git, tz_name, tz_off, tz_source, journal=journal
     )
     for rel in ("rules/routines.json", "rules/backup.json", "AGENTS.md", "tasks.md", "errors.md"):
         state = scaffold.get(rel, "?")
@@ -1263,7 +1570,7 @@ def run(args: argparse.Namespace) -> int:
         }.get(state, state)
         print(f"[install] {rel}: {label}")
 
-    layers_added = ensure_backup_defaults(workspace, dry_run, no_git)
+    layers_added = ensure_backup_defaults(workspace, dry_run, no_git, journal=journal)
     if layers_added:
         print(f"[install] 已存在的 backup.json 补默认层：{'、'.join(layers_added)}")
 
@@ -1320,7 +1627,7 @@ def run(args: argparse.Namespace) -> int:
             )
 
     # 安装留痕：回滚按 state/installed.json 比对，不靠记忆
-    write_install_manifest(workspace, install_manifest(scripts_dir, repo), dry_run)
+    write_install_manifest(workspace, install_manifest(scripts_dir, repo), dry_run, journal=journal)
 
     # 4/5 宿主登记（可选）
     if getattr(args, "with_host", False):
@@ -1392,7 +1699,15 @@ def run(args: argparse.Namespace) -> int:
     # 6/6 开机唤醒钩子（可选，issue #104）
     if getattr(args, "boot_hook", False):
         print("\n[install] 6/6 生成开机唤醒钩子")
-        install_boot_hook(repo, scripts_dir, workspace, dry_run, getattr(args, "boot_hook_user", None))
+        install_boot_hook(
+            repo,
+            scripts_dir,
+            workspace,
+            dry_run,
+            getattr(args, "boot_hook_user", None),
+            force=force,
+            journal=journal,
+        )
         print("  顺序：先 due --bootstrap 修账本，再 rtc_wake.py 出恢复素材；")
         print("  真正拉起模型、写宿主执行记录由宿主完成（见 docs/boot-wake.md）。")
     else:
@@ -1439,7 +1754,11 @@ def main() -> int:
         help="不问时区：直接采用探测值（探测不到则采用默认建议），CI / 宿主里用",
     )
     ap.add_argument("--dry-run", action="store_true", help="只打印，不写文件")
-    ap.add_argument("--force", action="store_true", help="覆盖已存在的工作区文件（会丢用户数据，慎用）")
+    ap.add_argument(
+        "--force",
+        action="store_true",
+        help="覆盖已存在的工作区文件、宿主脚本与技能（覆盖前留 .bak，慎用）",
+    )
     ap.add_argument("--no-ics", action="store_true", help="不默认迁移 calendar/*.ics（只保留旧账本）")
     ap.add_argument("--no-git", action="store_true", help="不默认配置本地 Git 镜像")
     ap.add_argument("--with-host", action="store_true", help="把工作区登记成宿主项目（当前支持 Hermes）")

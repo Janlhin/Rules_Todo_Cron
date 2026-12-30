@@ -3130,8 +3130,9 @@ def _cmd_due(args: argparse.Namespace) -> int:
     """
     dry_run = bool(getattr(args, "dry_run", False))
     routine = load_routine()
+    # 自愈/手改提示属于诊断，不是投递正文：due 的 stdout 是投递通道（#362）。
     for line in take_notices():
-        print(line)
+        print(line, file=sys.stderr)
     tz = resolve_tz(routine)
     clock_fault_pending = clock_failure_pending()
     if args.now:
@@ -3312,7 +3313,10 @@ def _due_eval(
             vars(args)["_promoted_now"] = True
     if not state or state.get("planDate") != today:
         try:
-            rc = cmd_plan(argparse.Namespace(now=now.isoformat(), force=False))
+            # cmd_plan 直接 print 备份/自愈/周报等到 stdout；这里复用它补建今日账本，
+            # 必须把全部诊断重定向到 stderr，否则无命中窗口或冲突时也会误投递（#362）。
+            with contextlib.redirect_stdout(sys.stderr):
+                rc = cmd_plan(argparse.Namespace(now=now.isoformat(), force=False))
         except Validation as e:
             # 配置坏了 → plan 抛错。due 不能跟着静默：今天一条都不会响，
             # 用户必须收到一条可投递的告警（每天一次，诊断细节在 stderr）。
@@ -3663,7 +3667,57 @@ def _ack_auto_pick(cands: list[dict[str, Any]]) -> dict[str, Any]:
     return sorted(pool, key=rank, reverse=True)[0]
 
 
+# ack 写冲突后的有界重读重试退避（毫秒）：首次 + 3 次重试，见 docs/behavior-contract.md §4。
+_ACK_RETRY_BACKOFF_MS = (10, 30, 50)
+
+
 def cmd_ack(args: argparse.Namespace) -> int:
+    """ack 入口：写冲突时按契约有界重读重试，最多 3 次（10/30/50ms 退避）。
+
+    每次重试重读 state，并按首次选中的同一个 window id 重选窗口；若并发写入者
+    已把目标窗口确认落地，则按幂等成功退 0。3 次重试耗尽退 2，stderr 报告尝试
+    次数与最后读到的 rev，确认意图留在账本供 due 核对（#83）。
+    """
+    pinned: str | None = None
+    last_error: Conflict | None = None
+    last_rev: int | None = None
+    retries = len(_ACK_RETRY_BACKOFF_MS)
+    for attempt in range(retries + 1):
+        chosen: list[str] = []
+        try:
+            return _cmd_ack_once(args, pinned_window_id=pinned, chosen=chosen)
+        except Conflict as e:
+            last_error = e
+            if chosen:
+                pinned = chosen[0]
+            try:
+                latest = load_state()
+                last_rev = int(latest["rev"]) if latest is not None else None
+            except (Validation, OSError, KeyError, TypeError, ValueError):
+                pass
+            if attempt < retries:
+                print(
+                    f"ack: 写入冲突（{e}），第 {attempt + 1}/{retries} 次重读重试"
+                    + (f"（窗口 {pinned}）" if pinned else ""),
+                    file=sys.stderr,
+                )
+                _time.sleep(_ACK_RETRY_BACKOFF_MS[attempt] / 1000)
+                continue
+            break
+    print(
+        f"ack: 写入冲突（{last_error}），重试 {retries} 次（共尝试 {retries + 1} 次）"
+        f"后仍失败，最后 rev={last_rev}",
+        file=sys.stderr,
+    )
+    return 2
+
+
+def _cmd_ack_once(
+    args: argparse.Namespace,
+    *,
+    pinned_window_id: str | None = None,
+    chosen: list[str] | None = None,
+) -> int:
     routine = load_routine()
     tz = resolve_tz(routine)
     now = parse_iso(args.now, tz) if args.now else now_for(routine)
@@ -3742,8 +3796,9 @@ def cmd_ack(args: argparse.Namespace) -> int:
     for w in state["windows"]:
         start, end = datetime.fromisoformat(w["start"]), datetime.fromisoformat(w["end"])
         grace_end = end + timedelta(minutes=GRACE_MIN)
-        if args.window:
-            if w["id"] != args.window:
+        if pinned_window_id is not None or args.window:
+            # 重试时按首次选中的同一个 window id 重选，不允许漂移别的窗口（§4）
+            if w["id"] != (pinned_window_id or args.window):
                 continue
         else:
             same_day = state.get("planDate") == now.date().isoformat()
@@ -3757,14 +3812,27 @@ def cmd_ack(args: argparse.Namespace) -> int:
         cands.append(w)
 
     if not cands:
+        if pinned_window_id is not None:
+            # 幂等守卫：并发写入者已把同一个窗口确认落地 → 视为成功，不重复 bump rev / 写 history
+            pinned = next((w for w in state["windows"] if w["id"] == pinned_window_id), None)
+            if pinned is not None and (
+                (snooze_min is None and pinned.get("state") == "acked")
+                or (snooze_min is not None and int(pinned.get("snoozeStep") or -1) == snooze_min)
+            ):
+                clear_ack_intent(pinned_window_id, str(state["planDate"]))
+                print(f"ack: {pinned_window_id} 已确认，未重复写入", file=sys.stderr)
+                return 0
         print("ack: 现在没有在响的提醒", file=sys.stderr)
         return 4
 
     # 自动挑选：ringing 优先，其次最近触发过的；不再按 start 最早挑
     hit = _ack_auto_pick(cands)
+    if chosen is not None and not chosen:
+        chosen.append(hit["id"])
 
     # 幂等守卫：同一窗口 + 同一天 + 同一 --snooze 值已生效 → 无副作用，不再平移/投递/留痕
     if snooze_min is not None and int(hit.get("snoozeStep") or -1) == snooze_min:
+        clear_ack_intent(hit["id"], str(state["planDate"]))
         print(f"ack: {hit['id']} 已生效，未重复平移", file=sys.stderr)
         return 0
 
@@ -3784,6 +3852,17 @@ def cmd_ack(args: argparse.Namespace) -> int:
         if shifted_start.date() != plan_day or shifted_end.date() != plan_day:
             print(
                 f"ack: --snooze {snooze_min} 分钟会跨出 {state['planDate']}，当天内不允许跨夜平移",
+                file=sys.stderr,
+            )
+            return 3
+        # 至少再响一次（#174 / #364）：新槽的有效结束点必须仍在 now 之后，
+        # 否则平移到已过期的同日槽位会得到「退 0 但零投递、终态回 pending」的假成功。
+        # 校验在改动 hit / 登记意图之前完成，拒绝时账本一字未改。
+        effective_end = one_off_effective_end(hit, shifted_end)
+        if effective_end <= now:
+            print(
+                f"ack: --snooze {snooze_min} 分钟后的新槽已过期（有效结束 {effective_end.isoformat()}）"
+                "，无法保证至少再响一次",
                 file=sys.stderr,
             )
             return 3
@@ -3817,14 +3896,10 @@ def cmd_ack(args: argparse.Namespace) -> int:
     intent_day = str(state["planDate"])
     register_ack_intent(hit["id"], intent_day, now)
     state["rev"] = rev + 1
-    try:
-        atomic_write(STATE, state, expected_rev=rev)
-    except Conflict as e:
-        print(f"ack: 写入冲突（{e}）", file=sys.stderr)
-        return 2
+    # Conflict 冒泡给 cmd_ack 做有界重读重试；重试耗尽退 2 时意图保留，留给 due 核对（#83）。
+    atomic_write(STATE, state, expected_rev=rev)
 
-    # 账本已真正落地（确认完成 / snooze 成功平移）→ 意图落地，删掉记录；
-    # 冲突回 2 时意图保留，留给 due 核对告警（#83）。
+    # 账本已真正落地（确认完成 / snooze 成功平移）→ 意图落地，删掉记录。
     clear_ack_intent(hit["id"], intent_day)
 
     if snooze_min is not None:
@@ -3916,8 +3991,9 @@ def cmd_check(args: argparse.Namespace) -> int:
 
     rev = int(state["rev"])
     state["rev"] = rev + 1
-    # 全部打完 → 该窗口视为完成
-    if len(checked) == len(items) and not args.undo:
+    # 全部打完 → 该窗口视为完成；但只有进行态能转 acked，
+    # cancelled / missed / never_fired / skipped / delivered 等终态不能被 check 复活（#365）。
+    if len(checked) == len(items) and not args.undo and hit.get("state") in {"pending", "ringing"}:
         hit["state"] = "acked"
         hit["ackedAt"] = now.isoformat()
     elif (
@@ -5918,7 +5994,7 @@ def main(argv: list[str] | None = None) -> int:
     saw.add_argument(
         "--format",
         choices=["follow", "summary", "report", "report-fallback", "none"],
-        help="窗口类型；none = 清除已有类型",
+        help="窗口类型；none = CLI 清除哨兵，删除已有 format 键、不写入 routines.json（不在 schema 枚举中）",
     )
     saw.add_argument("--update", action="store_true", help="更新已有窗口（字段级合并）")
     saw.add_argument("--dry-run", action="store_true", help="只打印将要写入的窗口，不落盘")

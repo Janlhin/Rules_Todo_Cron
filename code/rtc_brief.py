@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
 import sqlite3
 import sys
+from collections.abc import Iterator
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
@@ -47,6 +49,21 @@ def _sanitize_untrusted(text: Any) -> str:
     """
     cleaned = _UNTRUSTED_CONTROL_RE.sub("", str(text if text is not None else ""))
     return _UNTRUSTED_WS_RE.sub(" ", cleaned).strip()
+
+
+@contextlib.contextmanager
+def _readonly_clock() -> Iterator[None]:
+    """只读命令统一关掉时钟台账落盘（ntp-cache.json / ntp-health.json）。
+
+    ``set_persist_cache(False)`` 是进程级开关：保存并恢复原值，保证同一进程内
+    先跑只读命令、再跑写命令时不会把写命令的时钟落盘能力一起关掉（#372）。
+    """
+    prev = bool(getattr(rtc_clock, "_PERSIST", True))
+    rtc_clock.set_persist_cache(False)
+    try:
+        yield
+    finally:
+        rtc_clock.set_persist_cache(prev)
 
 
 # ---------------------------------------------------------------- 历史日程查询
@@ -217,6 +234,12 @@ def _filter_snapshot_results(snap: dict[str, Any], query: str | None, kind: str 
 
 
 def cmd_schedule(args: argparse.Namespace) -> int:
+    """只读查询日程安排；时钟台账只留内存，绝不写 state。"""
+    with _readonly_clock():
+        return _cmd_schedule(args)
+
+
+def _cmd_schedule(args: argparse.Namespace) -> int:
     """查历史某天（或某月）的日程安排。
 
     读的是每日快照目录 state/schedule/，永久保留，不受 14 天截断影响。
@@ -286,7 +309,7 @@ def cmd_schedule(args: argparse.Namespace) -> int:
             print(f"schedule: 快照 {path.name} 损坏，改按配置推算", file=sys.stderr)
         # 没有快照：该日期还没到（或那天没跑 plan）。按配置推算。
         errs: list[str] = []
-        routine = core.load_routine()
+        routine = core.load_routine(read_only=True)
         try:
             s = preview_schedule(routine, args.date, errs)
         except core.Validation:
@@ -364,6 +387,12 @@ def cmd_schedule(args: argparse.Namespace) -> int:
 
 
 def cmd_history(args: argparse.Namespace) -> int:
+    """只读查询执行结果；时钟台账只留内存，绝不写 state。"""
+    with _readonly_clock():
+        return _cmd_history(args)
+
+
+def _cmd_history(args: argparse.Namespace) -> int:
     """查某天（或某月）每个提醒的实际结果。
 
     先读 `state/history.db`（唯一真相源）；库里没有这一天时才退回旧快照——
@@ -513,6 +542,12 @@ def cmd_history(args: argparse.Namespace) -> int:
 
 
 def cmd_events(args: argparse.Namespace) -> int:
+    """只读查看状态迁移轨迹；时钟台账只留内存，绝不写 state。"""
+    with _readonly_clock():
+        return _cmd_events(args)
+
+
+def _cmd_events(args: argparse.Namespace) -> int:
     """看某个窗口（或全部）的状态迁移轨迹。"""
     rows = history.events(args.window, args.since, args.until)
     if not rows:
@@ -530,6 +565,12 @@ def cmd_events(args: argparse.Namespace) -> int:
 
 
 def cmd_stats(args: argparse.Namespace) -> int:
+    """只读聚合执行结果；时钟台账只留内存，绝不写 state。"""
+    with _readonly_clock():
+        return _cmd_stats(args)
+
+
+def _cmd_stats(args: argparse.Namespace) -> int:
     """按窗口 / 日期 / 月份聚合执行结果。"""
     kind_err = _validate_kind(getattr(args, "kind", None))
     if kind_err:
@@ -745,6 +786,12 @@ def _recovery_line(state: dict[str, Any] | None, now: datetime) -> str:
 
 
 def now_context(args: argparse.Namespace) -> int:
+    """只读打印状态块；时钟台账只留内存，绝不写 state。"""
+    with _readonly_clock():
+        return _now_context(args)
+
+
+def _now_context(args: argparse.Namespace) -> int:
     """打印「每轮注入模型上下文」的权威状态块（只读，账本坏了也要答得出时间）。
 
     宿主约定：**每一轮** user 消息之前，把本函数的 stdout 作为 system 消息插在
@@ -887,10 +934,16 @@ def _zone_lines(routine: dict[str, Any], badge: str) -> None:
 
 
 def cmd_status(args: argparse.Namespace) -> int:
+    """只读查看状态；时钟台账只留内存，绝不写 state。"""
+    with _readonly_clock():
+        return _cmd_status(args)
+
+
+def _cmd_status(args: argparse.Namespace) -> int:
     if getattr(args, "context", False):
-        return now_context(args)
+        return _now_context(args)
     clock_info = _clock_info()
-    routine = core.load_routine()
+    routine = core.load_routine(read_only=True)
     state = core.load_state()
     rtc_now = rtc_now_warning()
     degraded = False
@@ -1063,6 +1116,11 @@ def _fmt_bytes(n: int) -> str:
 
 
 def _checkup_payload(now_override: str | None) -> tuple[dict[str, Any], list[str]]:
+    with _readonly_clock():
+        return _checkup_payload_inner(now_override)
+
+
+def _checkup_payload_inner(now_override: str | None) -> tuple[dict[str, Any], list[str]]:
     routine, _tz, now, warnings = core.effective_now(now_override)
     clock_info = _clock_info()
     badge = core.zone_badge(routine, now)
@@ -1151,6 +1209,12 @@ def _checkup_payload(now_override: str | None) -> tuple[dict[str, Any], list[str
 
 
 def cmd_checkup(args: argparse.Namespace) -> int:
+    """只读一屏全检查：时钟台账只留内存，绝不写 ntp-*.json。"""
+    with _readonly_clock():
+        return _cmd_checkup(args)
+
+
+def _cmd_checkup(args: argparse.Namespace) -> int:
     """只读一屏全检查：时间源 / 今日窗口 / 漏响 / 回执 / 备份 / 数据库健康。"""
     payload, warnings = _checkup_payload(getattr(args, "now", None))
     if getattr(args, "json", False):
@@ -1268,6 +1332,12 @@ def _next_pending(state: dict[str, Any] | None, now: datetime, tz: Any) -> dict[
 
 
 def cmd_now(args: argparse.Namespace) -> int:
+    """只读回答「现在几点」；时钟台账只留内存，不写 ntp-*.json。"""
+    with _readonly_clock():
+        return _cmd_now(args)
+
+
+def _cmd_now(args: argparse.Namespace) -> int:
     """回答「今天几号 / 现在几点 / 什么时区」——全系统唯一的权威时间源。
 
     为什么值得单列一条命令：模型自己没有可信的「今天」，就会去翻文件猜。
@@ -1566,7 +1636,13 @@ def sync_brief_block(routine: dict[str, Any], state: dict[str, Any] | None, now:
 
 
 def cmd_brief(args: argparse.Namespace) -> int:
-    routine = core.load_routine()
+    """只读行程简报；时钟台账只留内存，绝不写 state（--sync 显式写 AGENTS.md 除外）。"""
+    with _readonly_clock():
+        return _cmd_brief(args)
+
+
+def _cmd_brief(args: argparse.Namespace) -> int:
+    routine = core.load_routine(read_only=True)
     tz = core.resolve_tz(routine)
     now = core.parse_iso(args.now, tz) if args.now else core.now_for(routine)
     state = core.load_state()

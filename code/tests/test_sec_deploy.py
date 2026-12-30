@@ -3,7 +3,7 @@
 
 覆盖：
 - ``_write_text`` 不跟随预置符号链接、临时文件名不可预测、异常时清理临时文件；
-- ``install_skills`` 不跟随最终路径符号链接；
+- ``install_skills`` 拒绝写入最终路径符号链接；
 - 开机钩子模板按 PowerShell / schtasks / systemd 上下文转义路径中的引号；
 - systemd unit 含非 root ``User=``、``NoNewPrivileges``、``ProtectSystem``、``ReadWritePaths``
   与带引号的 ``ExecStart``，且拒绝 root 运行用户。
@@ -62,7 +62,7 @@ class TestWriteTextNoSymlink(unittest.TestCase):
 
     @unittest.skipUnless(CAN_SYMLINK, "当前平台/权限无法创建符号链接")
     def test_install_skills_does_not_follow_dst_symlink(self):
-        """M8：技能目标本身是符号链接时，只替换链接，不写穿到链接指向的文件。"""
+        """M8/#378：技能目标本身是符号链接时直接拒绝，绝不写穿到链接指向的文件。"""
         repo = self.base / "repo"
         src = repo / "skills" / "alarm-clock" / "SKILL.md"
         src.parent.mkdir(parents=True)
@@ -74,12 +74,14 @@ class TestWriteTextNoSymlink(unittest.TestCase):
         dst.parent.mkdir(parents=True)
         os.symlink(victim, dst)
 
-        with mock.patch.object(install, "substitute_skill", return_value="NEW SKILL"):
+        with (
+            mock.patch.object(install, "substitute_skill", return_value="NEW SKILL"),
+            self.assertRaises(install.InstallPathError),
+        ):
             install.install_skills(repo, skills_dir, self.base / "scripts", self.base / "ws", False)
 
         self.assertEqual(victim.read_text(encoding="utf-8"), "ORIGINAL")
-        self.assertFalse(dst.is_symlink())
-        self.assertEqual(dst.read_text(encoding="utf-8"), "NEW SKILL")
+        self.assertTrue(dst.is_symlink())
 
     def test_existing_fixed_tmp_file_is_preserved(self):
         """M8：即使目录里已存在旧的固定 <name>.tmp，也不会被覆盖或复用。"""

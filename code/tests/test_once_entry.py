@@ -82,6 +82,11 @@ class TestOnceEntry(_OnceCase):
         self.assertIn("已登记", out)
         self.assertIn(wid, out)
         self.assertIn("不会手动触发 due", out, "入口必须声明不跑 due")
+        self.assertIn(
+            "窗口 15:00–15:05，最迟约 15:07 前发出（rtc-due 每 5 分钟一次）",
+            out,
+            "#296/#297 H：成功输出必须如实给出投递时延口径，不承诺准点",
+        )
         self.assertNotIn("被 RTC 之外", err, "程序自己写完又盖章，不该报成手改")
 
         window = next(w for w in self.routine_windows() if w["id"] == wid)
