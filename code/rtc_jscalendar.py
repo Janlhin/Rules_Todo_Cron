@@ -116,6 +116,7 @@ _EXTENSION_RE = re.compile(r"^x-rtc:[A-Za-z0-9][A-Za-z0-9_-]*$")
 _RECURRENCE_FREQUENCIES = frozenset(
     {"yearly", "monthly", "weekly", "daily", "hourly", "minutely", "secondly"}
 )
+_BYDAY_RE = re.compile(r"^([+-]?[0-9]{1,2})?(MO|TU|WE|TH|FR|SA|SU)$")
 
 
 _ALERT_ACTIONS = frozenset({"display"})
@@ -367,6 +368,11 @@ def validate_event(obj: Mapping[str, Any]) -> None:
         stamp = obj.get(field)
         if stamp is not None and (not isinstance(stamp, str) or not _UTC_RE.match(stamp)):
             raise JSCalendarError(f"{field} 必须是 UTCDateTime（以 Z 结尾）：{stamp!r}")
+        if stamp is not None:
+            try:
+                datetime.fromisoformat(stamp[:-1])
+            except ValueError as exc:
+                raise JSCalendarError(f"{field} 不是合法 UTCDateTime：{stamp!r}") from exc
     rules = obj.get("recurrenceRules")
     if rules is not None:
         if not isinstance(rules, list):
@@ -374,6 +380,18 @@ def validate_event(obj: Mapping[str, Any]) -> None:
         for rule in rules:
             if not isinstance(rule, Mapping) or rule.get("frequency") not in _RECURRENCE_FREQUENCIES:
                 raise JSCalendarError(f"recurrenceRules 项缺少合法 frequency：{rule!r}")
+            by_day = rule.get("byDay")
+            if by_day is not None:
+                if not isinstance(by_day, list):
+                    raise JSCalendarError("recurrenceRules.byDay 必须是数组")
+                for item in by_day:
+                    if not isinstance(item, str) or not _BYDAY_RE.match(item):
+                        raise JSCalendarError(f"recurrenceRules.byDay 项非法：{item!r}")
+                    match = _BYDAY_RE.match(item)
+                    assert match is not None
+                    ordinal = int(match.group(1)) if match.group(1) else None
+                    if ordinal is not None and (ordinal == 0 or not -53 <= ordinal <= 53):
+                        raise JSCalendarError(f"recurrenceRules.byDay 序号越界：{item!r}")
     _check_alerts(obj.get("alerts"), "alerts")
     for name in ("alertOverrides", "recurrenceOverrides"):
         raw = obj.get(name)
