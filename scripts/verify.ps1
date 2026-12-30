@@ -94,6 +94,10 @@ try {
         Step '死代码（vulture）' {
             & $py -m vulture code install.py --min-confidence 60 --ignore-names row_factory --exclude code/tests
         }
+
+        Step '重复代码（pylint duplicate-code，< 3%）' {
+            & pwsh -NoLogo -NoProfile -File (Join-Path $PSScriptRoot 'check-duplication.ps1') -Python $py
+        }
     }
 
     if (-not $Fast) {

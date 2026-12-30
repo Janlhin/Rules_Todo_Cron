@@ -350,6 +350,14 @@ class TestEventCreateFromPhrase(_WorkspaceCase):
             ("每3天", "FREQ=DAILY;INTERVAL=3"),
             ("每2周", "FREQ=WEEKLY;INTERVAL=2"),
             ("每4个月", "FREQ=MONTHLY;INTERVAL=4"),
+            ("隔周锻炼", "FREQ=WEEKLY;INTERVAL=2"),
+            ("隔周周三下午三点", "FREQ=WEEKLY;INTERVAL=2;BYDAY=WE"),
+            ("每个工作日", "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR"),
+            (
+                "每月最后一个工作日",
+                "FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR,SA,SU;BYSETPOS=-1;X-RTC-CALENDAR=CN-WORKDAY",
+            ),
+            ("每年第3周的周三", "FREQ=YEARLY;BYDAY=WE;BYSETPOS=3"),
         ]
         for phrase, rrule in cases:
             with self.subTest(phrase=phrase):
@@ -382,6 +390,20 @@ class TestEventCreateFromPhrase(_WorkspaceCase):
                 self.assertIsNone(ev["rrule"])
                 self._assert_offset_window(ev)
 
+    def test_default_time_notice_confirm_and_override(self):
+        # 确认路径：缺时刻短语显式提示默认 09:00，并照此落账。
+        rc, out, err, uid = self.create_when("下周三", title="周会")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("未指定时刻，已按默认 09:00", out)
+        self.assertIn("改时刻", out)
+        self.assertEqual(events.get_event(self.load(), uid)["start"], "2026-12-02T09:00:00+08:00")
+
+        # 改时刻路径：短语写明时刻后不再提示，start 采用新时刻。
+        rc, out, err, uid = self.create_when("下周三下午3点", title="周会")
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("未指定时刻，已按默认 09:00", out)
+        self.assertEqual(events.get_event(self.load(), uid)["start"], "2026-12-02T15:00:00+08:00")
+
     def test_when_conflicts_with_structured_args_exit_3(self):
         cases = [
             ["--start", START_ISO],
@@ -404,7 +426,7 @@ class TestEventCreateFromPhrase(_WorkspaceCase):
                 self.assertEqual(self.load()["events"], [])
 
     def test_unsupported_phrases_exit_2_and_leave_ledger_empty(self):
-        phrases = ["每月最后一个工作日", "每年第3周的周三", "工作日", "节假日", "嘀嘀嗒嗒"]
+        phrases = ["每月最后一个周五", "工作日", "节假日", "嘀嘀嗒嗒"]
         for phrase in phrases:
             with self.subTest(phrase=phrase):
                 rc, _, err = self.cli("create", "--title", "x", "--when", phrase, "--now", CREATE_NOW)

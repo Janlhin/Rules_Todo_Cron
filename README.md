@@ -118,6 +118,34 @@ python code/rtc.py --workspace {{WORKSPACE_DIR}} create --title "看牙" --when 
 - **技能与代码**：`skills/` 下 5 份 `SKILL.md`（`alarm-clock` / `daily-routine` / `daily-task-manager` / `daily-task-prep` / `deletion-gate`）；`code/` 下 38 个 Python 模块，入口与职责见 [`code/README.md`](code/README.md)。
 - **治理与追溯**：[`DECISIONS.md`](DECISIONS.md)（决策日志）、[`TASKS.md`](TASKS.md)（任务队列与待裁决台账）、[`MANIFEST.md`](MANIFEST.md)（第三方登记）、[`CHANGELOG.md`](CHANGELOG.md)（变更与发布记录）。
 
+## 包路径 → 运行时工作区路径
+
+包是**源码**，运行时工作区是**部署产物**。技能里写的都是后者：
+
+| 包内 | 装到工作区后 | 说明 |
+|---|---|---|
+| —（由 `install.py` 生成） | `rules/routines.json` | 安装器用 `DEFAULT_ROUTINE` 写出的时刻表，唯一「何时响」真相源；`rules/routines.example.md` 是填写说明书 |
+| `rules/priority-map.md` | `rules/priority-map.md` | 直接复制 |
+| `rules/auto-resolver.md` | `rules/auto-resolver.md` | 直接复制 |
+| `rules/formats.md` | `rules/formats.md` | 直接复制 |
+| `templates/AGENTS.example.md` | `AGENTS.md` | 追加或替换入口文件 |
+| `templates/USER.example.md` | `USER.md` | 填自己的信息 |
+| `templates/TOOLS.example.md` | `TOOLS.md` | 填本机事实 |
+| `templates/SOUL.example.md` | `SOUL.md` | 管家的定位与说话方式（宿主支持人格文件时放置） |
+| `templates/HEARTBEAT.example.md` | `HEARTBEAT.md` | 心跳通道的说明位，正文故意留空 |
+| `templates/tasks.example.md` | `tasks.md` | 导出视图的初始模板；任务真相在 `state/rtc.db` 的 `tasks` 表（`state/tasks.db` 为兼容镜像），增删走 `rtc tasks` 命令 |
+| `contract/examples/alarms.example.json` | `{{STATE_DIR}}/alarms.json` | 运行时状态，不入库 |
+| — | `{{STATE_DIR}}/audit.jsonl` | 只追加审计流（事件溯源），运行时生成，不入库；追溯/回放用，不是真相源 |
+| — | `{{STATE_DIR}}/time-read.jsonl` | 时基回读留痕流，运行时生成，不入库 |
+| — | `{{STATE_DIR}}/delivery.log` | 投递回执流，运行时生成，不入库 |
+| `contract/examples/tasks.example.json` | 可选 | 逻辑结构的机器可读示例 |
+| `contract/examples/routines.example.json` | 可选 | 时刻表结构的机器可读示例，与契约 schema 对齐；部署读的是 `rules/routines.json` |
+| `code/rtc.py` | `{{CODE_DIR}}/rtc.py` | 提醒主链路：plan / due / ack / status / metrics / backup |
+| `skills/*/SKILL.md` | `skills/<name>/SKILL.md` | 由运行时加载 |
+| `platform/jobs.example.json` | 不部署 | 只作参数参考，按平台文档建任务 |
+
+---
+
 ---
 
 ## 验收与已知限制

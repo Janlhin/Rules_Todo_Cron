@@ -137,7 +137,7 @@ class TestInstallRun(unittest.TestCase):
             rc = install.run(args)
         self.assertEqual(rc, 0)
 
-        expected = sorted([p.name for p in (REPO / "code").glob("*.py")] + ["metrics.mjs"])
+        expected = sorted(p.name for p in (REPO / "code").glob("*.py"))
         landed = sorted(p.name for p in (base / "scripts").glob("*") if p.is_file())
         self.assertEqual(landed, expected, "code/ 下的每个模块都该进宿主的 scripts 目录")
 

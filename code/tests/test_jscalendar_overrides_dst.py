@@ -150,6 +150,9 @@ class PatchObjectRoundTripCase(OverridesDstTestBase):
             {"2026-03-08T02:30:00": {"status": "done"}},
             {"2026-03-08T02:30:00": {"duration": "PT"}},
             {"2026-03-08T02:30:00": {"start": 123}},
+            {"2026-03-09T02:30:00": {"start": "2026-03-09T03:30:00-04:00"}},
+            {"2026-03-09T02:30:00": {"start": "2026-03-09T03:30:00[America/New_York]"}},
+            {"2026-03-09T02:30:00": {"start": "2026-03-09T99:30:00"}},
             {"2026-03-08T02:30:00": {"alerts": [{"action": "email", "trigger": "-PT5M"}]}},
         )
         for overrides in bad_overrides:
@@ -241,6 +244,26 @@ class DstBoundaryOverrideCase(OverridesDstTestBase):
                 with self.assertRaises(jsc.JSCalendarError) as fmt_ctx:
                     jsc.format_rfc9557(ev)
                 self.assertEqual(fmt_ctx.exception.code, code)
+
+    def test_override_start_in_dst_gap_or_overlap_rejected_with_stable_codes(self):
+        """#325：PatchObject.start 与主事件同走 _resolve_wall，空档/重复不得绕过。"""
+        for wall, code in ((SPRING_GAP, jsc.E_GAP), (FALL_OVERLAP, jsc.E_OVERLAP)):
+            with self.subTest(wall=wall, code=code):
+                ev = _event(recurrenceOverrides={wall: {"start": wall}})
+                with self.assertRaises(jsc.JSCalendarError) as ctx:
+                    jsc.validate_event(ev)
+                self.assertEqual(ctx.exception.code, code)
+                with self.assertRaises(jsc.JSCalendarError) as conv_ctx:
+                    conv.to_ics([ev])
+                self.assertEqual(conv_ctx.exception.code, code)
+
+    def test_utc_form_override_start_is_accepted(self):
+        overrides = {"2026-03-09T02:30:00": {"start": "2026-03-09T03:30:00Z"}}
+        ev = _event(recurrenceOverrides=overrides)
+        jsc.validate_event(ev)
+        first, back, second = self._round_trip(ev)
+        self.assertEqual(back["recurrenceOverrides"], overrides)
+        self.assertEqual(first, second)
 
     def test_many_overrides_across_both_transitions_fold_without_loss(self):
         keys = [
