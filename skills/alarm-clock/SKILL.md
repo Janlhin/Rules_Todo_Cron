@@ -262,7 +262,7 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} remove-window --window 
 python {{CODE_DIR}}/rtc_once.py 15:00 "用户说的事" --workspace {{WORKSPACE_DIR}}
 ```
 
-- 退出码 `0` → 回一句 `加好了，15:00 提醒你。`
+- 退出码 `0` → 按 stdout 的窗口口径回复，**不要自己承诺准点**：例如 stdout 显示「窗口 15:00–15:05，最迟约 15:07 前发出（rtc-due 每 5 分钟一次）」时，回 `加好了，窗口 15:00–15:05，最迟约 15:07 前发出（rtc-due 每 5 分钟一次）。`
 - 非 `0` → 把 stderr 的原话告诉用户，并说「没加上」——**不许说「已设置」**。
 - 要指定别的日期：加 `--date YYYY-MM-DD`。
 
