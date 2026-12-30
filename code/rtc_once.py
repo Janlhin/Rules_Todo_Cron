@@ -90,21 +90,26 @@ def fail(msg: str) -> int:
 
 
 def _atomic_restore_bytes(path: Path, payload: bytes, expected_digest: str) -> None:
-    """按摘要 CAS + sidecar 锁原字节回滚，避免抹掉期间其他进程的提交。"""
-    with core._exclusive_file_lock(path):
-        if core.file_digest(path) != expected_digest:
-            raise core.Conflict(f"{path.name} 在回滚期间被并发修改，拒绝覆盖")
-        fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".rollback.tmp")
-        try:
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(payload)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp_name, path)
-        except BaseException:
-            if os.path.exists(tmp_name):
-                os.unlink(tmp_name)
-            raise
+    """按摘要 CAS + sidecar 锁原字节回滚；Windows 共享冲突统一转 Conflict。"""
+    try:
+        with core._exclusive_file_lock(path):
+            if core._wait_out_sharing(lambda: core.file_digest(path)) != expected_digest:
+                raise core.Conflict(f"{path.name} 在回滚期间被并发修改，拒绝覆盖")
+            fd, tmp_name = tempfile.mkstemp(
+                dir=str(path.parent), prefix=f".{path.name}.", suffix=".rollback.tmp"
+            )
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(payload)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                core._wait_out_sharing(lambda: os.replace(tmp_name, path))
+            except BaseException:
+                if os.path.exists(tmp_name):
+                    os.unlink(tmp_name)
+                raise
+    except OSError as exc:
+        raise core.Conflict(f"{path.name} 回滚失败（{exc}）") from exc
 
 
 def _fixed_offset(offset: str) -> timezone:
@@ -321,6 +326,9 @@ def main() -> int:
     except rtc_clock.ClockUnavailable as exc:
         print(f"rtc_once: 拒绝使用本机时间：外部 NTP 不可用（{exc}）", file=sys.stderr)
         return 3
+    except OSError as exc:
+        print(f"rtc_once: 磁盘/文件操作失败（{exc}）", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

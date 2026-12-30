@@ -501,10 +501,10 @@ def substitute_skill(template: str, code_dir: Path, workspace: Path) -> str:
     return _normalize_separators(template, list(values.values()))
 
 
-# 开机钩子模板里的带引号路径占位符：区分 PowerShell 单引号、schtasks 的 \" 内层引号、
-# systemd 双引号，以及占位符后接的 /subpath（M9）。
+# 开机钩子模板里的路径占位符：区分 PowerShell 单引号、schtasks 的 \" 内层引号、
+# systemd 双引号，以及占位符后接的 /subpath（M9）。单遍扫描，绝不重扫已插入的值。
 _BOOT_PLACEHOLDER_RE = re.compile(
-    r'(?P<quote>\\?["\'])(\{\{(?P<key>CODE_DIR|WORKSPACE_DIR|STATE_DIR|RULES_DIR)\}\})'
+    r'(?P<quote>\\?["\'])?(\{\{(?P<key>CODE_DIR|WORKSPACE_DIR|STATE_DIR|RULES_DIR)\}\})'
     r'(?P<tail>/[^"\'\r\n \t]*)?'
 )
 
@@ -522,10 +522,13 @@ def _escape_quoted_path(value: str, quote: str) -> str:
         if '"' in value or "%" in value:
             raise ValueError("schtasks 路径不能含双引号或 %（Windows 路径本身也不允许双引号）")
         return value
-    # systemd unit 双引号字符串：转义双引号；POSIX 路径中的反斜杠也需转义
+    # systemd unit 双引号字符串：% 是 specifier 展开，无法转义只能拒绝；
+    # $ 按 systemd 规则写成 $$ 表示字面 dollar；POSIX 路径中的反斜杠与双引号也需转义。
+    if "%" in value:
+        raise ValueError("systemd 路径不能含 %（systemd specifier 展开）")
     if os.sep == "/":
         value = value.replace("\\", "\\\\")
-    return value.replace('"', '\\"')
+    return value.replace('"', '\\"').replace("$", "$$")
 
 
 def _valid_systemd_user(value: str) -> bool:
@@ -569,15 +572,20 @@ def substitute_boot_hook(template: str, code_dir: Path, workspace: Path, run_use
         raise ValueError("无法确定 systemd 运行用户，请用 --boot-hook-user 指定非 root 用户")
 
     def _sub(match: re.Match[str]) -> str:
-        quote = match.group("quote")
+        quote = match.group("quote") or ""
         val = values["{{" + match.group("key") + "}}"]
         tail = match.group("tail") or ""
         if os.sep != "/":
             tail = tail.replace("/", os.sep)
         return quote + _escape_quoted_path(val + tail, quote)
 
+    # 单遍替换：已插入的路径值绝不再扫描展开，避免值里字面含 {{...}} 时二次代入（M9）。
     text = _BOOT_PLACEHOLDER_RE.sub(_sub, text)
-    return substitute_skill(text, code_dir, workspace)
+    inserted_values = " ".join(values.values())
+    leaked = set(remaining_placeholders(text)) - set(remaining_placeholders(inserted_values))
+    if leaked & set(values):
+        raise ValueError(f"开机钩子存在未替换的二次占位符：{sorted(leaked & set(values))}")
+    return _normalize_separators(text, list(values.values()))
 
 
 def remaining_placeholders(text: str) -> list[str]:
@@ -649,6 +657,14 @@ def _write_text(path: Path, text: str) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
+        # mkstemp 在 POSIX 下固定 0600；按当前 umask 放开，避免 root/不同用户
+        # 安装时生成的 hooks/skills 对 systemd 的非 root 运行用户不可读（H4）。
+        if os.name == "posix":
+            try:
+                umask = os.umask(0)
+            finally:
+                os.umask(umask)
+            os.chmod(tmp_name, 0o666 & ~umask)
         os.replace(tmp_name, path)
     except BaseException:
         with contextlib.suppress(OSError):

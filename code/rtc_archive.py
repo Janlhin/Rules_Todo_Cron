@@ -21,6 +21,7 @@ import time
 import zipfile
 from collections.abc import Iterator
 from datetime import date, datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -35,12 +36,15 @@ import rtc_core as core
 BACKUP_CFG = "rules/backup.json"
 
 # git.remotes 允许完整 URL；推送失败的报错里不能把 user:token@host 原样带回 stderr。
-_URL_SECRET_RE = re.compile(r"(https?://)([^/@\s:]+):([^/@\s]+)@")
+# 用户名可为空（`https://:<TOKEN>@host`），大小写不敏感；query 里的令牌参数也要抹掉。
+_URL_SECRET_RE = re.compile(r"(https?://)([^/@\s:]*):([^/@\s]+)@", re.IGNORECASE)
+_QUERY_SECRET_RE = re.compile(r"(?i)([?&](?:access_token|private_token|token|password)=)[^&\s\"'<>]+")
 
 
 def _redact_remote(text: str) -> str:
-    """抹掉 URL 内嵌的用户名密码/令牌，避免推送失败经 stderr/投递渠道泄露。"""
-    return _URL_SECRET_RE.sub(r"\1\2:***@", str(text or ""))
+    """抹掉 URL 内嵌的用户名密码/令牌与 query 令牌，避免 stderr/投递渠道泄露。"""
+    out = _URL_SECRET_RE.sub(r"\1\2:***@", str(text or ""))
+    return _QUERY_SECRET_RE.sub(r"\1***", out)
 
 
 BACKUP_MARK = "state/.backup-last.json"
@@ -390,9 +394,11 @@ def backup_now(targets: list[Path], keep: int, day: str) -> tuple[list[Path], li
             if dst.exists():
                 existing.append(dst)
                 continue
-            tmp = dst.with_name(dst.name + ".tmp")
+            tmp = ""
             try:
                 t.mkdir(parents=True, exist_ok=True)
+                fd, tmp = tempfile.mkstemp(dir=str(t), prefix=f".{dst.name}.", suffix=".tmp")
+                os.close(fd)
                 with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
                     for src, arc in members:
                         z.write(src, arc)
@@ -401,13 +407,13 @@ def backup_now(targets: list[Path], keep: int, day: str) -> tuple[list[Path], li
                         raise OSError(f"回读校验失败：{dst}")
                     if len(z.namelist()) != len(members):
                         raise OSError(f"条目数不符：{len(z.namelist())}/{len(members)}")
-                os.replace(tmp, dst)
+                core._wait_out_sharing(partial(os.replace, tmp, dst))
                 written.append(dst)
             except (OSError, ValueError) as e:
                 errors.append(f"{t} 写入失败：{e}")
                 try:
-                    if tmp.exists():
-                        tmp.unlink()
+                    if tmp and os.path.exists(tmp):
+                        os.unlink(tmp)
                 except OSError:
                     pass
                 continue

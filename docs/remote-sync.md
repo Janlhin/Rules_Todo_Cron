@@ -68,27 +68,52 @@ commit。
 | `branch` | 否 | `main` | 推到 `refs/heads/<branch>` |
 | `path` | 否 | `archive` | 仓库内子目录；`..`、绝对路径、盘符会被拒绝并回落到 `archive` |
 | `enabled` | 否 | `true` | `false` 时只记账不推送 |
-| `token_env` | 否 | 见下表 | **环境变量名**，不是 token 本身 |
+| `token_env` | 否 | 见下表 | **环境变量名**，不是 token 本身；自定义值须经可信环境变量批准（见下） |
 
 顶层可选 `remote_mirror_root`：本地镜像仓库根目录，默认 `<工作区>/state/remote-mirror`。
 镜像只是暂存，删掉不影响档案，下次同步会重建。
 
-## 凭证：只从环境变量读
+## 凭证与 host：只信环境变量
 
-| provider | 默认环境变量 | 固定 HTTPS 用户名 | host |
+| provider | 默认环境变量 | 固定 HTTPS 用户名 | 默认允许 host |
 |---|---|---|---|
 | `github` | `GITHUB_TOKEN` | `x-access-token` | `github.com` |
-| `gitlab` | `GITLAB_TOKEN` | `oauth2` | `gitlab.com`（自建 host 从 `repo` URL 解析） |
+| `gitlab` | `GITLAB_TOKEN` | `oauth2` | `gitlab.com` |
 | `huggingface` | `HF_TOKEN` | `user` | `huggingface.co` |
+
+**host 白名单（fail-closed）**：默认只放行上表三家官方 host。自建 GitLab 等自托管
+场景**不能**靠 `rules/backup.json` 里写 `selfHosted` / `allowedHosts` / `allowed_hosts`
+或顶层 `selfHostedHosts` / `self_hosted_hosts` 授权——这些字段与攻击者可编辑的文件
+同信任级，出现时一律告警并忽略（告警不回显配置值），repo host 不在允许范围就整条跳过。
+自托管 host 必须由宿主可信环境变量 `RTC_REMOTE_ALLOWED_HOSTS` 显式授权：
+
+```powershell
+$env:RTC_REMOTE_ALLOWED_HOSTS = "gitlab.internal.example,git.example.com:8443"
+```
+
+逗号分隔，逐项按合法主机名（可带端口，不含 scheme / userinfo / 路径 / 空白）校验；
+非法项忽略并给出不回显值的告警。`push_url()` / `display_url()` 无条件强制 host 白名单，
+配置里的 `allowed_hosts` 只能收窄、不能放宽它。
 
 token 获取（都只给**单个私有仓库**的最小写权限，随时可撤销）：
 
 - **GitHub**：Settings → Developer settings → Personal access tokens → Fine-grained tokens，
   只选目标私有库，勾 `Contents: Read and write`。放进 `GITHUB_TOKEN`。
 - **GitLab**：项目 → Settings → Access Tokens，勾 `write_repository`（或 `read_repository`
-  + `write_repository`）。放进 `GITLAB_TOKEN`。自建 GitLab 把 `repo` 写成完整 URL 即可。
+  + `write_repository`）。放进 `GITLAB_TOKEN`。自建 GitLab 除了把 `repo` 写成完整 URL，
+  还必须由 `RTC_REMOTE_ALLOWED_HOSTS` 授权其 host。
 - **HuggingFace**：Settings → Access Tokens → New token，勾 `write`，并保证该账号对目标
   私有 repo 有写权限。放进 `HF_TOKEN`。
+
+**`token_env` 白名单**：默认使用对应 provider 的环境变量（`GITHUB_TOKEN` / `GITLAB_TOKEN` /
+`HF_TOKEN`）。自定义 env 名必须同时满足：经可信环境变量 `RTC_REMOTE_TOKEN_ENV`（逗号分隔）显式批准、
+符合环境变量名格式，且不属于任何 provider 的保留凭据名（`GITHUB_TOKEN` / `GITLAB_TOKEN` /
+`HF_TOKEN` 及 `GITHUB_*` / `GITLAB_*` / `HF_*` / `AWS_*` / `AZURE_*` / `GCP_*` 等跨 provider
+一律禁止）。不合规时回落该 provider 的默认 env 并告警，绝不会读取保留凭据外发：
+
+```powershell
+$env:RTC_REMOTE_TOKEN_ENV = "MY_RTC_GITHUB_PAT"
+```
 
 Windows 临时设置（只在当前 shell 生效）：
 
@@ -110,6 +135,10 @@ $env:HF_TOKEN = "hf_..."
   token 也会作为子进程参数短暂可见。
 - 本模块输出与状态文件里的 git 输出、stderr、错误都经过脱敏（原文与 URL 编码形式都替换成
   `***`）；这不覆盖外部进程、系统日志或上述继承机制。
+- `repo` 若误把凭据写进 URL（`https://u:TOKEN@host/...`、`https://:TOKEN@host/...`、
+  `ssh://`、`git://` 或 `?token=...` / `access_token=` / `private_token=` / `password=`），
+  `_mirror_dir()` 只用脱敏后的标签拼目录名（摘要用 `sha256(repo)`），`--dry-run` 的镜像路径
+  与 URL 输出同样脱敏，不会把 token 明文落盘或打印。
 - token 经命令行参数传给 git，进程列表里可能短暂可见。更严的环境可以不在本层配该 provider，
   改用 `gitarchive` 的 SSH key 路径。
 
@@ -216,5 +245,5 @@ git clone https://<你>:<token>@github.com/<你>/rtc-private.git C:\Temp\rtc-res
 - 不支持 SSH 直连（本层只走 HTTPS + token）；需要 SSH 请用 `gitarchive` 配 SSH 远端。
 - 远端已有分叉时 push 会被拒，代码**不会强推**；按报错手动处理后再跑。
 - 只推当前 `branch`，不删远端的旧日期目录；清理旧副本由仓库侧自行决定。
-- 每家独立镜像目录（`<remote_mirror_root>/<provider>-<repo>-<短摘要>`），不碰 `gitarchive`
-  的 `~/RTC-archive`。
+- 每家独立镜像目录（`<remote_mirror_root>/<provider>-<脱敏 repo 标签>-<sha256 短摘要>`），
+  不碰 `gitarchive` 的 `~/RTC-archive`。

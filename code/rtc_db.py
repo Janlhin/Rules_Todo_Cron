@@ -1174,7 +1174,11 @@ def schedule_dates(workspace: Path, month: str | None = None) -> list[str]:
 
 
 def schedule_snapshot_exists(workspace: Path, day_iso: str) -> bool:
-    day = _valid_day(day_iso)
+    """只读存在性判断：非法日期视为「不存在」，不把 ValueError 冒泡给回填主链路。"""
+    try:
+        day = _valid_day(day_iso)
+    except (ValueError, TypeError):
+        return False
     path = _snapshot_file(workspace, day)
     con = connect(workspace)
     try:

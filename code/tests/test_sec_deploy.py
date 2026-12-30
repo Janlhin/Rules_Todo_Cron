@@ -66,7 +66,7 @@ class TestWriteTextNoSymlink(unittest.TestCase):
         victim = self.base / "victim-skill.md"
         victim.write_text("ORIGINAL", encoding="utf-8")
         skills_dir = self.base / "skills"
-        dst = skills_dir / "alarm-clock" / "SKILL.md"
+        dst = skills_dir / "rtc" / "alarm-clock" / "SKILL.md"
         dst.parent.mkdir(parents=True)
         os.symlink(victim, dst)
 
@@ -162,8 +162,8 @@ class TestBootHookEscaping(unittest.TestCase):
         self.assertIn("NoNewPrivileges=true", tpl)
         self.assertIn("ProtectSystem=strict", tpl)
         self.assertIn('ReadWritePaths="{{WORKSPACE_DIR}}"', tpl)
-        self.assertIn('ExecStart=/usr/bin/python3 "{{CODE_DIR}}/rtc.py"', tpl)
-        self.assertIn('ExecStart=/usr/bin/python3 "{{CODE_DIR}}/rtc_wake.py"', tpl)
+        self.assertIn('ExecStart=python3 "{{CODE_DIR}}/rtc.py"', tpl)
+        self.assertIn('ExecStart=python3 "{{CODE_DIR}}/rtc_wake.py"', tpl)
 
     def test_install_boot_hook_refuses_root_user(self):
         """H4：显式 root 运行用户时拒绝生成 systemd unit，避免提权。"""

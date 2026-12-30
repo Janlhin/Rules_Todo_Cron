@@ -59,6 +59,8 @@ class IcsConflict(Exception):
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u2028\u2029]")
 # RRULE 不是 TEXT 属性，不能转义 ';' / ','；只接受白名单字符并交给 rtc_rrule 做语法校验。
 _RRULE_CHARS_RE = re.compile(r"^[A-Za-z0-9=;,:+\- \t]+$")
+# 外部 .ics 的 unknown 行只允许回灌安全 X-* 扩展属性，属性名限定 [A-Za-z0-9-]+。
+_UNKNOWN_EXT_RE = re.compile(r"X-[A-Za-z0-9-]+", re.IGNORECASE)
 
 
 def _clean_prop_value(value: Any) -> str:
@@ -676,7 +678,11 @@ def event_to_vevent(event: dict[str, Any]) -> list[str]:
     for raw in event.get("unknown") or []:
         line = _clean_prop_value(raw)
         # 原始行含换行就已经是多条属性，不能拆开回灌（会拼出伪造 VEVENT）。
-        if "\r" in str(raw) or "\n" in str(raw) or not line:
+        if "\r" in str(raw) or "\n" in str(raw) or not line or ":" not in line:
+            continue
+        # 仅带回安全 X-* 扩展属性；BEGIN/END/RRULE/UID/DTSTART/ACTION/TRIGGER/
+        # DESCRIPTION/URL/ATTACH 等结构与敏感属性一律丢弃（防止外部 .ics 结构行注入）。
+        if not _UNKNOWN_EXT_RE.fullmatch(_split_property(line)[0]):
             continue
         lines.append(line)
 

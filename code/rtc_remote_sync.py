@@ -5,6 +5,8 @@
 
 * 凭证只从环境变量读，绝不写进 ``rules/backup.json``，也不写进任何状态文件；
   配置里若出现 ``token`` 字段会被忽略并告警（值不回显）。
+* 额外 host / 自定义 token_env 只能由可信环境变量 ``RTC_REMOTE_ALLOWED_HOSTS`` /
+  ``RTC_REMOTE_TOKEN_ENV`` 授权；``rules/backup.json`` 内的自授权字段一律告警并忽略。
 * 只用标准库 + git CLI（复用 ``rtc_archive._git``），不引第三方依赖。
 * 每个远端一套独立镜像目录、独立 commit、独立记账；一家失败不影响别家，
   也不会让本地 zip 备份失败。
@@ -51,12 +53,18 @@ PROVIDERS: dict[str, dict[str, str]] = {
 _ENV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # 合法 host：主机名（可带端口），不含 scheme / userinfo / 路径 / 空白。
 _HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::\d{1,5})?$")
-# 常见平台/云凭据变量名：不得被 remote-sync 当作自定义 token_env 读取并外发。
+# 各平台/云服务的保留凭据变量名：跨 provider 一律不得作为自定义 token_env 外发。
 _FORBIDDEN_ENV_RE = re.compile(
-    r"^(?:AWS_|AZURE_|GCP_|GOOGLE_|OPENAI_|ANTHROPIC_|SSH_|PRIVATE_|SECRET|PASSWORD|"
+    r"^(?:GITHUB_TOKEN|GITLAB_TOKEN|HF_TOKEN|GITHUB_|GITLAB_|HF_|"
+    r"AWS_|AZURE_|GCP_|GOOGLE_|OPENAI_|ANTHROPIC_|SSH_|PRIVATE_|SECRET|PASSWORD|"
     r"CREDENTIAL|DATABASE_|DB_|MYSQL_|POSTGRES_)",
     re.IGNORECASE,
 )
+# 可信策略来源：只有宿主环境变量能扩展 host / token_env 白名单；backup.json 永不可自授权。
+_TRUSTED_HOST_ENV = "RTC_REMOTE_ALLOWED_HOSTS"
+_TRUSTED_TOKEN_ENV = "RTC_REMOTE_TOKEN_ENV"
+_UNTRUSTED_ITEM_HOST_KEYS = ("selfHosted", "self_hosted", "allowedHosts", "allowed_hosts")
+_UNTRUSTED_TOP_HOST_KEYS = ("selfHostedHosts", "self_hosted_hosts")
 _TRUE = {"true", "1", "yes", "on"}
 
 
@@ -85,9 +93,15 @@ def redact(text: str, secrets: list[str]) -> str:
     return out
 
 
+_USERINFO_RE = re.compile(r"((?:https?|ssh|git)://)[^/@\s]*@", re.IGNORECASE)
+_QUERY_SECRET_RE = re.compile(r"([?&](?:token|access_token|private_token|password)=)[^&#\s]*", re.IGNORECASE)
+
+
 def _safe_repo_label(repo: str) -> str:
-    """配置里误写进 URL 的 user:pass@ 不得在错误行 / 状态文件里回显。"""
-    return re.sub(r"(https?://)[^/@\s]+@", r"\1***@", str(repo or ""))
+    """配置里误写进 URL 的 user:pass@ / 查询凭据不得在日志 / 目录名 / 状态文件里回显。"""
+    text = str(repo or "")
+    text = _USERINFO_RE.sub(r"\1***@", text)
+    return _QUERY_SECRET_RE.sub(r"\1***", text)
 
 
 def _as_bool(value: Any, default: bool = True) -> bool:
@@ -133,45 +147,63 @@ def _repo_parts(repo: str, provider: str) -> tuple[str, str]:
     return (host or default_host), path
 
 
-def _accepted_hosts(item: dict[str, Any], data: dict[str, Any], provider: str) -> set[str]:
-    """允许推送的 host 集合：默认仅各家官方 host。
+def _trusted_allowed_hosts(provider: str) -> tuple[set[str], bool]:
+    """返回 (允许 host 集合, RTC_REMOTE_ALLOWED_HOSTS 是否含非法项)。
 
-    自建 GitLab 等场景必须显式 ``selfHosted: true`` 且给出 host 白名单
-    （``allowedHosts`` / ``allowed_hosts``，或顶层 ``selfHostedHosts`` /
-    ``self_hosted_hosts``）；没有白名单就不放行任何额外 host。
+    唯一可信的额外 host 来源是宿主环境变量 ``RTC_REMOTE_ALLOWED_HOSTS``（逗号分隔，
+    逐项按 ``_HOST_RE`` 校验）；非法项直接忽略且绝不回显其值。
     """
     allowed = {PROVIDERS[provider]["host"].lower()}
-    self_hosted = _as_bool(item.get("selfHosted", item.get("self_hosted")), False)
-    if not self_hosted:
-        return allowed
-    raw_hosts: list[Any] = []
-    for source in (
-        item.get("allowedHosts"),
-        item.get("allowed_hosts"),
-        data.get("selfHostedHosts"),
-        data.get("self_hosted_hosts"),
-    ):
-        if isinstance(source, list):
-            raw_hosts.extend(source)
-        elif isinstance(source, str) and source.strip():
-            raw_hosts.append(source)
-    for entry in raw_hosts:
-        host = str(entry or "").strip().lower()
-        if host and _HOST_RE.fullmatch(host):
+    invalid = False
+    for raw in os.environ.get(_TRUSTED_HOST_ENV, "").split(","):
+        host = raw.strip().lower()
+        if not host:
+            continue
+        if _HOST_RE.fullmatch(host):
             allowed.add(host)
-    return allowed
+        else:
+            invalid = True
+    return allowed, invalid
+
+
+def _accepted_hosts(item: dict[str, Any], data: dict[str, Any], provider: str) -> set[str]:
+    """允许推送的 host 集合：默认仅各家官方 host + 可信环境变量授权的自建 host。
+
+    ``item`` / ``data`` 仅保留签名兼容，**绝不作为授权依据**：
+    ``rules/backup.json`` 与攻击者可编辑的文件同信任级，里面的 ``selfHosted`` /
+    ``allowedHosts`` / ``allowed_hosts`` / ``selfHostedHosts`` /
+    ``self_hosted_hosts`` 一律告警并忽略（fail-closed）。
+    """
+    return _trusted_allowed_hosts(provider)[0]
+
+
+def _approved_token_envs() -> set[str]:
+    """可信环境变量 ``RTC_REMOTE_TOKEN_ENV`` 显式批准的环境变量名集合。"""
+    raw = os.environ.get(_TRUSTED_TOKEN_ENV, "")
+    return {name.strip() for name in raw.split(",") if _ENV_RE.fullmatch(name.strip())}
+
+
+def _untrusted_host_keys(item: dict[str, Any], data: dict[str, Any]) -> tuple[bool, bool]:
+    """检测配置文件里是否出现不可信的自授权字段，返回 (item 命中, 顶层命中)。"""
+    in_item = any(k in item for k in _UNTRUSTED_ITEM_HOST_KEYS)
+    in_top = isinstance(data, dict) and any(k in data for k in _UNTRUSTED_TOP_HOST_KEYS)
+    return in_item, in_top
 
 
 def _checked_repo_parts(cfg: dict[str, Any], *, enforce_allowlist: bool) -> tuple[str, str]:
     """归一化 repo 并校验 host；不匹配允许范围时拒绝构造推送 URL。"""
-    spec = PROVIDERS[cfg["provider"]]
     host, path = _repo_parts(cfg["repo"], cfg["provider"])
     if not _HOST_RE.fullmatch(host) or not path:
         raise ValueError("repo host 或仓库路径非法")
     if enforce_allowlist:
-        allowed = cfg.get("allowed_hosts") or [spec["host"]]
-        if host.lower() not in {str(h).lower() for h in allowed}:
-            raise ValueError(f"repo host 与允许范围不符，仅允许 {', '.join(sorted(set(allowed)))}")
+        # 白名单只从可信来源取（默认 host + RTC_REMOTE_ALLOWED_HOSTS）；
+        # cfg["allowed_hosts"] 只能收窄、绝不能放宽。
+        allowed = _trusted_allowed_hosts(cfg["provider"])[0]
+        cfg_allowed = cfg.get("allowed_hosts")
+        if cfg_allowed is not None:
+            allowed &= {str(h).lower() for h in cfg_allowed}
+        if host.lower() not in allowed:
+            raise ValueError(f"repo host 与允许范围不符，仅允许 {', '.join(sorted(allowed))}")
     return host, path
 
 
@@ -184,9 +216,9 @@ def push_url(cfg: dict[str, Any], token: str) -> str:
     """
     spec = PROVIDERS[cfg["provider"]]
     env_name = str(cfg.get("token_env") or spec["env"]).strip()
-    if env_name != spec["env"] and _FORBIDDEN_ENV_RE.match(env_name):
+    if env_name != spec["env"] and (not _ENV_RE.fullmatch(env_name) or _FORBIDDEN_ENV_RE.match(env_name)):
         raise ValueError("token_env 不在允许范围")
-    host, path = _checked_repo_parts(cfg, enforce_allowlist="allowed_hosts" in cfg)
+    host, path = _checked_repo_parts(cfg, enforce_allowlist=True)
     user = quote(spec["user"], safe="")
     return f"https://{user}:{quote(token, safe='')}@{host}/{path}.git"
 
@@ -194,7 +226,7 @@ def push_url(cfg: dict[str, Any], token: str) -> str:
 def display_url(cfg: dict[str, Any]) -> str:
     """给人看的 URL：凭证位置永远是 ***。"""
     spec = PROVIDERS[cfg["provider"]]
-    host, path = _checked_repo_parts(cfg, enforce_allowlist="allowed_hosts" in cfg)
+    host, path = _checked_repo_parts(cfg, enforce_allowlist=True)
     return f"https://{spec['user']}:***@{host}/{path}.git"
 
 
@@ -234,6 +266,15 @@ def remote_configs() -> tuple[list[dict[str, Any]], list[str]]:
 
     out: list[dict[str, Any]] = []
     warnings: list[str] = []
+    if _trusted_allowed_hosts(next(iter(PROVIDERS)))[1]:
+        warnings.append(f"{_TRUSTED_HOST_ENV} 含非法 host，已忽略该项（值不回显）")
+    _, top_untrusted = _untrusted_host_keys({}, data)
+    if top_untrusted:
+        warnings.append(
+            f"顶层 selfHostedHosts/self_hosted_hosts 配置不可信，已忽略；"
+            f"自建 host 只能由 {_TRUSTED_HOST_ENV} 授权"
+        )
+    approved_envs = _approved_token_envs()
     for i, item in enumerate(raw):
         if not isinstance(item, dict):
             warnings.append(f"远端 #{i + 1} 不是对象，已忽略")
@@ -245,23 +286,33 @@ def remote_configs() -> tuple[list[dict[str, Any]], list[str]]:
             continue
         if "token" in item:
             warnings.append(f"远端 #{i + 1} 配置里写了 token 字段，已忽略：凭证只能放环境变量")
+        item_untrusted, _ = _untrusted_host_keys(item, data)
+        if item_untrusted:
+            warnings.append(
+                f"远端 #{i + 1} 的 selfHosted/allowedHosts 等配置不可信，已忽略；"
+                f"自建 host 只能由 {_TRUSTED_HOST_ENV} 授权"
+            )
 
         allowed_hosts = _accepted_hosts(item, data, provider)
         host, _ = _repo_parts(repo, provider)
         if not _HOST_RE.fullmatch(host) or host.lower() not in allowed_hosts:
             warnings.append(
-                f"远端 #{i + 1} 的 repo host 不在允许范围，已忽略（自建 host 需显式 selfHosted + 白名单）"
+                f"远端 #{i + 1} 的 repo host 不在允许范围，已忽略"
+                f"（自建 host 需由可信环境变量 {_TRUSTED_HOST_ENV} 授权）"
             )
             continue
 
         default_env = PROVIDERS[provider]["env"]
-        default_host = PROVIDERS[provider]["host"].lower()
         env_name = str(item.get("token_env") or default_env).strip()
-        self_hosted = allowed_hosts != {default_host}
         if env_name != default_env and (
-            not _ENV_RE.fullmatch(env_name) or _FORBIDDEN_ENV_RE.match(env_name) or self_hosted
+            not _ENV_RE.fullmatch(env_name)
+            or _FORBIDDEN_ENV_RE.match(env_name)
+            or env_name not in approved_envs
         ):
-            warnings.append(f"远端 #{i + 1} 的 token_env 不在允许范围，改用 {default_env}")
+            warnings.append(
+                f"远端 #{i + 1} 的 token_env 不在允许范围，改用 {default_env}"
+                f"（自定义 env 需由 {_TRUSTED_TOKEN_ENV} 显式批准）"
+            )
             env_name = default_env
 
         branch = str(item.get("branch") or DEFAULT_BRANCH).strip() or DEFAULT_BRANCH
@@ -326,9 +377,14 @@ def write_state(state: dict[str, Any]) -> None:
 
 
 def _mirror_dir(cfg: dict[str, Any], root: Path) -> Path:
-    """每个远端一套镜像：用 repo 的短摘要做后缀，避免 a/b 与 a_b 撞目录名。"""
-    digest = hashlib.sha1(cfg["repo"].encode("utf-8")).hexdigest()[:8]
-    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", cfg["repo"]).strip("_") or "repo"
+    """每个远端一套镜像：短名只用脱敏后的 repo 标签，摘要基于 sha256(repo)。
+
+    绝不能把原始 ``cfg["repo"]`` 拼进目录名：URL userinfo / 查询串里的 token 会
+    因此明文落盘并被 ``--dry-run`` 打印。
+    """
+    label = _safe_repo_label(cfg["repo"])
+    digest = hashlib.sha256(str(cfg["repo"]).encode("utf-8")).hexdigest()[:12]
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", label).strip("_") or "repo"
     return root / f"{cfg['provider']}-{safe[:40]}-{digest}"
 
 
@@ -464,7 +520,7 @@ def sync_all(now: datetime | None = None, provider: str | None = None) -> list[s
                 rec.update(
                     key=cfg["key"],
                     provider=cfg["provider"],
-                    repo=cfg["repo"],
+                    repo=_safe_repo_label(cfg["repo"]),
                     branch=cfg["branch"],
                     path=cfg["path"],
                     status="disabled" if not cfg["enabled"] else rec.get("status", "skipped"),
@@ -513,7 +569,8 @@ def dry_run_plan(provider: str | None = None) -> list[str]:
             f"(branch={cfg['branch']}, path={cfg['path']}, token_env={cfg['token_env']}={present})"
         )
         lines.append(
-            f"remote-sync: [dry-run]   镜像 {mirror / cfg['path'] / day}，归档 {members_count} 个文件"
+            f"remote-sync: [dry-run]   镜像 {_safe_repo_label(str(mirror / cfg['path'] / day))}，"
+            f"归档 {members_count} 个文件"
         )
     lines.append("remote-sync: [dry-run] 不会 commit / push，也不会写状态文件")
     return lines

@@ -140,6 +140,7 @@ class H2RemoteSyncCase(WsCase):
             )
 
     def test_explicit_self_hosted_allowlist_still_works(self) -> None:
+        """自建 host 只能由可信环境变量授权；backup.json 内的自授权字段必须告警并忽略。"""
         self.write_backup_cfg(
             {
                 "targets": [],
@@ -154,13 +155,19 @@ class H2RemoteSyncCase(WsCase):
             }
         )
         configs, warnings = rs.remote_configs()
-        self.assertEqual(warnings, [])
+        self.assertEqual(configs, [], "backup.json 内的 selfHosted/allowedHosts 不得自授权")
+        self.assertTrue(any("selfHosted" in w for w in warnings))
+        self.assertTrue(any("host" in w for w in warnings))
+
+        with mock.patch.dict(os.environ, {"RTC_REMOTE_ALLOWED_HOSTS": "gitlab.internal.example"}):
+            configs, _ = rs.remote_configs()
         self.assertEqual(len(configs), 1)
         self.assertEqual(configs[0]["token_env"], "GITLAB_TOKEN")
-        self.assertIn("oauth2:***@gitlab.internal.example/group/repo.git", rs.display_url(configs[0]))
-        self.assertTrue(
-            rs.push_url(configs[0], "tok").startswith("https://oauth2:tok@gitlab.internal.example/")
-        )
+        with mock.patch.dict(os.environ, {"RTC_REMOTE_ALLOWED_HOSTS": "gitlab.internal.example"}):
+            self.assertIn("oauth2:***@gitlab.internal.example/group/repo.git", rs.display_url(configs[0]))
+            self.assertTrue(
+                rs.push_url(configs[0], "tok").startswith("https://oauth2:tok@gitlab.internal.example/")
+            )
 
 
 class H3IcsInjectionCase(WsCase):
@@ -302,8 +309,8 @@ class M4DateTraversalCase(WsCase):
                 self.assertEqual(rc, 4)
                 self.assertNotIn("SECRET_CANARY_349", out)
                 self.assertNotIn("SECRET_RESULT_349", out)
-        with self.assertRaises(ValueError):
-            state_db.schedule_snapshot_exists(self.ws, self.traversal)
+        # 快照存在性判断对非法日期按「不存在」安全兜底，绝不抛栈/越界读取。
+        self.assertFalse(state_db.schedule_snapshot_exists(self.ws, self.traversal))
 
 
 class L7ControlCharCase(WsCase):

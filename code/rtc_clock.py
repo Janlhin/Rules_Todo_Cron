@@ -39,6 +39,7 @@ import socket
 import statistics
 import struct
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -613,6 +614,22 @@ def _read_health() -> dict[str, Any]:
     return health
 
 
+def _atomic_write_bytes(path: Path, payload: bytes) -> None:
+    """原子写字节：随机 O_EXCL 临时名 + os.replace，不跟随预置 .tmp 符号链接/硬链接（F-008）。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.stem}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
 def _write_health(health: dict[str, Any]) -> None:
     """把本轮健康计数留痕；落盘关掉时只进内存（#226 F2）。"""
     global _HEALTH
@@ -621,10 +638,7 @@ def _write_health(health: dict[str, Any]) -> None:
         return
     try:
         path = _health_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(health, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, path)
+        _atomic_write_bytes(path, json.dumps(health, ensure_ascii=False, indent=2).encode("utf-8"))
     except OSError:
         # 健康台账写不进去不能反过来让时钟不可用；下一轮还有机会重写。
         return
@@ -888,10 +902,7 @@ def _write_cache(result: dict[str, Any]) -> None:
         return
     try:
         path = _cache_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, path)
+        _atomic_write_bytes(path, json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"))
     except OSError:
         # 内存里已经有本轮锚点，进程内读数不受影响；磁盘缓存下一轮再写。
         return

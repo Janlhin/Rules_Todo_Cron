@@ -669,6 +669,22 @@ def atomic_write(
     return new_digest
 
 
+def atomic_write_bytes(path: Path, payload: bytes) -> None:
+    """原子写原始字节：随机 O_EXCL 临时名 + os.replace，不跟随预置 .tmp 符号链接/硬链接（F-008）。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.stem}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        _wait_out_sharing(lambda: os.replace(tmp, path))
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
 _ROUTINE_KEYS = ("version", "alarmWindows", "dateTypes")
 
 # 窗口确认策略：
@@ -2256,8 +2272,12 @@ def pause_summary(p: dict[str, Any]) -> str:
     畸形的暂停起点/终点（如 from=0001-01-01、until=9999-12-31）只统计最近
     MAX_PAUSE_SUMMARY_DAYS 天，避免逐日读快照拖垮 plan/due。
     """
-    f, t = _pause_range(p)
-    f = max(f, t - timedelta(days=MAX_PAUSE_SUMMARY_DAYS))
+    try:
+        f, t = _pause_range(p)
+    except (ValueError, TypeError):
+        return ""
+    floor = date.min + timedelta(days=MAX_PAUSE_SUMMARY_DAYS)
+    f = max(f, max(t, floor) - timedelta(days=MAX_PAUSE_SUMMARY_DAYS))
     days = (t - f).days
     skipped = 0
     d = f
@@ -2269,7 +2289,8 @@ def pause_summary(p: dict[str, Any]) -> str:
         except (OSError, ValueError, UnicodeDecodeError):
             pass
         d += timedelta(days=1)
-    return f"{f:%m-%d} ~ {t - timedelta(days=1):%m-%d} 暂停了 {days} 天，跳过 {skipped} 次提醒"
+    end_shown = max(t, date.min + timedelta(days=1)) - timedelta(days=1)
+    return f"{f:%m-%d} ~ {end_shown:%m-%d} 暂停了 {days} 天，跳过 {skipped} 次提醒"
 
 
 def cmd_pause(args: argparse.Namespace) -> int:
@@ -3785,7 +3806,8 @@ def cmd_ack(args: argparse.Namespace) -> int:
     else:
         hit["state"] = "acked"
     hit["ackedAt"] = now.isoformat()
-    hit["ackText"] = args.text or ""
+    # heredoc / PowerShell here-string 会带来尾随换行与 CRLF：归一化后再入账（#374）
+    hit["ackText"] = str(args.text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
     if args.source:
         hit["ackSource"] = args.source
     if args.event_id:
