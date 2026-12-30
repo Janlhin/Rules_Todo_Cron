@@ -34,6 +34,14 @@ import rtc_core as core
 
 BACKUP_CFG = "rules/backup.json"
 
+# git.remotes 允许完整 URL；推送失败的报错里不能把 user:token@host 原样带回 stderr。
+_URL_SECRET_RE = re.compile(r"(https?://)([^/@\s:]+):([^/@\s]+)@")
+
+
+def _redact_remote(text: str) -> str:
+    """抹掉 URL 内嵌的用户名密码/令牌，避免推送失败经 stderr/投递渠道泄露。"""
+    return _URL_SECRET_RE.sub(r"\1\2:***@", str(text or ""))
+
 BACKUP_MARK = "state/.backup-last.json"
 
 BACKUP_GLOB = "RTC-*.zip"
@@ -760,7 +768,9 @@ def git_archive(now: datetime) -> tuple[bool, list[str]]:
             _git(["pull", "--rebase", target, branch], repo)
             rc2, out2 = _git(["push", target, f"HEAD:{branch}"], repo)
             if rc2 != 0:
-                errors.append(f"推送到 {remote} 失败：{out2[-300:] or out[-300:]}")
+                errors.append(
+                    f"推送到 {_redact_remote(remote)} 失败：{_redact_remote(out2[-300:] or out[-300:])}"
+                )
     return True, errors
 
 

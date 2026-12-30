@@ -7,7 +7,8 @@ $repo = (Resolve-Path -LiteralPath $Repo).Path
 $py = Join-Path $repo '.venv\Scripts\python.exe'
 $rtc = Join-Path $repo 'code\rtc.py'
 $install = Join-Path $repo 'install.py'
-$root = Join-Path $env:TEMP 'rtc-restore-drill-20261127'
+# 随机目录名 + 重解析点校验，避免多用户主机上被抢占 junction 后递归删穿（L5）
+$root = Join-Path $env:TEMP ('rtc-restore-drill-' + [guid]::NewGuid().ToString('N'))
 $ws = Join-Path $root 'ws'
 $target = Join-Path $root 'target'
 $restore = Join-Path $root 'restore'
@@ -15,8 +16,22 @@ $hscripts = Join-Path $root 'harness-scripts'
 $hskills = Join-Path $root 'harness-skills'
 $log = Join-Path $root 'logs'
 
-if (Test-Path $root) { Remove-Item -Recurse -Force $root }
-New-Item -ItemType Directory -Force $ws, $target, $restore, $hscripts, $hskills, $log | Out-Null
+function Remove-DirSafe([string]$Path) {
+  if (-not (Test-Path -LiteralPath $Path)) { return }
+  $item = Get-Item -LiteralPath $Path -Force
+  if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+    throw "拒绝操作重解析点：$Path"
+  }
+  $links = @(Get-ChildItem -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue |
+    Where-Object { ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 })
+  if ($links.Count -gt 0) {
+    throw "拒绝递归删除含重解析点的目录：$Path（发现 $($links[0].FullName)）"
+  }
+  Remove-Item -LiteralPath $Path -Recurse -Force
+}
+
+Remove-DirSafe $root
+New-Item -ItemType Directory -Force -Path @($ws, $target, $restore, $hscripts, $hskills, $log) | Out-Null
 
 function Run-Step($name, [string[]]$argList) {
   $out = Join-Path $log "$name.stdout.txt"
@@ -83,7 +98,7 @@ $probe | Set-Content $probePath -Encoding utf8
 Run-Step '06-zip-inspect' @($probePath, $zip)
 
 # 9. 解压到只读目录试跑
-if (Test-Path $restore) { Remove-Item -Recurse -Force $restore }
+Remove-DirSafe $restore
 Expand-Archive -LiteralPath $zip -DestinationPath $restore -Force
 Run-Step '07-status-restore-readonly' @($rtc, '--workspace', $restore, 'status')
 
@@ -109,9 +124,9 @@ $h2 = Get-FileHash -LiteralPath $alarms -Algorithm SHA256
   Out-File (Join-Path $log '14-hash-compare.txt') -Encoding utf8
 
 # 14. 目录清单
-Get-ChildItem -Recurse $ws | ForEach-Object { $_.FullName.Substring($root.Length+1) } |
+Get-ChildItem -Recurse -LiteralPath $ws | ForEach-Object { $_.FullName.Substring($root.Length+1) } |
   Out-File (Join-Path $log '15-tree-ws.txt') -Encoding utf8
-Get-ChildItem -Recurse $target | ForEach-Object { $_.FullName.Substring($root.Length+1) } |
+Get-ChildItem -Recurse -LiteralPath $target | ForEach-Object { $_.FullName.Substring($root.Length+1) } |
   Out-File (Join-Path $log '16-tree-target.txt') -Encoding utf8
 
 Write-Host '=== hash compare ==='

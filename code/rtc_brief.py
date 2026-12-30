@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import json
 import os
+import re
 import sqlite3
 import sys
 from datetime import date, datetime, time, timedelta
@@ -19,6 +20,20 @@ import rtc_history as history
 import rtc_recovery as recovery
 import rtc_tasks as tasks
 import rtc_timeread as timeread
+
+# 日期位置参数必须是真实 YYYY-MM-DD；挡掉 ../ 等只读路径遍历。
+_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _valid_day(raw: str | None) -> str | None:
+    if not raw or not _DAY_RE.fullmatch(raw):
+        return None
+    try:
+        date.fromisoformat(raw)
+    except ValueError:
+        return None
+    return raw
+
 
 # ---------------------------------------------------------------- 历史日程查询
 
@@ -243,7 +258,7 @@ def cmd_schedule(args: argparse.Namespace) -> int:
             )
         return 0
 
-    if not args.date:
+    if not _valid_day(args.date):
         print("用法：rtc.py schedule <YYYY-MM-DD> | --month YYYY-MM [--json]", file=sys.stderr)
         return 4
     path = core.SCHEDULE_DIR / f"{args.date}.json"
@@ -448,7 +463,7 @@ def cmd_history(args: argparse.Namespace) -> int:
             print(f"history: {args.month} 没有已归档的执行结果")
         return 0
 
-    if not args.date:
+    if not _valid_day(args.date):
         print("用法：rtc.py history <YYYY-MM-DD> | --month YYYY-MM [--json]", file=sys.stderr)
         return 4
     res = history.results_for_day(args.date, q, k)

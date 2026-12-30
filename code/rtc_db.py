@@ -35,10 +35,12 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import tempfile
 import time
 from collections.abc import Iterable
+from datetime import date
 from pathlib import Path
 from typing import Any, cast
 
@@ -1127,8 +1129,23 @@ def write_intents(workspace: Path, envelope: dict[str, Any]) -> None:
 # --------------------------------------------------------------------------- #
 
 
+_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _valid_day(day_iso: str) -> str:
+    """快照日期必须是真实 YYYY-MM-DD；挡掉 ../、绝对路径与盘符。"""
+    text = str(day_iso or "")
+    if not _DAY_RE.fullmatch(text):
+        raise ValueError(f"非法快照日期：{day_iso!r}")
+    try:
+        date.fromisoformat(text)
+    except ValueError as exc:
+        raise ValueError(f"非法快照日期：{day_iso!r}") from exc
+    return text
+
+
 def _snapshot_file(workspace: Path, day_iso: str) -> Path:
-    return workspace / SCHEDULE_REL / f"{day_iso}.json"
+    return workspace / SCHEDULE_REL / f"{_valid_day(day_iso)}.json"
 
 
 def schedule_dates(workspace: Path, month: str | None = None) -> list[str]:
@@ -1157,12 +1174,13 @@ def schedule_dates(workspace: Path, month: str | None = None) -> list[str]:
 
 
 def schedule_snapshot_exists(workspace: Path, day_iso: str) -> bool:
-    path = _snapshot_file(workspace, day_iso)
+    day = _valid_day(day_iso)
+    path = _snapshot_file(workspace, day)
     con = connect(workspace)
     try:
         if con is None:
             return path.exists()
-        row = con.execute("SELECT 1 FROM schedule_snapshots WHERE date=?", (day_iso,)).fetchone()
+        row = con.execute("SELECT 1 FROM schedule_snapshots WHERE date=?", (day,)).fetchone()
         return row is not None or path.exists()
     finally:
         if con is not None:
@@ -1171,7 +1189,8 @@ def schedule_snapshot_exists(workspace: Path, day_iso: str) -> bool:
 
 def read_schedule_snapshot(workspace: Path, day_iso: str) -> dict[str, Any] | None:
     """读单日快照；文件损坏时抛出 ValueError（调用方按既有口径处理）。"""
-    path = _snapshot_file(workspace, day_iso)
+    day = _valid_day(day_iso)
+    path = _snapshot_file(workspace, day)
     rel = SCHEDULE_REL / path.name
     con = connect(workspace)
     try:
@@ -1179,7 +1198,7 @@ def read_schedule_snapshot(workspace: Path, day_iso: str) -> dict[str, Any] | No
             if not path.exists():
                 return None
             return cast("dict[str, Any] | None", _read_json_file(path))
-        row = con.execute("SELECT payload FROM schedule_snapshots WHERE date=?", (day_iso,)).fetchone()
+        row = con.execute("SELECT payload FROM schedule_snapshots WHERE date=?", (day,)).fetchone()
         if path.exists() and _mirror_changed(con, rel, path):
             return cast("dict[str, Any] | None", _read_json_file(path))
         if row is not None:
@@ -1194,9 +1213,7 @@ def read_schedule_snapshot(workspace: Path, day_iso: str) -> dict[str, Any] | No
 
 def write_schedule_snapshot(workspace: Path, snap: dict[str, Any]) -> Path:
     """写快照到 rtc.db + 旧镜像，返回旧镜像路径（供调用方兼容）。"""
-    day = str(snap.get("date") or "")
-    if not day:
-        raise ValueError("快照缺少 date")
+    day = _valid_day(str(snap.get("date") or ""))
     path = _snapshot_file(workspace, day)
     rel = SCHEDULE_REL / path.name
     path.parent.mkdir(parents=True, exist_ok=True)

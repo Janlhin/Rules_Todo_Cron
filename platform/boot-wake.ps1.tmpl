@@ -4,6 +4,7 @@
 #   2. rtc_wake.py：出恢复素材，交给宿主以 agent 模式拉起模型。
 # 本脚本只按顺序跑这两条；真正调模型、写宿主执行记录（executions.db）由宿主完成。
 # 若 python 不在 PATH，把下面两处 `python` 换成解释器绝对路径。
+# 路径占位符由 install.py 按 PowerShell 单引号规则转义（' → ''），防止命令注入。
 
 $ErrorActionPreference = 'Continue'
 $Workspace = '{{WORKSPACE_DIR}}'

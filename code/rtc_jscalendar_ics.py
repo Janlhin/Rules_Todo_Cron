@@ -122,6 +122,17 @@ def _format_duration(delta: timedelta) -> str:
 # --------------------------------------------------------------------------- #
 
 
+_RRULE_ITEM_RE = re.compile(r"^[A-Za-z0-9+-]+$")
+
+
+def _safe_rule_item(value: Any, field: str) -> str:
+    """RRULE 列表项字符白名单：拒绝 CRLF / 分号 / 逗号等属性注入字符。"""
+    text = str(value or "").strip()
+    if not _RRULE_ITEM_RE.fullmatch(text):
+        raise IcsConversionError(f"recurrenceRules {field} 含非法项：{text!r}")
+    return text
+
+
 def _rule_to_rrule(rule: Mapping[str, Any]) -> str:
     """单条 RFC 8984 recurrenceRule 对象 → RFC 5545 RRULE 字符串。"""
     frequency = str(rule.get("frequency") or "")
@@ -139,14 +150,19 @@ def _rule_to_rrule(rule: Mapping[str, Any]) -> str:
         parts.append(f"UNTIL={_compact_utc(str(until))}")
     by_day = rule.get("byDay")
     if isinstance(by_day, list) and by_day:
-        parts.append(f"BYDAY={','.join(str(d) for d in by_day)}")
+        parts.append(f"BYDAY={','.join(_safe_rule_item(d, 'byDay') for d in by_day)}")
     by_month_day = rule.get("byMonthDay")
     if isinstance(by_month_day, list) and by_month_day:
-        parts.append(f"BYMONTHDAY={','.join(str(d) for d in by_month_day)}")
+        parts.append(f"BYMONTHDAY={','.join(_safe_rule_item(d, 'byMonthDay') for d in by_month_day)}")
     by_month = rule.get("byMonth")
     if isinstance(by_month, list) and by_month:
-        parts.append(f"BYMONTH={','.join(str(d) for d in by_month)}")
-    return ";".join(parts)
+        parts.append(f"BYMONTH={','.join(_safe_rule_item(d, 'byMonth') for d in by_month)}")
+    result = ";".join(parts)
+    try:
+        rrule.parse_rrule(result)
+    except rrule.RruleError as exc:
+        raise IcsConversionError(f"recurrenceRules 非法：{exc}") from exc
+    return result
 
 
 def _rrule_to_rule(text: str) -> dict[str, Any]:

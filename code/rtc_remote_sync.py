@@ -49,6 +49,14 @@ PROVIDERS: dict[str, dict[str, str]] = {
 }
 
 _ENV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+# 合法 host：主机名（可带端口），不含 scheme / userinfo / 路径 / 空白。
+_HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::\d{1,5})?$")
+# 常见平台/云凭据变量名：不得被 remote-sync 当作自定义 token_env 读取并外发。
+_FORBIDDEN_ENV_RE = re.compile(
+    r"^(?:AWS_|AZURE_|GCP_|GOOGLE_|OPENAI_|ANTHROPIC_|SSH_|PRIVATE_|SECRET|PASSWORD|"
+    r"CREDENTIAL|DATABASE_|DB_|MYSQL_|POSTGRES_)",
+    re.IGNORECASE,
+)
 _TRUE = {"true", "1", "yes", "on"}
 
 
@@ -75,6 +83,11 @@ def redact(text: str, secrets: list[str]) -> str:
             if form:
                 out = out.replace(form, "***")
     return out
+
+
+def _safe_repo_label(repo: str) -> str:
+    """配置里误写进 URL 的 user:pass@ 不得在错误行 / 状态文件里回显。"""
+    return re.sub(r"(https?://)[^/@\s]+@", r"\1***@", str(repo or ""))
 
 
 def _as_bool(value: Any, default: bool = True) -> bool:
@@ -120,6 +133,48 @@ def _repo_parts(repo: str, provider: str) -> tuple[str, str]:
     return (host or default_host), path
 
 
+def _accepted_hosts(item: dict[str, Any], data: dict[str, Any], provider: str) -> set[str]:
+    """允许推送的 host 集合：默认仅各家官方 host。
+
+    自建 GitLab 等场景必须显式 ``selfHosted: true`` 且给出 host 白名单
+    （``allowedHosts`` / ``allowed_hosts``，或顶层 ``selfHostedHosts`` /
+    ``self_hosted_hosts``）；没有白名单就不放行任何额外 host。
+    """
+    allowed = {PROVIDERS[provider]["host"].lower()}
+    self_hosted = _as_bool(item.get("selfHosted", item.get("self_hosted")), False)
+    if not self_hosted:
+        return allowed
+    raw_hosts: list[Any] = []
+    for source in (
+        item.get("allowedHosts"),
+        item.get("allowed_hosts"),
+        data.get("selfHostedHosts"),
+        data.get("self_hosted_hosts"),
+    ):
+        if isinstance(source, list):
+            raw_hosts.extend(source)
+        elif isinstance(source, str) and source.strip():
+            raw_hosts.append(source)
+    for entry in raw_hosts:
+        host = str(entry or "").strip().lower()
+        if host and _HOST_RE.fullmatch(host):
+            allowed.add(host)
+    return allowed
+
+
+def _checked_repo_parts(cfg: dict[str, Any], *, enforce_allowlist: bool) -> tuple[str, str]:
+    """归一化 repo 并校验 host；不匹配允许范围时拒绝构造推送 URL。"""
+    spec = PROVIDERS[cfg["provider"]]
+    host, path = _repo_parts(cfg["repo"], cfg["provider"])
+    if not _HOST_RE.fullmatch(host) or not path:
+        raise ValueError("repo host 或仓库路径非法")
+    if enforce_allowlist:
+        allowed = cfg.get("allowed_hosts") or [spec["host"]]
+        if host.lower() not in {str(h).lower() for h in allowed}:
+            raise ValueError(f"repo host 与允许范围不符，仅允许 {', '.join(sorted(set(allowed)))}")
+    return host, path
+
+
 def push_url(cfg: dict[str, Any], token: str) -> str:
     """一次性 HTTPS 推送 URL：本模块不显式配置 remote，推完即弃。
 
@@ -128,7 +183,10 @@ def push_url(cfg: dict[str, Any], token: str) -> str:
     子进程参数短暂可见。隔离策略见 docs/remote-sync.md。
     """
     spec = PROVIDERS[cfg["provider"]]
-    host, path = _repo_parts(cfg["repo"], cfg["provider"])
+    env_name = str(cfg.get("token_env") or spec["env"]).strip()
+    if env_name != spec["env"] and _FORBIDDEN_ENV_RE.match(env_name):
+        raise ValueError("token_env 不在允许范围")
+    host, path = _checked_repo_parts(cfg, enforce_allowlist="allowed_hosts" in cfg)
     user = quote(spec["user"], safe="")
     return f"https://{user}:{quote(token, safe='')}@{host}/{path}.git"
 
@@ -136,7 +194,7 @@ def push_url(cfg: dict[str, Any], token: str) -> str:
 def display_url(cfg: dict[str, Any]) -> str:
     """给人看的 URL：凭证位置永远是 ***。"""
     spec = PROVIDERS[cfg["provider"]]
-    host, path = _repo_parts(cfg["repo"], cfg["provider"])
+    host, path = _checked_repo_parts(cfg, enforce_allowlist="allowed_hosts" in cfg)
     return f"https://{spec['user']}:***@{host}/{path}.git"
 
 
@@ -188,10 +246,25 @@ def remote_configs() -> tuple[list[dict[str, Any]], list[str]]:
         if "token" in item:
             warnings.append(f"远端 #{i + 1} 配置里写了 token 字段，已忽略：凭证只能放环境变量")
 
+        allowed_hosts = _accepted_hosts(item, data, provider)
+        host, _ = _repo_parts(repo, provider)
+        if not _HOST_RE.fullmatch(host) or host.lower() not in allowed_hosts:
+            warnings.append(
+                f"远端 #{i + 1} 的 repo host 不在允许范围，已忽略"
+                "（自建 host 需显式 selfHosted + 白名单）"
+            )
+            continue
+
         default_env = PROVIDERS[provider]["env"]
+        default_host = PROVIDERS[provider]["host"].lower()
         env_name = str(item.get("token_env") or default_env).strip()
-        if not _ENV_RE.match(env_name):
-            warnings.append(f"远端 #{i + 1} 的 token_env 不像环境变量名，改用 {default_env}")
+        self_hosted = allowed_hosts != {default_host}
+        if env_name != default_env and (
+            not _ENV_RE.fullmatch(env_name)
+            or _FORBIDDEN_ENV_RE.match(env_name)
+            or self_hosted
+        ):
+            warnings.append(f"远端 #{i + 1} 的 token_env 不在允许范围，改用 {default_env}")
             env_name = default_env
 
         branch = str(item.get("branch") or DEFAULT_BRANCH).strip() or DEFAULT_BRANCH
@@ -201,13 +274,14 @@ def remote_configs() -> tuple[list[dict[str, Any]], list[str]]:
 
         out.append(
             {
-                "key": f"{provider}:{repo}",
+                "key": f"{provider}:{_safe_repo_label(repo)}",
                 "provider": provider,
                 "repo": repo,
                 "branch": branch,
                 "path": path,
                 "enabled": _as_bool(item.get("enabled"), True),
                 "token_env": env_name,
+                "allowed_hosts": sorted(allowed_hosts),
             }
         )
     return out, warnings
@@ -281,7 +355,7 @@ def _sync_one(
     result: dict[str, Any] = {
         "key": cfg["key"],
         "provider": cfg["provider"],
-        "repo": cfg["repo"],
+        "repo": _safe_repo_label(cfg["repo"]),
         "branch": cfg["branch"],
         "path": cfg["path"],
         "status": "failed",
@@ -294,7 +368,12 @@ def _sync_one(
         text = redact(msg, secrets)
         result["status"] = status
         result["error"] = text
-        return result, f"{cfg['provider']} {cfg['repo']}: {text}"
+        return result, f"{cfg['provider']} {_safe_repo_label(cfg['repo'])}: {text}"
+
+    try:
+        _checked_repo_parts(cfg, enforce_allowlist=True)
+    except ValueError as e:
+        return fail(str(e))
 
     token = os.environ.get(cfg["token_env"], "").strip()
     if not token:
@@ -367,12 +446,15 @@ def sync_all(now: datetime | None = None, provider: str | None = None) -> list[s
         return lines
 
     if _git(["--version"], core.WORKSPACE)[0] != 0:
-        lines.extend(f"{c['provider']} {c['repo']}: git 不可用，先装 git" for c in targets)
+        lines.extend(f"{c['provider']} {_safe_repo_label(c['repo'])}: git 不可用，先装 git" for c in targets)
         return lines
 
     with archive.archive_members() as members:
         if not members:
-            lines.extend(f"{c['provider']} {c['repo']}: 工作区没有可归档的档案，已跳过" for c in targets)
+            lines.extend(
+                f"{c['provider']} {_safe_repo_label(c['repo'])}: 工作区没有可归档的档案，已跳过"
+                for c in targets
+            )
             return lines
 
         root = mirror_root()
@@ -430,7 +512,7 @@ def dry_run_plan(provider: str | None = None) -> list[str]:
         mirror = _mirror_dir(cfg, mirror_root())
         present = "已设置" if os.environ.get(cfg["token_env"], "").strip() else "未设置"
         lines.append(
-            f"remote-sync: [dry-run] {cfg['provider']} {cfg['repo']} → {display_url(cfg)} "
+            f"remote-sync: [dry-run] {cfg['provider']} {_safe_repo_label(cfg['repo'])} → {display_url(cfg)} "
             f"(branch={cfg['branch']}, path={cfg['path']}, token_env={cfg['token_env']}={present})"
         )
         lines.append(
@@ -456,7 +538,8 @@ def format_status() -> list[str]:
         if rec.get("error"):
             tail += f"  错误：{rec['error']}"
         lines.append(
-            f"remote-sync: {rec.get('provider', '?')} {rec.get('repo', '?')}  {rec.get('status', '?')}{tail}"
+            f"remote-sync: {rec.get('provider', '?')} {_safe_repo_label(str(rec.get('repo') or '?'))}"
+            f"  {rec.get('status', '?')}{tail}"
         )
     return lines
 

@@ -29,10 +29,10 @@ commit。
 
 ```json
 {
-  "targets": ["D:\\RTC-Backup"],
+  "targets": ["<BACKUP_DRIVE>:\\<BACKUP_DIR>"],
   "keep": 14,
   "git": {
-    "dir": "D:\\RTC-Backup\\Hermes_RTC_Backup",
+    "dir": "<BACKUP_DRIVE>:\\<BACKUP_DIR>\\<GIT_REPO>",
     "remotes": ["origin", "huggingface"],
     "branch": "main"
   },

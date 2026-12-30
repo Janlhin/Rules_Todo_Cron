@@ -30,6 +30,7 @@ import json
 import os
 import sqlite3
 import sys
+import tempfile
 from collections.abc import Iterator
 from copy import deepcopy
 from datetime import datetime
@@ -102,6 +103,13 @@ def archive_paths() -> list[Path]:
     return _archive_paths_for(audit_path())
 
 
+def _unique_tmp(parent: Path, prefix: str, suffix: str = ".tmp") -> tuple[int, Path]:
+    """创建 O_EXCL 唯一临时文件，返回 (fd, path)，避免可预测名称与符号链接跟随。"""
+    parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=str(parent), prefix=prefix, suffix=suffix)
+    return fd, Path(name)
+
+
 def _rotate_locked(p: Path, stamp: datetime) -> Path | None:
     """在持有写锁的前提下，把当前审计文件压缩归档并清空当前文件。
 
@@ -120,24 +128,24 @@ def _rotate_locked(p: Path, stamp: datetime) -> Path | None:
     name = f"{AUDIT_ARCHIVE_PREFIX}{stamp.astimezone().strftime('%Y%m%dT%H%M%S')}-{digest}.jsonl.gz"
     final = archive_dir / name
     if not final.exists():
-        tmp = archive_dir / f".{name}.tmp-{os.getpid()}"
+        fd, tmp = _unique_tmp(archive_dir, f".{name}.")
         try:
-            with gzip.open(tmp, "wb", compresslevel=6) as fh:
+            with os.fdopen(fd, "wb") as raw_fh, gzip.GzipFile(
+                filename="", mode="wb", fileobj=raw_fh, compresslevel=6
+            ) as fh:
                 fh.write(raw)
             os.replace(tmp, final)
         finally:
-            if tmp.exists():
-                tmp.unlink(missing_ok=True)
-    # 用同目录空文件原子替换当前文件：读方要么读到旧内容，要么读到空文件，不会看到半截。
-    empty = p.parent / f".{p.name}.empty-{os.getpid()}"
+            tmp.unlink(missing_ok=True)
+    # 用同目录唯一空文件原子替换当前文件：读方要么读到旧内容，要么读到空文件，不会看到半截。
+    fd, empty = _unique_tmp(p.parent, f".{p.name}.", suffix=".empty")
     try:
-        with open(empty, "wb") as fh:
+        with os.fdopen(fd, "wb") as fh:
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(empty, p)
     finally:
-        if empty.exists():
-            empty.unlink(missing_ok=True)
+        empty.unlink(missing_ok=True)
     return final
 
 

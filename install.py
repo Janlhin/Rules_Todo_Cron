@@ -48,6 +48,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import copy
+import getpass
 import importlib
 import json
 import os
@@ -55,6 +56,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Callable
 from datetime import datetime, timedelta
@@ -499,6 +501,85 @@ def substitute_skill(template: str, code_dir: Path, workspace: Path) -> str:
     return _normalize_separators(template, list(values.values()))
 
 
+# 开机钩子模板里的带引号路径占位符：区分 PowerShell 单引号、schtasks 的 \" 内层引号、
+# systemd 双引号，以及占位符后接的 /subpath（M9）。
+_BOOT_PLACEHOLDER_RE = re.compile(
+    r'(?P<quote>\\?["\'])(\{\{(?P<key>CODE_DIR|WORKSPACE_DIR|STATE_DIR|RULES_DIR)\}\})'
+    r'(?P<tail>/[^"\'\r\n \t]*)?'
+)
+
+
+def _escape_quoted_path(value: str, quote: str) -> str:
+    """按目标语言的引号规则转义路径，防止闭合引号注入命令（M9）。"""
+    if any(ch in value for ch in ("\r", "\n", "\0")):
+        raise ValueError("路径含控制字符，无法安全嵌入开机钩子模板")
+    if quote == "'":
+        # PowerShell 单引号字符串：'' 表示一个字面单引号
+        return value.replace("'", "''")
+    if quote == '\\"':
+        # schtasks /TR 的 \"...\"：在创建任务时会被还原为字面引号，
+        # 因此路径中的 " 与 cmd 环境变量展开符 % 只能拒绝，不能靠转义兜住。
+        if '"' in value or "%" in value:
+            raise ValueError("schtasks 路径不能含双引号或 %（Windows 路径本身也不允许双引号）")
+        return value
+    # systemd unit 双引号字符串：转义双引号；POSIX 路径中的反斜杠也需转义
+    if os.sep == "/":
+        value = value.replace("\\", "\\\\")
+    return value.replace('"', '\\"')
+
+
+def _valid_systemd_user(value: str) -> bool:
+    """systemd User= 只接受合法用户名或非零 UID，且绝不允许 root（H4）。"""
+    if value in ("root", "0", ""):
+        return False
+    return bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]*\$?|[1-9][0-9]*", value))
+
+
+def _default_run_user(scripts_dir: Path, workspace: Path) -> str | None:
+    """systemd 运行用户：默认当前非 root 用户；root 安装时回退到工作区属主。"""
+    try:
+        name = getpass.getuser()
+    except (KeyError, OSError):
+        name = ""
+    if os.name == "posix":
+        try:
+            pwd = importlib.import_module("pwd")
+            getuid = getattr(os, "getuid", None)
+            if getuid is not None and getuid() == 0:
+                target = workspace if workspace.exists() else scripts_dir
+                if target.exists():
+                    name = pwd.getpwuid(target.stat().st_uid).pw_name
+            elif name:
+                try:
+                    if pwd.getpwnam(name).pw_uid == 0:
+                        name = ""
+                except KeyError:
+                    name = ""
+        except (ImportError, OSError, KeyError):
+            name = ""
+    return name if _valid_systemd_user(name) else None
+
+
+def substitute_boot_hook(template: str, code_dir: Path, workspace: Path, run_user: str | None = None) -> str:
+    """渲染开机钩子模板：路径按上下文转义、注入非 root 运行用户（H4 + M9）。"""
+    values = _placeholders_for(code_dir, workspace)
+    # 运行用户由调用方（install_boot_hook）解析并校验，此处绝不静默回退到 root
+    text = template.replace("{{RTC_RUN_USER}}", run_user) if run_user else template
+    if "{{RTC_RUN_USER}}" in text:
+        raise ValueError("无法确定 systemd 运行用户，请用 --boot-hook-user 指定非 root 用户")
+
+    def _sub(match: re.Match[str]) -> str:
+        quote = match.group("quote")
+        val = values["{{" + match.group("key") + "}}"]
+        tail = match.group("tail") or ""
+        if os.sep != "/":
+            tail = tail.replace("/", os.sep)
+        return quote + _escape_quoted_path(val + tail, quote)
+
+    text = _BOOT_PLACEHOLDER_RE.sub(_sub, text)
+    return substitute_skill(text, code_dir, workspace)
+
+
 def remaining_placeholders(text: str) -> list[str]:
     """还剩哪些 ``{{XXX}}``。
 
@@ -529,8 +610,7 @@ def install_skills(
         if dry_run:
             print(f"[install] 将写入技能 {dst}")
         else:
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            dst.write_text(text, encoding="utf-8")
+            _write_text(dst, text)
             print(f"[install] 已写入技能 {category + '/' if category else ''}{name}")
         if leftovers:
             shown = "、".join(leftovers[:3])
@@ -559,10 +639,21 @@ def default_routine(
 
 
 def _write_text(path: Path, text: str) -> None:
+    """原子写文本：唯一随机临时名 + O_EXCL，绝不跟随预置的 .tmp 符号链接（M8）。
+
+    mkstemp 用 O_CREAT|O_EXCL 创建临时文件，`os.replace` 只替换目录项本身，
+    即使目标路径是符号链接也只换掉链接而不会写穿到链接指向的文件。
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+    fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp_name, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
 
 
 # ---------------------------------------------------------------- 安装留痕
@@ -955,25 +1046,39 @@ BOOT_HOOK_TEMPLATES = (
 )
 
 
-def install_boot_hook(repo: Path, scripts_dir: Path, workspace: Path, dry_run: bool) -> list[str]:
+def install_boot_hook(
+    repo: Path, scripts_dir: Path, workspace: Path, dry_run: bool, run_user: str | None = None
+) -> list[str]:
     """生成开机/登录唤醒钩子生成物（issue #104）。
 
-    模板里只有 ``{{CODE_DIR}}`` / ``{{WORKSPACE_DIR}}`` 占位符；安装时填死写进
-    ``<workspace>/hooks/``。脚本顺序固定：先 ``due --bootstrap`` 修账本，再
-    ``rtc_wake.py`` 出素材。真正拉起模型、写宿主执行记录不在本脚本职责内。
+    模板里只有 ``{{CODE_DIR}}`` / ``{{WORKSPACE_DIR}}`` / ``{{RTC_RUN_USER}}`` 占位符；
+    安装时按目标语法转义填死写进 ``<workspace>/hooks/``。systemd 系统级 unit 绝不以
+    root 运行用户可写目录中的脚本（H4）；无法确定非 root 用户时跳过 unit 生成。
+    脚本顺序固定：先 ``due --bootstrap`` 修账本，再 ``rtc_wake.py`` 出素材。
     """
     hooks_dir = workspace / "hooks"
+    if run_user is not None:
+        if not _valid_systemd_user(run_user):
+            print(f"[install] 拒绝非法/root systemd 运行用户 {run_user!r}，跳过 unit 生成", file=sys.stderr)
+            user = None
+        else:
+            user = run_user
+    else:
+        user = _default_run_user(scripts_dir, workspace)
     generated: list[str] = []
     for dst_name, rel in BOOT_HOOK_TEMPLATES:
         tpl = repo / rel
         if not tpl.is_file():
             print(f"[install] 跳过开机钩子模板缺失：{rel}", file=sys.stderr)
             continue
-        text = substitute_skill(tpl.read_text(encoding="utf-8"), scripts_dir, workspace)
+        try:
+            text = substitute_boot_hook(tpl.read_text(encoding="utf-8"), scripts_dir, workspace, user)
+        except ValueError as e:
+            print(f"[install] 跳过开机钩子 {dst_name}：{e}", file=sys.stderr)
+            continue
         if dry_run:
             print(f"[install] 将写入开机钩子 {hooks_dir / dst_name}")
         else:
-            hooks_dir.mkdir(parents=True, exist_ok=True)
             _write_text(hooks_dir / dst_name, text)
             print(f"[install] 已写入开机钩子 {dst_name}")
         generated.append(dst_name)
@@ -1271,7 +1376,7 @@ def run(args: argparse.Namespace) -> int:
     # 6/6 开机唤醒钩子（可选，issue #104）
     if getattr(args, "boot_hook", False):
         print("\n[install] 6/6 生成开机唤醒钩子")
-        install_boot_hook(repo, scripts_dir, workspace, dry_run)
+        install_boot_hook(repo, scripts_dir, workspace, dry_run, getattr(args, "boot_hook_user", None))
         print("  顺序：先 due --bootstrap 修账本，再 rtc_wake.py 出恢复素材；")
         print("  真正拉起模型、写宿主执行记录由宿主完成（见 docs/boot-wake.md）。")
     else:
@@ -1334,6 +1439,11 @@ def main() -> int:
         "--boot-hook",
         action="store_true",
         help="生成开机/登录唤醒钩子生成物（启动脚本 + 注册命令文本），默认关，不改既有安装行为",
+    )
+    ap.add_argument(
+        "--boot-hook-user",
+        default=None,
+        help="systemd unit 的 User= 运行用户（默认当前非 root 用户；禁止 root，也兼容 systemctl --user）",
     )
     ap.add_argument(
         "--with-evening-report",

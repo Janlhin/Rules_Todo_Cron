@@ -6,14 +6,15 @@ requires-python = ">=3.11"
 license = { text = "AGPL-3.0-only" }
 
 [project.optional-dependencies]
+# 精确版本固定（H5）：CI 用带哈希锁文件安装，版本变更必须同步更新 MANIFEST.md 与锁文件。
 dev = [
-    "jsonschema>=4.23",
-    "ruff>=0.6",
-    "mypy>=1.11",
-    "coverage>=7.6",
-    "vulture>=2.11",
+    "jsonschema==4.26.0",
+    "ruff==0.17.5",
+    "mypy==2.4.1",
+    "coverage==7.17.3",
+    "vulture==2.16",
     # 仅测试层：Windows 上补 IANA 时区库；运行时不依赖它（见 docs/timezone.md §2）
-    "tzdata>=2024.1",
+    "tzdata==2026.6",
 ]
 
 [tool.ruff]

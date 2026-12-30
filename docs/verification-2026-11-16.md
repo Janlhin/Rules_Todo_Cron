@@ -5,7 +5,7 @@
 ## 方法
 
 1. 从 `git ls-files '*.md'` 取全部 Markdown，抽出代码块内以 `python` / `pwsh` / `git` / `hermes` / `node` / `pip` 开头的行，共 79 条（含重复举例）。计数口径：本段数字对应写作当日按 30 份抽取；提交 `55147fa` 的树上为 31 份，当前树已增至 48 份——要复现本表结论请以当日报文快照为准。
-2. 去重后逐条执行。执行环境是**隔离的临时工作区**：`%TEMP%\rtc-doccheck\ws2`，由 `install.py` 生成，`--harness-scripts-dir` / `--harness-skills-dir` 都指向临时目录，**没有触碰真实部署**（`C:\Users\Janlhin\RTC` 与 hermes 技能目录全程未改）。
+2. 去重后逐条执行。执行环境是**隔离的临时工作区**：`%TEMP%\rtc-doccheck\ws2`，由 `install.py` 生成，`--harness-scripts-dir` / `--harness-skills-dir` 都指向临时目录，**没有触碰真实部署**（真实工作区与 hermes 技能目录全程未改）。
 3. 需要具体窗口的示例（`tea` / `travel` / `pack`），在临时工作区的 `routines.json` 里按契约补建，日期固定在 `2026-11-17`；`--now` 统一注入，避免依赖真实时钟。
 4. 写操作的目标目录全部在临时区：备份打 `%TEMP%\rtc-doccheck\backup`，git 归档推到临时裸库 `archive.git`。
 5. 会改宿主机状态或需要真实账号的命令**不执行**，在表里标 SKIP 并写明原因——不拿「应该没问题」冒充验证。
@@ -46,11 +46,11 @@
 | `docs/troubleshooting.md:17` | `python <repo>\code\rtc.py --workspace . brief` | 0 | ✅ 今日行程（11-16 周一） |
 | `code/README.md:268` | `python <repo>\code\rtc.py --workspace . metrics schedule` | 0 | ✅ schedule 表覆盖 2 天：2026-11-16 ~ 2026-11-17 |
 | `code/README.md:269` | `python <repo>\code\rtc.py --workspace . metrics schedule --date 2026-11-17` | 0 | ✅ 2026-11-17  meds-am      早间事项         09:00–09:25  ×6 |
-| `docs/troubleshooting.md:260` | `python <repo>\code\rtc.py --workspace . backup --to <tmp>\backup --keep 3` | 0 | ✅ backup: C:\Users\Janlhin\AppData\Local\Temp\rtc-doccheck\backup\RTC-20261116.zip  10.7 KB |
+| `docs/troubleshooting.md:260` | `python <repo>\code\rtc.py --workspace . backup --to <tmp>\backup --keep 3` | 0 | ✅ backup: <TEMP>\rtc-doccheck\backup\RTC-20261116.zip  10.7 KB |
 | `docs/troubleshooting.md:328` | `python <repo>\code\rtc.py --workspace . gitarchive --dir <tmp>\archive --remote <tmp>\archive.git` | 0 | ✅ gitarchive: 已提交并推送 |
 | `README.md:111` | `python -m unittest discover -s code/tests -p test_*.py` | 0 | ✅ .........[install] 自检跳过：找不到 rtc_once.py 或 rtc.py |
 | `code/README.md:231` | `python code/tests/test_rtc.py` | 0 | ✅ test_ack_active_window_auto_pick_still_works (__main__.TestAckGrace.test_ack_active_window_auto_pick_still_wor |
-| `README.md:112` | `python install.py --workspace ./_smoke-ws --dry-run` | 0 | ✅ [install] repo          = C:\Users\Janlhin\AppData\Local\Temp\rtckit-work |
+| `README.md:112` | `python install.py --workspace ./_smoke-ws --dry-run` | 0 | ✅ [install] repo          = <TEMP>\rtckit-work |
 | `code/README.md:232` | `python -m unittest discover -s code/tests -v` | 0 | ✅ test_dry_run_survives_non_utf8_console (test_install.TestConsoleEncoding.test_dry_run_survives_non_utf8_consol |
 | `docs/troubleshooting.md:32` | `hermes cron list` | — | SKIP：宿主编排，只读；本轮不做宿主机验证 |
 | `docs/troubleshooting.md:52` | `hermes cron runs <id> --limit 5` | — | SKIP：需真实任务 id，属宿主机状态 |

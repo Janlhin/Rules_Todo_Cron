@@ -38,6 +38,7 @@ from zoneinfo import ZoneInfo
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import rtc_clock  # noqa: E402
 import rtc_core as core  # noqa: E402
+import rtc_rrule  # noqa: E402
 
 
 class IcsError(ValueError):
@@ -54,8 +55,21 @@ class IcsConflict(Exception):
     """
 
 
+# RFC 5545 禁止除 TAB 外的 C0/C1 控制字符；单独剔除，避免任何字段拼出新的属性行。
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u2028\u2029]")
+# RRULE 不是 TEXT 属性，不能转义 ';' / ','；只接受白名单字符并交给 rtc_rrule 做语法校验。
+_RRULE_CHARS_RE = re.compile(r"^[A-Za-z0-9=;,:+\- \t]+$")
+
+
+def _clean_prop_value(value: Any) -> str:
+    """属性值兜底净化：删掉 CR/LF 与控制字符，防止 CRLF 属性注入。"""
+    raw = str(value or "").replace("\r\n", "").replace("\r", "").replace("\n", "")
+    return _CONTROL_RE.sub("", raw)
+
+
 def ics_escape(text: str) -> str:
-    return str(text).replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,").replace("\n", "\\n")
+    """旧导出路径的 TEXT 转义；与 ``escape_text`` 同口径（含 CR 归一化）。"""
+    return escape_text(text)
 
 
 def fold(line: str) -> str:
@@ -289,7 +303,7 @@ def export_calendar(workspace: Path) -> str:
         start_line, used_tz = _render_dt("DTSTART", start_dt, zi, tzid)
         ve = [
             "BEGIN:VEVENT",
-            f"UID:{uid_for(w, start)}",
+            f"UID:{escape_text(uid_for(w, start))}",
             f"DTSTAMP:{stamp}",
             f"SEQUENCE:{int(w.get('seq') or 0)}",
             start_line,
@@ -310,7 +324,7 @@ def export_calendar(workspace: Path) -> str:
             ve.append("STATUS:CANCELLED")
         else:
             ve.append("STATUS:CONFIRMED")
-        ve.append(f"X-RTC-STATE:{status or 'unknown'}")
+        ve.append(f"X-RTC-STATE:{_clean_prop_value(status or 'unknown')}")
         note = f"RTC 状态: {status}; 响铃 {w.get('fireCount', 0)} 次"
         if w.get("missedReason"):
             note += f"; 漏响原因: {w['missedReason']}"
@@ -406,16 +420,28 @@ def ics_path(workspace: Path, year: int) -> Path:
 
 
 def escape_text(text: str) -> str:
-    """RFC 5545 §3.3.11 文本转义：反斜杠、分号、逗号、换行。"""
+    """RFC 5545 §3.3.11 文本转义：反斜杠、分号、逗号、CR/LF（归一化后转义）。"""
+    clean = _CONTROL_RE.sub("", str(text))
     return (
-        str(text)
-        .replace("\\", "\\\\")
+        clean.replace("\\", "\\\\")
         .replace(";", "\\;")
         .replace(",", "\\,")
         .replace("\r\n", "\n")
         .replace("\r", "\n")
         .replace("\n", "\\n")
     )
+
+
+def _safe_rrule(raw: Any) -> str:
+    """输出 RRULE 前的最后一道校验：拒绝控制字符与非法语法，绝不转义分号逗号。"""
+    value = str(raw or "").strip()
+    if not _RRULE_CHARS_RE.fullmatch(value):
+        raise IcsError("RRULE 含非法字符")
+    try:
+        rtc_rrule.parse_rrule(value)
+    except rtc_rrule.RruleError as exc:
+        raise IcsError(f"RRULE 非法：{exc}") from exc
+    return value
 
 
 def unescape_text(value: str) -> str:
@@ -588,9 +614,9 @@ def event_to_vevent(event: dict[str, Any]) -> list[str]:
     offset = str(event.get("tzOffset") or "").strip() or None
 
     lines = ["BEGIN:VEVENT"]
-    lines.append(_prop("UID", str(event["uid"])))
+    lines.append(_prop("UID", escape_text(str(event["uid"]))))
     dtstamp = _normalize_dtstamp(event.get("dtstamp"))
-    lines.append(_prop("DTSTAMP", dtstamp))
+    lines.append(_prop("DTSTAMP", _clean_prop_value(dtstamp)))
 
     start_line, used_tz = _dt_prop("DTSTART", start, tzid, offset)
     lines.append(start_line)
@@ -606,7 +632,7 @@ def event_to_vevent(event: dict[str, Any]) -> list[str]:
 
     rrule = event.get("rrule")
     if rrule:
-        lines.append(_prop("RRULE", str(rrule)))
+        lines.append(_prop("RRULE", _safe_rrule(rrule)))
 
     status = str(event.get("status") or "scheduled")
     kind = str(event.get("kind") or "once")
@@ -621,12 +647,12 @@ def event_to_vevent(event: dict[str, Any]) -> list[str]:
     if categories:
         lines.append(_prop("CATEGORIES", ",".join(escape_text(str(c)) for c in categories)))
 
-    lines.append(_prop("X-RTC-KIND", str(event.get("kind") or "once")))
-    lines.append(_prop("X-RTC-OWNER", str(event.get("owner") or "self")))
+    lines.append(_prop("X-RTC-KIND", _clean_prop_value(event.get("kind") or "once")))
+    lines.append(_prop("X-RTC-OWNER", _clean_prop_value(event.get("owner") or "self")))
 
     deadline = event.get("deadline")
     if deadline:
-        lines.append(_prop("X-RTC-DEADLINE", str(deadline)))
+        lines.append(_prop("X-RTC-DEADLINE", _clean_prop_value(deadline)))
 
     policy = event.get("reminderPolicy")
     if policy is not None:
@@ -638,17 +664,21 @@ def event_to_vevent(event: dict[str, Any]) -> list[str]:
 
     rev = event.get("rev")
     if rev is not None:
-        lines.append(_prop("X-RTC-REV", str(rev)))
+        lines.append(_prop("X-RTC-REV", _clean_prop_value(rev)))
 
     if used_tz:
-        lines.append(_prop("X-RTC-TZID", used_tz))
+        lines.append(_prop("X-RTC-TZID", _clean_prop_value(used_tz)))
 
     cross = event.get("crossYear")
     if cross:
-        lines.append(_prop("X-RTC-CROSS-YEAR", str(cross)))
+        lines.append(_prop("X-RTC-CROSS-YEAR", _clean_prop_value(cross)))
 
     for raw in event.get("unknown") or []:
-        lines.append(str(raw))
+        line = _clean_prop_value(raw)
+        # 原始行含换行就已经是多条属性，不能拆开回灌（会拼出伪造 VEVENT）。
+        if "\r" in str(raw) or "\n" in str(raw) or not line:
+            continue
+        lines.append(line)
 
     lines.append("END:VEVENT")
     return lines
