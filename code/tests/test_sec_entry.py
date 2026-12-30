@@ -245,7 +245,7 @@ class M2GatewayChannelCase(WsCase):
         at = datetime(2026, 12, 3, 9, 0, tzinfo=timezone(timedelta(hours=8)))
         out = adapter.send("ok", "weixin_1", gw.GatewayConfig(), at)
         self.assertTrue(out.accepted)
-        self.assertTrue(Path(out.detail).is_relative_to(self.ws / "state" / "gateway-outbox"))
+        self.assertTrue(Path(out.detail).is_relative_to((self.ws / "state" / "gateway-outbox").resolve()))
 
 
 class M3ArchiveRedactionCase(WsCase):

@@ -61,14 +61,23 @@ class TestHeredocArgumentPassing(unittest.TestCase):
     def test_alarm_clock_no_raw_quoted_interpolation(self):
         text = ALARM.read_text(encoding="utf-8")
         self.assertIn("禁止把用户原话或素材原文直接嵌入一行双引号命令", text)
-        self.assertIn("<<'RTC_TEXT_EOF'", text)
-        self.assertIn("$rtcText = @'", text)
+        self.assertIn("禁止任何固定 heredoc 定界符", text)
+        self.assertIn('RTC_DELIM="RTC_$(python -c ', text)
+        self.assertIn('<<"$RTC_DELIM" || true', text)
+        self.assertIn("${_rtc_text%$'\\n'}", text)
+        self.assertNotIn("<<'RTC_TEXT_EOF'", text)
+        self.assertNotIn("$rtcText = @'", text)
         self.assertIsNone(RAW_QUOTED.search(text), "仍存在双引号原文插值模板")
 
     def test_daily_task_manager_no_raw_quoted_interpolation(self):
         text = TASK_MGR.read_text(encoding="utf-8")
         self.assertIn("禁止把用户原话或任务标题直接嵌入一行双引号命令", text)
-        self.assertIn("<<'RTC_TITLE_EOF'", text)
+        self.assertIn("禁止任何固定 heredoc 定界符", text)
+        self.assertIn('RTC_DELIM="RTC_$(python -c ', text)
+        self.assertIn('<<"$RTC_DELIM" || true', text)
+        self.assertIn("${_rtc_title%$'\\n'}", text)
+        self.assertNotIn("<<'RTC_TITLE_EOF'", text)
+        self.assertNotIn("$rtcTitle = @'", text)
         self.assertIsNone(RAW_QUOTED.search(text), "仍存在双引号原文插值模板")
 
 

@@ -63,6 +63,10 @@ class TestWriteTextNoSymlink(unittest.TestCase):
     @unittest.skipUnless(CAN_SYMLINK, "当前平台/权限无法创建符号链接")
     def test_install_skills_does_not_follow_dst_symlink(self):
         """M8：技能目标本身是符号链接时，只替换链接，不写穿到链接指向的文件。"""
+        repo = self.base / "repo"
+        src = repo / "skills" / "alarm-clock" / "SKILL.md"
+        src.parent.mkdir(parents=True)
+        src.write_text("ORIGINAL SKILL", encoding="utf-8")
         victim = self.base / "victim-skill.md"
         victim.write_text("ORIGINAL", encoding="utf-8")
         skills_dir = self.base / "skills"
@@ -71,7 +75,7 @@ class TestWriteTextNoSymlink(unittest.TestCase):
         os.symlink(victim, dst)
 
         with mock.patch.object(install, "substitute_skill", return_value="NEW SKILL"):
-            install.install_skills(self.base, skills_dir, self.base / "scripts", self.base / "ws", False)
+            install.install_skills(repo, skills_dir, self.base / "scripts", self.base / "ws", False)
 
         self.assertEqual(victim.read_text(encoding="utf-8"), "ORIGINAL")
         self.assertFalse(dst.is_symlink())
