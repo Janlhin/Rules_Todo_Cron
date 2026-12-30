@@ -359,3 +359,13 @@
 - **被否决**：① 为 T-012 重构生产写协议——现有实现已满足判据，改动只会引入风险；② 让等待方静默重试覆盖——会掩盖并发冲突；③ 合并内核锁与 CAS 两条独立防线——按 AGENTS.md「校验冗余保留」，二者拦截的是不同层级的并发风险。
 - **影响**：`TASKS.md` T-012、`DECISIONS.md` D-027、`code/tests/test_rtc.py`（新增 1 条回归用例）。生产代码零改动。
 - **复审条件**：引入不遵守本协议的外部写者、或把状态迁到网络文件系统时，重验 `flock` / `msvcrt.locking` 语义与 CAS 兜底。
+
+## D-028 一次性提醒登记时创建宿主原生 one-shot 任务，实现准点投递（方案 E）
+
+- **日期**：2026-12-29
+- **决策**：`rtc_once.py` 在 oneOff 窗口写入 / `plan --force` 成功后，按显式开关调用独立宿主适配层 `code/rtc_oneshot_host.py`，只读查重后创建一条宿主原生一次性定点任务（默认 `repeat=once`、执行完自灭、exact 不 jitter），准点跑 `rtc_due.py` 并投递 stdout；主 `rtc-due` 的 `*/5 * * * *` 一字不改，继续做 5 分钟 tick 兜底，不引入常驻进程。
+- **背景**：#296 / #297 用户裁决「一定要准点」且「不改主 cron、不常驻」。主 tick 每 5 分钟才跑一次，一次性窗口最迟可能晚约 5 分钟才响；20:45 主 tick 与准点 one-shot 的潜在重复由既有 `fireCount` / `expected_rev` CAS / `_DueConflict` 幂等机制收口。本机 Hermes v1.1.2 只读核实：`cron create` 支持绝对 ISO 一次性时刻，源码明确 "Never early; one-shots and manual runs are exact"，`--no-agent --script rtc_due.py --deliver weixin --catch-up off --timezone Asia/Shanghai` 直接跑脚本不调模型。
+- **被采纳**：① 宿主无关边界：Hermes CLI 只出现在 `rtc_oneshot_host` 薄模块中，`rtc_once.py` 不硬编码任何宿主命令；② 默认关闭（`RTC_ONESHOT=1` 或 `rules/host.json` 的 `oneshot.enabled: true` 才启用），未配置宿主的现有测试与行为逐字不变；③ 时区只认 `routines.json` 的 IANA 名，只有固定偏移 `tzOffset` 时明确跳过、不伪造时区；④ 目标时刻须晚于 `rtc_clock.now(tz)`，创建前 `cron list` 只读查同名 job 保证幂等；⑤ 任何宿主失败（CLI 缺失 / 超时 / 非零退出 / list 失败）仅一行降级提示、退出码仍 0、绝不回滚已写入的 `routines.json`；⑥ 成功与降级分别给准确的 H 口径文案（精确触发 + 5 分钟兜底 / 窗口 + 最迟约 N 分钟前发出）。
+- **被否决**：① 方案 B（缩短主 cron 周期）——24h 执行开销由 1.03h 增至 5.14h，属「有条件可接受」但显著增加无意义 tick 与负载，且仍不能保证准点；② 方案 C（常驻进程 / 自建 Scheduler）——与「不常驻」及既有「不建进程内 Scheduler」（D-024）冲突；③ 把 Hermes CLI 直接散进 `rtc_once.py` 主链路——破坏宿主无关边界，默认关闭时也无法保证零调用；④ 让 one-shot 失败回滚 `routines.json` 或把退出码改成非 0——已登记提醒必须保住，主 tick 仍能兜底。
+- **影响**：`code/rtc_oneshot_host.py`（新增）、`code/rtc_once.py`（开关接线与 H 口径文案）、`code/tests/test_oneshot_host.py`（新增，隔离 fake CLI + `HERMES_HOME`）、`docs/host-oneshot.md`（新增）、`skills/alarm-clock/SKILL.md` §3、`CHANGELOG.md`。
+- **复审条件**：宿主若更换 CLI 或调度语义，只改 `rtc_oneshot_host`；`brief` / `schedule` 的「下一档」如需补「最早可投递时刻」另立低成本改动；#183 ② 的例外仅限本方案按需创建的临时 one-shot job，不得扩展为常驻或周期性新增 cron。

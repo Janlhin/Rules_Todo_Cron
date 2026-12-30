@@ -8,6 +8,7 @@
 
 ### Added
 
+- 2026-12-29：方案 E（#296/#297）一次性提醒准点投递：新增宿主无关薄适配层 `code/rtc_oneshot_host.py`，`rtc_once.py` 登记成功后按显式开关（`RTC_ONESHOT=1` 或 `rules/host.json` 的 `oneshot.enabled: true`，默认关闭）只读查重并创建宿主原生 one-shot 定点任务；主 `*/5` cron 与常驻进程均不变，宿主失败一律 fail-open 并给准确 H 口径文案（见 `docs/host-oneshot.md`）。
 - 2026-12-21：三条只追加流（`state/audit.jsonl` / `state/time-read.jsonl` / `state/delivery.log`）统一 v1 信封：`schemaVersion` / `id` / RFC 3339/9557 时间戳 / OTel 风格 `severityText`·`severityNumber` / `body` / `component` / `attributes`；新增 `contract/log.schema.json` 与 `docs/logging-contract.md`；`rtc.py logs verify` 结构校验入口；读取侧兼容旧格式与坏行 / 半行，旧行不重写不删除（#203）。
 - 2026-12-21：任务清单切到 `state/tasks.db` 唯一真相（新增 `rtc_tasks.py`）：`rtc tasks` 命令面 `list` / `export` / `show` / `add` / `done` / `undo` / `edit` / `delete` / `prep` / `migrate`，状态 `open` / `done` / `skipped`，写事务原子、重复操作幂等、逐条进审计；`tasks.md` 改为从库导出的视图，手改不回写库；旧 `tasks-prep` 兼容入口委托 DB 路径；备份清单纳入 `tasks.db` 的 SQLite WAL 一致性快照；`status --context` / 简报注入任务摘要（Today / 遗留 / 每日数量 + 前几条）。
 - 2026-12-20：#182 P4 L2 事件定义账本切到 JSCalendar 对象真相：新增 `state/jscalendar.json` 账本（`rtc_jscalendar_store.py`，逐条过契约校验）与迁移工具 `rtc_jscalendar_migrate.py`（dry-run、幂等、归档非破坏到 `state/legacy/`、manifest 留哈希）；`rtc_events` / `rtc_ics_sync` 读写路径改走 JSC 账本，迁移后不再双写旧 `events.json` / `.ics` 真相文件；备份清单纳入 `jscalendar.json`。执行态账本 `alarms.json` 仍按运行账本 / 审计保留（time-model §9）。
