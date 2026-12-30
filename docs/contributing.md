@@ -79,8 +79,7 @@ grep -rniE 'token|secret|password|api[_-]?key|C:\\Users|/home/' .
 0. **改 `code/` 或契约前先跑 `python code/tests/test_rtc.py`**，新增行为配一条用例
 1. 补 `contract/` 的校验与更多示例
 2. 补 `platform/` 下其他运行时的适配示例
-3. 把 `code/metrics.mjs` 的查询做得更有用
-4. 改进 `rules/` 的措辞，让模型不容易误读
+3. 改进 `rules/` 的措辞，让模型不容易误读
 
 暂时**不要**加：主动关心、情绪判断、优先级打分算法、推测式 nudge。这些应该等基础稳定后由使用者自己长出来。
 

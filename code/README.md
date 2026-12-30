@@ -22,7 +22,6 @@
 | `rtc_brief.py` | 行程简报（写回 `AGENTS.md`）与 `schedule` / `history` / `events` / `stats` / `status` 的展示 | 仅标准库 |
 | `rtc_rrule.py` | RFC 5545 RRULE 解析与 occurrence 展开引擎（纯确定性，不读写账本） | 仅标准库 |
 | `rtc_occurrence.py` | 事件账本 recurring 事件的当天实例化适配层：展开 occurrence、去重 `(uid, start)`，喂给既有 plan/due/ack 机器 | 仅标准库 |
-| `metrics.mjs` | 统计旁路（旧版，保留兼容） | Node，需要 `node:sqlite` |
 
 为什么 `rtc.py` 只有几十行：`import rtc` 拿到的是 `rtc_core` 这个模块对象（`sys.modules` 别名），所以 `rtc_due.py` / `rtc_plan.py` 调 `rtc.main()`、以及测试里替换 `rtc.atomic_write` 这类动作全部照旧有效。**不要**把它改回 `from rtc_core import *`——那样会变成两个命名空间，替换失效。
 
@@ -304,57 +303,6 @@ python -m unittest discover -s code/tests -v           # 或用 discover
 零外部依赖，只用标准库。契约相关的用例（按测试模块计 3 个：`test_rtc.py`、`test_events_p1.py`、`test_migrate_ics.py`）需要 `jsonschema`，没装就自动跳过。
 
 改了 `rtc.py` 或契约之后先跑这个；**新增行为必须配一条用例**。
-
-## metrics.mjs
-
-执行情况的统计账本。用运行时的内置 SQLite 模块，**零外部依赖、零构建步骤**（JSDoc + `// @ts-check` 提供类型检查）。
-
-> **运行时下限**：`node:sqlite` 自 Node 22.5 起提供（当时需 `--experimental-sqlite`），22.13 / 23.4 起不再需要该 flag。也就是说，不带 flag 直接跑的最低版本是 **Node 22.13 或 23.4**；Node 20 会直接 `ERR_UNKNOWN_BUILTIN_MODULE`。不想管版本下限就用 `rtc.py metrics`。
-
-**状态目录必须给**：脚本默认只认「自己所在目录」，而实际状态在工作区 `state/` 下。所以每条命令都要带 `--state <工作区>/state`，否则 `sync` 会报 `找不到 <脚本目录>/alarms.json` 并以非零码退出（不会静默生成空账本）。也可以用环境变量 `RTC_STATE` 替代。
-
-```
-node metrics.mjs init                 --state <工作区>/state   建表
-node metrics.mjs sync                 --state <工作区>/state   今天 + 全部历史（幂等，最安全）
-node metrics.mjs sync today           --state <工作区>/state   只落今天的窗口
-node metrics.mjs sync past            --state <工作区>/state   只补今天以前（日切用）
-node metrics.mjs report [天数]         --state <工作区>/state   确认率、按窗口、最近 7 天
-node metrics.mjs today                --state <工作区>/state   只看今天
-```
-
-`--state` 可以出现在命令任意位置（脚本先剥掉它再解析子命令）。
-
-表结构：
-
-```sql
-daily(date, window, label, expect, fired, acked_at, missed)
-PRIMARY KEY (date, window)   -- upsert 幂等，跑几次结果一样
-
-schedule(date, window, label, start, end, expect, one_off, valid_from, valid_until)
-PRIMARY KEY (date, window)   -- 每日快照的 SQL 索引
-```
-
-`daily` 记**执行结果**（响了几次、有没有确认）；`schedule` 记**那天的安排**。
-`sync` 时从快照目录补齐 `schedule`，因此它永远跟着快照走。
-
-```bash
-python rtc.py metrics schedule                 # 覆盖了多少天
-python rtc.py metrics schedule --date 2026-12-15
-```
-
-**定位：只读旁路**
-
-- 输入只读 `state/alarms.json`
-- 输出只写自己的 `metrics.db`
-- **挂了不影响提醒**。调用方应把它包在「失败即跳过」里，不重试、不修它
-
-两个落账时点：日切后 `sync past`（把已终态的过去存下来）、总结时 `sync`（兜底补齐今天）。这样即使某天总结没跑，只要 14 天内开过一次机，历史也能补上。
-
-## 为什么不用 TypeScript 编译
-
-这份代码 278 行，执行者是 agent 或调度器，只会「照一条命令跑」。多一个构建步骤就多一个会出错的地方。JSDoc + `@ts-check` 已经能拿到类型检查，运行时零构建。
-
-将来如果它长成一个真正的 CLI（多子命令、要发布、要被别人安装），再按标准形态上 TypeScript + `tsc` → `dist/`。
 
 ## 尚未提供的部分
 
