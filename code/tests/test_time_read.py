@@ -385,5 +385,44 @@ class TestRecordValidation(RtcCase):
             timeread.evening_timebase_line(now=datetime.fromisoformat(NOW), recalled=False, violation_count=1)
 
 
+class TestRealRecordTimestampAndDbSync(RtcCase):
+    """#370 真实 record() 写入的 RFC 9557 [IANA] 违规统计；#367 rtc.db 同步。"""
+
+    def setUp(self):
+        super().setUp()
+        self.write_routine(base_routine())
+        core.set_workspace(self.ws)
+
+    def test_violation_count_today_with_real_record_iana_annotation(self):
+        import io
+        from contextlib import redirect_stderr
+        from zoneinfo import ZoneInfo
+
+        import rtc_db as state_db
+
+        tz = ZoneInfo("Asia/Shanghai")
+        now = datetime(2026, 12, 7, 20, 8, 0, tzinfo=tz)
+        value = datetime(2026, 12, 7, 7, 35, 0, tzinfo=tz)
+        payload = timeread.record(
+            at=now,
+            source=timeread.SOURCE_CONTEXT,
+            value=value,
+            stale_ms=45180000,
+            caller=timeread.CALLER_EVENING,
+        )
+        self.assertIn("[Asia/Shanghai]", payload["timestamp"])
+        self.assertEqual(timeread.violation_count_today(now), 1)
+        db_rows = state_db.read_time_read(self.ws)
+        self.assertEqual(len(db_rows), 1)
+        self.assertEqual(db_rows[0]["source"], timeread.SOURCE_CONTEXT)
+
+        p = self.ws / "state" / timeread.TIME_READ_NAME
+        broken = json.dumps(dict(payload, at="not-a-timestamp")) + "\n"
+        p.write_text(broken, encoding="utf-8")
+        with redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(timeread.violation_count_today(now), 0)
+        self.assertIn("无法解析", err.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
