@@ -127,6 +127,7 @@ python code/rtc.py --workspace {{WORKSPACE_DIR}} simulate --date 2026-11-17 --js
 | Lint / 格式 | `ruff` | `pyproject.toml` |
 | 类型检查 | `mypy` | `pyproject.toml` |
 | 死代码 | `vulture --min-confidence 60`（只报置信度 ≥ 60 的条目；数值越高报得越少、门禁越松） | `scripts/verify.ps1` |
+| 重复代码 | `pylint duplicate-code`：默认最小相似行数 4，重复行占比 < 3%（只扫生产代码，排除 `code/tests`） | `scripts/check-duplication.ps1` |
 | 脚本入口 | PowerShell 7.4+（`pwsh`），禁止 `.cmd` / `.bat` | `scripts/*.ps1` |
 
 ## 目录结构
@@ -154,11 +155,11 @@ python -m unittest discover -s code/tests -p "test_*.py"
 python install.py --workspace ./_smoke-ws --dry-run
 ```
 
-`verify.ps1` 内部按「快 → 慢」执行：脚本基线 → 根目录白名单 → 冲突标记 → 文档链接 → SemVer → 文档命令 → 格式 → Lint → 类型 → 死代码 → 测试与覆盖率（含阈值双判定） → 安装器冒烟。`-Fast` 只跑静态部分（pre-commit 用），`-SkipStatic` 只跑测试、覆盖率与冒烟（CI 的 test 层用）。
+`verify.ps1` 内部按「快 → 慢」执行：脚本基线 → 根目录白名单 → 冲突标记 → 文档链接 → SemVer → 文档命令 → 格式 → Lint → 类型 → 死代码 → 重复代码 → 测试与覆盖率（含阈值双判定） → 安装器冒烟。`-Fast` 只跑静态部分（pre-commit 用），`-SkipStatic` 只跑测试、覆盖率与冒烟（CI 的 test 层用）。
 
 ### 校验要用哪个 python
 
-`ruff`、`mypy`、`coverage` 不在标准库里，`verify.ps1` 取解释器的顺序是：
+`ruff`、`mypy`、`coverage`、`pylint` 不在标准库里，`verify.ps1` 取解释器的顺序是：
 
 1. `$env:PYTHON`（显式指定，优先级最高）
 2. 仓库内 `.venv`（Windows 找 `.venv\Scripts\python.exe`，其他平台找 `.venv/bin/python`）
@@ -168,7 +169,7 @@ python install.py --workspace ./_smoke-ws --dry-run
 
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install ruff mypy coverage jsonschema
+.\.venv\Scripts\python.exe -m pip install ruff mypy coverage jsonschema vulture pylint tzdata
 # 或者用已有的虚拟环境：
 $env:PYTHON = "C:\path\to\venv\Scripts\python.exe"
 ```
