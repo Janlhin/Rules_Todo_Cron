@@ -20,8 +20,9 @@ import tempfile
 import threading
 import time
 import unittest
-from datetime import UTC, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest import mock
 from zoneinfo import ZoneInfo
 
 REPO = Path(__file__).resolve().parents[2]
@@ -113,6 +114,7 @@ def _synth(
         "offset": offset,
         "rtt": rtt,
         "corrected": time.time(),
+        "t3Monotonic": time.monotonic(),
     }
 
 
@@ -263,6 +265,73 @@ class TestArbitration(ClockCase):
         result = rtc.sync()
         self.assertGreaterEqual(result["quorum"], 3)
         self.assertGreaterEqual(len(result["regions"]), 3)
+
+
+class TestAnchorAlignment(ClockCase):
+    """#371：anchorUtc 与 anchorMonotonic 必须严格对应同一瞬时。"""
+
+    def test_arbitration_delay_does_not_lag_utcnow(self) -> None:
+        """人为拉长仲裁耗时 3s 后，utcnow() 仍须接近真实时间。"""
+        real_now = time.time()
+        virtual: list[float] = [100.0]
+        rtc._mono = lambda: virtual[0]
+        rtc._wall = lambda: real_now + (virtual[0] - 100.0)
+
+        samples = self.make_synth_pool(4)
+        for sample in samples.values():
+            sample["corrected"] = real_now
+            sample["t3Monotonic"] = 100.0
+        self.install_synth_query(samples)
+
+        original = rtc._arbitrate
+        calls = [0]
+
+        def delayed_arbitrate(items: list[dict[str, object]]) -> dict[str, object]:
+            calls[0] += 1
+            if calls[0] == 1:
+                virtual[0] += 3.0  # 慢探测/仲裁阶段耗时 3s
+            return original(items)  # type: ignore[arg-type]
+
+        rtc._arbitrate = delayed_arbitrate  # type: ignore[assignment]
+        rtc.sync()
+
+        cache = rtc._read_cache()
+        assert cache is not None
+        self.assertAlmostEqual(float(cache["anchorMonotonic"]), 103.0, places=6)
+        self.assertAlmostEqual(
+            datetime.fromisoformat(str(cache["anchorUtc"])).timestamp(), real_now + 3.0, delta=0.05
+        )
+        virtual[0] += 0.5
+        self.assertAlmostEqual(rtc.utcnow().timestamp(), real_now + 3.5, delta=0.05)
+
+    def test_staggered_samples_projected_to_common_instant(self) -> None:
+        """不同 t3 时刻的样本先按单调时钟外推，再取中位，避免慢样本拉低锚点。"""
+        ref_mono = 200.0
+        real_now = time.time()
+        rtc._mono = lambda: ref_mono
+        rtc._wall = lambda: real_now
+        samples = {}
+        for i, t3 in enumerate((190.0, 195.0, 199.0)):
+            host = f"ntp{i}.example"
+            samples[host] = _synth(host, REGIONS[i], f"203.0.113.{i + 1}")
+            samples[host]["corrected"] = real_now + (t3 - 195.0)
+            samples[host]["t3Monotonic"] = t3
+        self.install_synth_query(samples)
+        result = rtc._arbitrate(list(samples.values()))  # type: ignore[arg-type]
+        self.assertAlmostEqual(float(result["anchorMonotonic"]), ref_mono, places=6)
+        self.assertAlmostEqual(float(result["corrected"]), real_now + 5.0, delta=0.05)
+        self.assertAlmostEqual(
+            datetime.fromisoformat(str(result["anchorUtc"])).timestamp(), real_now + 5.0, delta=0.05
+        )
+
+    def test_exchange_records_t3_monotonic(self) -> None:
+        self.wire_fake_servers([("a.ntp", "mainland", {})])
+        before = time.monotonic()
+        sample = rtc._exchange("a.ntp", "mainland", "127.0.0.1", None)
+        after = time.monotonic()
+        self.assertIn("t3Monotonic", sample)
+        self.assertGreaterEqual(float(sample["t3Monotonic"]), before)
+        self.assertLessEqual(float(sample["t3Monotonic"]), after)
 
 
 class TestReplyValidation(ClockCase):
@@ -765,6 +834,42 @@ class TestCoverageExtras(ClockCase):
 
     def test_restarted_rejects_malformed_cache(self) -> None:
         self.assertTrue(rtc._restarted({"anchorMonotonic": "not-a-number"}))
+
+    def test_corrupt_cache_fields_fail_closed(self) -> None:
+        """🟡5：坏缓存字段不得抛裸 ValueError / KeyError，须视作无缓存并失败关闭。"""
+        samples = self.make_synth_pool(4)
+        self.install_synth_query(samples)
+        rtc.sync()
+        path = self.ws / "state" / "ntp-cache.json"
+        base = json.loads(path.read_text(encoding="utf-8"))
+        cases: list[tuple[str, object]] = [
+            ("anchorUtc", "GARBAGE"),
+            ("anchorUtc", "2026-01-01T00:00:00"),
+            ("anchorMonotonic", "bad"),
+            ("anchorMonotonic", float("nan")),
+            ("anchorMonotonic", -1.0),
+            ("bootTime", "bad"),
+            ("bootTime", -1.0),
+        ]
+        with mock.patch.dict(os.environ):
+            os.environ.pop("RTC_TEST", None)
+            rtc._query_source = lambda source: None  # 网络不可用，必须走失败关闭
+            for field, value in cases:
+                with self.subTest(field=field, value=value):
+                    bad = dict(base)
+                    bad[field] = value
+                    path.write_text(json.dumps(bad), encoding="utf-8")
+                    rtc._CACHE = None
+                    self.assertIsNone(rtc._read_cache())
+                    self.assertEqual(rtc.state_info()["source"], "none")
+                    with self.assertRaises(rtc.ClockUnavailable):
+                        rtc.utcnow()
+                    if field == "anchorUtc":
+                        with self.assertRaises(rtc.ClockUnavailable):
+                            rtc._anchor_time(bad, 0.0)
+                    if field == "anchorMonotonic":
+                        with self.assertRaises(rtc.ClockUnavailable):
+                            rtc._cache_window(bad)
 
     def test_result_from_empty_cache(self) -> None:
         result = rtc._result_from_cache(None, route="cache")
