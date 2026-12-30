@@ -390,21 +390,125 @@ def upsert_event(envelope: dict[str, Any], event: dict[str, Any]) -> None:
         aliases[str(alias)] = uid
 
 
+#: 旧事件字典中可以经 ``x-rtc:*`` 无损回写的字段（不含 start/end/status/rrule/title/description）。
+_LEGACY_EXT_KEYS: tuple[str, ...] = (
+    "kind",
+    "owner",
+    "deadline",
+    "reminderPolicy",
+    "aliases",
+    "categories",
+    "expectFires",
+    "unknown",
+    "rev",
+    "source",
+    "summary",
+    "createdAt",
+    "updatedAt",
+    "dtstamp",
+    "crossYear",
+    "tzid",
+)
+
+
+def _patch_jsc_event(
+    orig: dict[str, Any], base: dict[str, Any], old: dict[str, Any]
+) -> dict[str, Any]:
+    """#373：仅按旧字典差异修补目标 JSC 对象，不重建全库、不丢标准字段与时区。
+
+    ``orig`` 是账本里的 JSC 对象，``base`` 是它投影出的旧字典基线，``old`` 是调用方
+    修改后的旧字典。未变动的标准字段（``privacy`` / ``alerts`` / ``alertOverrides`` /
+    ``recurrenceOverrides`` / ``excludedRecurrenceRules`` / 原始 ``duration`` / ``timeZone``）
+    原样保留；只有 start/end 真变了才重算名义 duration。
+    """
+    import rtc_jscalendar as jsc
+    import rtc_jscalendar_store as store
+
+    patched = dict(orig)
+    time_zone = str(orig.get("timeZone") or "Etc/UTC")
+    utc_form = str(orig["start"]).endswith("Z")
+
+    if old.get("start") != base.get("start") or old.get("end") != base.get("end"):
+        start_wall = store._instant_to_wall_iso(str(old["start"]), time_zone)
+        end_wall = store._instant_to_wall_iso(str(old.get("end") or old["start"]), time_zone)
+        start_dt = datetime.fromisoformat(start_wall)
+        end_dt = datetime.fromisoformat(end_wall)
+        if end_dt <= start_dt:
+            raise ValueError("end 必须晚于 start")
+        patched["start"] = f"{start_wall}Z" if utc_form else start_wall
+        patched["duration"] = jsc._format_duration(end_dt - start_dt)
+
+    if old.get("title") != base.get("title") or old.get("summary") != base.get("summary"):
+        title = old.get("title") or old.get("summary")
+        if title:
+            patched["title"] = str(title)
+        else:
+            patched.pop("title", None)
+    if old.get("description") != base.get("description"):
+        if old.get("description"):
+            patched["description"] = str(old["description"])
+        else:
+            patched.pop("description", None)
+
+    if old.get("status") != base.get("status"):
+        patched["status"] = store._legacy_status_to_jsc(old.get("status"))
+        patched["x-rtc:status"] = old.get("status") or "scheduled"
+
+    if old.get("rrule") != base.get("rrule"):
+        rrule_text = old.get("rrule")
+        if rrule_text:
+            patched["x-rtc:rrule"] = rrule_text
+            if not (patched.get("recurrenceOverrides") or patched.get("excludedRecurrenceRules")):
+                rule = store._rrule_string_to_rule(str(rrule_text))
+                patched["recurrenceRules"] = [rule] if rule is not None else []
+        else:
+            patched.pop("x-rtc:rrule", None)
+            patched.pop("recurrenceRules", None)
+
+    for key in _LEGACY_EXT_KEYS:
+        if old.get(key) != base.get(key):
+            ext_key = f"x-rtc:{key}"
+            value = old.get(key)
+            if value is None:
+                patched.pop(ext_key, None)
+            else:
+                patched[ext_key] = value
+
+    jsc.validate_event(patched)
+    return patched
+
+
 def save_events(workspace: Path, envelope: dict[str, Any]) -> None:
     """原子落盘影子账本：临时文件 + fsync + ``os.replace``。只碰自己的影子文件。
 
     已迁移（#182 P4）工作区把事件定义落进 JSCalendar 对象账本；旧影子文件不再双写。
+    #373：读原账本后只修补 / 新增目标对象，不做 ``jsc_to_legacy`` → ``legacy_to_jsc``
+    全库往返，避免静默清空 JSCalendar 标准字段、吞掉 ``P1M`` 时长并重写时区。
     """
     import rtc_jscalendar_store as store
 
     if store.is_migrated(workspace):
-        jsc_env = store.empty_envelope()
-        time_zone = _routine_timezone(workspace)
+        jsc_env = store.load_store(workspace, strict=True)
+        baseline = {
+            str(ev["uid"]): store.jsc_to_legacy(ev) for ev in store.all_events(jsc_env)
+        }
         for old in all_events(envelope):
-            try:
-                store.upsert_event(jsc_env, store.legacy_to_jsc(old, time_zone=time_zone))
-            except Exception as e:
-                raise ValueError(f"事件 {old.get('uid')!r} 转 JSCalendar 失败：{e}") from e
+            uid = str(old["uid"])
+            orig = store.get_event(jsc_env, uid)
+            base = baseline.get(uid)
+            if orig is not None and base is not None:
+                if old == base:
+                    continue
+                try:
+                    store.upsert_event(jsc_env, _patch_jsc_event(orig, base, old))
+                except Exception as e:
+                    raise ValueError(f"事件 {uid!r} 写回 JSCalendar 失败：{e}") from e
+            else:
+                time_zone = str(old.get("tzid") or _routine_timezone(workspace))
+                try:
+                    store.upsert_event(jsc_env, store.legacy_to_jsc(old, time_zone=time_zone))
+                except Exception as e:
+                    raise ValueError(f"事件 {uid!r} 转 JSCalendar 失败：{e}") from e
         store.save_store(workspace, jsc_env)
         return
 
