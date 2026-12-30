@@ -304,6 +304,13 @@ def _wall_from_raw(raw: str) -> datetime:
         raise IcsConversionError(f"ICS 日期时间非法：{raw!r}") from exc
 
 
+def _extended_utc(stamp: str) -> str:
+    """把 ICS ``CREATED`` / ``LAST-MODIFIED`` 的紧凑 UTC 还原成 JSCalendar UTCDateTime。"""
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z", stamp):
+        return stamp
+    return _wall_from_raw(stamp).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 # --------------------------------------------------------------------------- #
 # x-rtc:* ↔ X-RTC-*
 # --------------------------------------------------------------------------- #
@@ -607,10 +614,10 @@ def vevent_to_jsc(vevent: dict[str, Any]) -> dict[str, Any]:
 
     created = ics._first(props, "CREATED")
     if created:
-        event["created"] = _compact_utc(created)
+        event["created"] = _extended_utc(created)
     updated = ics._first(props, "LAST-MODIFIED")
     if updated:
-        event["updated"] = _compact_utc(updated)
+        event["updated"] = _extended_utc(updated)
 
     event.update(_collect_x_rtc(props))
 

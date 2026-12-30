@@ -62,9 +62,10 @@ _RECURRING_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"每年|每月|每周|每天|每日|每逢|每个|每\s*\d"),
 )
 
-# 即使打开周期开关也不猜：需要工作日历 / BYSETPOS / 相对月末 / 第 N 周定位。
-# 「每个工作日」是封闭词表内的特例（周一至周五），不在此拒绝；裸「工作日」仍拒绝。
-_RE_RECURRING_REJECTED = re.compile(r"(?<!每个)工作日|节假日|最后一个|第\s*\d+\s*周|隔周|每两")
+# 即使打开周期开关也不猜：裸「工作日」/「节假日」无确定口径、每月最后一个周几（非工作日）
+# 尚未收录；「每个工作日」「每月最后一个工作日」「每年第 N 周的周几」「隔周 / 每两周」
+# 已由 T-014 落地，不在此拒绝。
+_RE_RECURRING_REJECTED = re.compile(r"(?<!每个)(?<!最后一个)(?<!每)工作日|节假日|最后一个(?!工作日)")
 
 # 周期表达形状（封闭词表）。
 _RE_WORKDAY = re.compile(r"每个?工作日")
@@ -73,6 +74,11 @@ _RE_DAILY = re.compile(r"每天|每日")
 _RE_MONTHLY = re.compile(r"每月(?P<day>\d{1,2})\s*(号|日)")
 _RE_YEARLY = re.compile(r"每年(?P<mon>\d{1,2})\s*月(?P<day>\d{1,2})\s*(?:日|号)")
 _RE_EVERY_N = re.compile(r"每(?P<n>\d+)\s*(?P<unit>个月|天|周|月)")
+_RE_BIWEEKLY = re.compile(
+    r"隔周(?:周)?(?P<wds1>[一二三四五六日天]+)?|每两周(?:周)?(?P<wds2>[一二三四五六日天]+)?"
+)
+_RE_MONTHLY_LAST_WORKDAY = re.compile(r"每月最后一个工作日")
+_RE_YEARLY_NTH_WEEK = re.compile(r"每年第(?P<n>\d+|[一二三四五六七八九十]+)周的?周(?P<wd>[一二三四五六日天])")
 
 # 周期短语里出现“或者 / 直到年底”这类附加条件时，封闭词表无法完整表达，
 # 必须整句拒绝，不能只认前半段再悄悄换成另一条规则（含单字连接词「或/和/及/与」）。
@@ -171,6 +177,8 @@ class ParsedTime:
         kind: ``once``（一次性）或 ``recurring``（周期）。
         rrule: 周期事件的 RFC 5545 RRULE 字符串；一次性为 ``None``。
         dtstart: 周期事件首个 occurrence 的 tz-aware datetime；一次性等于 ``moment``。
+        used_default_clock: 只读标记：短语未给时刻而按默认 09:00 落定时为 ``True``，
+            供入口层显式提示用户确认或改写时刻；显式时刻与继承 now 时分为 ``False``。
     """
 
     moment: datetime
@@ -181,6 +189,7 @@ class ParsedTime:
     kind: str = "once"
     rrule: str | None = None
     dtstart: datetime | None = None
+    used_default_clock: bool = False
 
     @property
     def hhmm(self) -> str:
@@ -202,9 +211,10 @@ _UNSUPPORTED_REASON_DISABLED = (
     "待 L2 排程层接入；当前入口只登记一次性提醒。"
 )
 _UNSUPPORTED_REASON_SHAPE = (
-    "现有契约不支持：需要工作日历、BYSETPOS、相对月末或「第 N 周的周几」等规则"
-    "（如每月最后一个工作日、每年第 3 周的周三、工作日、节假日、隔周）；"
-    "封闭词表内只支持天 / 周 / 月 / 年，以及每 N 天 / 周 / 月的确定性 RRULE。"
+    "现有契约不支持：需要工作日历或 BYSETPOS 的其它规则（如每月最后一个周五）、"
+    "裸「工作日」/「节假日」等无确定口径的表达；"
+    "封闭词表内支持天 / 周 / 月 / 年、每 N 天 / 周 / 月、隔周 / 每两周、"
+    "每月最后一个工作日与每年第 N 周的周几。"
 )
 
 
@@ -492,6 +502,8 @@ def _recurring_result(
     now_local: datetime,
     zone: tzinfo,
     raw: str,
+    *,
+    used_default_clock: bool = False,
 ) -> ParsedTime:
     moment = _combine(anchor, clock, zone)
     dtstart = moment
@@ -504,19 +516,104 @@ def _recurring_result(
         kind="recurring",
         rrule=rrule,
         dtstart=dtstart,
+        used_default_clock=used_default_clock,
     )
+
+
+def _next_rrule_occurrence(rrule_text: str, start: datetime, now_local: datetime) -> datetime:
+    """复用排程层展开引擎算首个 occurrence，保证解析结果与 RRULE 展开同源。"""
+    import rtc_rrule as rrule
+
+    try:
+        parsed = rrule.parse_rrule(rrule_text)
+        hits = rrule.expand_occurrences(start, parsed, now_local, now_local + timedelta(days=366 * 10))
+    except rrule.RruleError as exc:
+        raise NluError(f"周期规则展开失败：{exc}") from exc
+    if not hits:
+        raise NluError(f"周期规则 {rrule_text!r} 在可行范围内找不到下一次 occurrence")
+    return hits[0]
 
 
 def _match_recurring(text: str, now_local: datetime, zone: tzinfo, raw: str) -> ParsedTime | None:
     """识别封闭词表内的周期形状；不是周期短语返回 ``None``。"""
     today = now_local.date()
-    clock = _match_clock(text) or time(9, 0)
+    explicit_clock = _match_clock(text)
+    used_default_clock = explicit_clock is None
+    clock = explicit_clock or time(9, 0)
+
+    biweekly = _RE_BIWEEKLY.search(text)
+    if biweekly:
+        chars = biweekly.group("wds1") or biweekly.group("wds2") or ""
+        biweekly_rfc: list[str] = []
+        biweekly_idxs: list[int] = []
+        biweekly_seen: set[str] = set()
+        for char in chars:
+            if char in _WEEKDAY_CN and char not in biweekly_seen:
+                biweekly_seen.add(char)
+                biweekly_idxs.append(_WEEKDAY_CN[char])
+                biweekly_rfc.append(_WEEKDAY_RFC[char])
+        if biweekly_idxs:
+            anchor = min(_next_weekly(today, idx, clock, now_local, zone) for idx in biweekly_idxs)
+            rrule_text = f"FREQ=WEEKLY;INTERVAL=2;BYDAY={','.join(biweekly_rfc)}"
+        else:
+            anchor = _next_weekly(today, today.weekday(), clock, now_local, zone)
+            rrule_text = "FREQ=WEEKLY;INTERVAL=2"
+        return _recurring_result(
+            rrule_text, anchor, clock, now_local, zone, raw, used_default_clock=used_default_clock
+        )
+
+    if _RE_MONTHLY_LAST_WORKDAY.search(text):
+        # 每月最后一个工作日：BYDAY 全周 + 中国法定节假日/调休过滤 + BYSETPOS=-1。
+        rrule_text = "FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR,SA,SU;BYSETPOS=-1;X-RTC-CALENDAR=CN-WORKDAY"
+        start = datetime.combine(date(today.year, today.month, 1), clock, tzinfo=zone)
+        hit = _next_rrule_occurrence(rrule_text, start, now_local)
+        return _recurring_result(
+            rrule_text,
+            hit.date(),
+            hit.time().replace(second=0, microsecond=0),
+            now_local,
+            zone,
+            raw,
+            used_default_clock=used_default_clock,
+        )
+
+    nth_week = _RE_YEARLY_NTH_WEEK.search(text)
+    if nth_week:
+        # 第 1 周 = 1 月 1 日所在周（周一为周起点）；每周恰含一个该周几，
+        # 故「第 N 周的周 X」= 当年第 N 个周 X（BYSETPOS=N）。
+        try:
+            n = _cn_to_int(nth_week.group("n"))
+        except (KeyError, ValueError) as exc:
+            raise NluError(f"每年第 {nth_week.group('n')} 周无法识别：{exc}") from exc
+        if not 1 <= n <= 53:
+            raise NluError(f"每年第 {n} 周越界（周 1-53）")
+        wd = nth_week.group("wd")
+        rrule_text = f"FREQ=YEARLY;BYDAY={_WEEKDAY_RFC[wd]};BYSETPOS={n}"
+        start = datetime.combine(date(today.year, 1, 1), clock, tzinfo=zone)
+        hit = _next_rrule_occurrence(rrule_text, start, now_local)
+        return _recurring_result(
+            rrule_text,
+            hit.date(),
+            hit.time().replace(second=0, microsecond=0),
+            now_local,
+            zone,
+            raw,
+            used_default_clock=used_default_clock,
+        )
 
     if _RE_WORKDAY.search(text):
         # 「每个工作日」= 周一至周五；中国法定节假日/调休由 rtc_holidays 在排程层修正。
         workdays = [0, 1, 2, 3, 4]
         anchor = min(_next_weekly(today, day_idx, clock, now_local, zone) for day_idx in workdays)
-        return _recurring_result("FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR", anchor, clock, now_local, zone, raw)
+        return _recurring_result(
+            "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR",
+            anchor,
+            clock,
+            now_local,
+            zone,
+            raw,
+            used_default_clock=used_default_clock,
+        )
 
     weekly = _RE_WEEKLY.search(text)
     if weekly:
@@ -533,11 +630,21 @@ def _match_recurring(text: str, now_local: datetime, zone: tzinfo, raw: str) -> 
         if not idxs:
             return None
         anchor = min(_next_weekly(today, idx, clock, now_local, zone) for idx in idxs)
-        return _recurring_result(f"FREQ=WEEKLY;BYDAY={','.join(rfc)}", anchor, clock, now_local, zone, raw)
+        return _recurring_result(
+            f"FREQ=WEEKLY;BYDAY={','.join(rfc)}",
+            anchor,
+            clock,
+            now_local,
+            zone,
+            raw,
+            used_default_clock=used_default_clock,
+        )
 
     if _RE_DAILY.search(text):
         anchor = _future_today_or_next(today, clock, now_local, zone)
-        return _recurring_result("FREQ=DAILY", anchor, clock, now_local, zone, raw)
+        return _recurring_result(
+            "FREQ=DAILY", anchor, clock, now_local, zone, raw, used_default_clock=used_default_clock
+        )
 
     monthly = _RE_MONTHLY.search(text)
     if monthly:
@@ -545,7 +652,15 @@ def _match_recurring(text: str, now_local: datetime, zone: tzinfo, raw: str) -> 
         if not 1 <= day <= 31:
             raise NluError(f"每月 {day} 号越界（日 1-31）")
         anchor = _next_monthly(today, day, clock, now_local, zone)
-        return _recurring_result(f"FREQ=MONTHLY;BYMONTHDAY={day}", anchor, clock, now_local, zone, raw)
+        return _recurring_result(
+            f"FREQ=MONTHLY;BYMONTHDAY={day}",
+            anchor,
+            clock,
+            now_local,
+            zone,
+            raw,
+            used_default_clock=used_default_clock,
+        )
 
     yearly = _RE_YEARLY.search(text)
     if yearly:
@@ -561,6 +676,7 @@ def _match_recurring(text: str, now_local: datetime, zone: tzinfo, raw: str) -> 
             now_local,
             zone,
             raw,
+            used_default_clock=used_default_clock,
         )
 
     every_n = _RE_EVERY_N.search(text)
@@ -579,7 +695,15 @@ def _match_recurring(text: str, now_local: datetime, zone: tzinfo, raw: str) -> 
             anchor = _next_monthly(today, today.day, clock, now_local, zone)
             freq = "MONTHLY"
         interval = f";INTERVAL={n}" if n > 1 else ""
-        return _recurring_result(f"FREQ={freq}{interval}", anchor, clock, now_local, zone, raw)
+        return _recurring_result(
+            f"FREQ={freq}{interval}",
+            anchor,
+            clock,
+            now_local,
+            zone,
+            raw,
+            used_default_clock=used_default_clock,
+        )
 
     return None
 
@@ -677,12 +801,14 @@ def parse_phrase(
         raise NluError(f"无法识别的时间短语：{phrase!r}（不在 L0/L1 支持范围内）")
 
     target_date = anchor if anchor is not None else today
+    used_default_clock = False
     if clock is None:
         # 无时刻时的默认口径（写进文档，不许临场猜）：
         #   - 纯天数偏移（今天 / 明天 / N 天后）：继承 now 的当前时分；
-        #   - 周 / 月锚点：默认上午 09:00。
+        #   - 周 / 月锚点：默认上午 09:00，并打只读标记供入口显式提示用户确认 / 改写。
         if anchor_kind in ("weekday", "monthday"):
             clock = time(9, 0)
+            used_default_clock = True
         else:
             clock = local_now.time().replace(second=0, microsecond=0)
 
@@ -696,4 +822,5 @@ def parse_phrase(
         kind="once",
         rrule=None,
         dtstart=moment,
+        used_default_clock=used_default_clock,
     )

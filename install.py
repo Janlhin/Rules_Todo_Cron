@@ -1383,9 +1383,8 @@ def _run_install(args: argparse.Namespace, journal: _InstallJournal) -> int:
     if not dry_run:
         scripts_dir.mkdir(parents=True, exist_ok=True)
     # 拷贝清单按 code/ 实际 *py 枚举，不再手写：模块会新增，手写清单必然漏
-    # （`rtc_ics.py` 就这么漏过一次——装完宿主的 `ics` 命令直接没有）。`metrics.mjs`
-    # 是可选旁路统计，不是 .py 但同样必须拷，否则技能里的 node 调用摸空。
-    to_copy = sorted(p.name for p in code_src.glob("*.py")) + ["metrics.mjs"]
+    # （`rtc_ics.py` 就这么漏过一次——装完宿主的 `ics` 命令直接没有）。
+    to_copy = sorted(p.name for p in code_src.glob("*.py"))
     for fname in to_copy:
         src = code_src / fname
         if not src.is_file():

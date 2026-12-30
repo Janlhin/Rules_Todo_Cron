@@ -5935,7 +5935,7 @@ def main(argv: list[str] | None = None) -> int:
     saw.add_argument(
         "--format",
         choices=["follow", "summary", "report", "report-fallback", "none"],
-        help="窗口类型；none = 清除已有类型",
+        help="窗口类型；none = CLI 清除哨兵，删除已有 format 键、不写入 routines.json（不在 schema 枚举中）",
     )
     saw.add_argument("--update", action="store_true", help="更新已有窗口（字段级合并）")
     saw.add_argument("--dry-run", action="store_true", help="只打印将要写入的窗口，不落盘")

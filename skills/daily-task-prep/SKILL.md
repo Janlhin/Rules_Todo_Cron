@@ -36,16 +36,6 @@ description: 每日 {{CUTOVER_TIME}} 日切。归档昨天完成项、把到期�
 
 写 `{{STATE_DIR}}/alarms.json` 前把旧文件复制成 `alarms.json.bak`（覆盖式，只留一份）。写坏了还能回退。
 
-**写完之后顺手落账（可选，失败就跳过）**：
-
-```
-node {{CODE_DIR}}/metrics.mjs sync past --state {{STATE_DIR}}
-```
-
-它把"今天以前"的窗口写进 `metrics.db`。这一步是**单向旁路**：只读 `{{STATE_DIR}}/alarms.json`、只写自己的库，不参与提醒。报错不要重试、不要修，继续往下走。
-
-为什么放在这里：prep 是唯一会压缩 `history` 的角色，压缩前后是同一轮，落账最不容易漏。20:00 总结还会再跑一次全量（幂等），双保险。
-
 ## §3 昨天的窗口怎么办
 
 昨天遗留的 `pending` / `ringing`：

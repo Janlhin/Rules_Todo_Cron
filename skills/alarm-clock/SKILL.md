@@ -262,7 +262,7 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} remove-window --window 
 python {{CODE_DIR}}/rtc_once.py 15:00 "用户说的事" --workspace {{WORKSPACE_DIR}}
 ```
 
-- 退出码 `0` → 回一句 `加好了，15:00 提醒你。`
+- 退出码 `0` → 按 stdout 的窗口口径回复，**不要自己承诺准点**：例如 stdout 显示「窗口 15:00–15:05，最迟约 15:07 前发出（rtc-due 每 5 分钟一次）」时，回 `加好了，窗口 15:00–15:05，最迟约 15:07 前发出（rtc-due 每 5 分钟一次）。`
 - 非 `0` → 把 stderr 的原话告诉用户，并说「没加上」——**不许说「已设置」**。
 - 要指定别的日期：加 `--date YYYY-MM-DD`。
 
@@ -280,6 +280,12 @@ python {{CODE_DIR}}/rtc_once.py 15:00 "用户说的事" --workspace {{WORKSPACE_
 
 > ⚠️ 不要自己建定时任务，不要写 `rules/routines.json`，不要往 `state/*.json` 里塞窗口。
 > 三种「一次性提醒」的 JSON 写法属于代码，不属于你；你只需要会用上面那条命令。
+
+**「每 N 月 / 月末」的语义（#299）**：本包不提供 `--every-months` / `--by-month-day last` 这类周期参数，也不把这类短语解析成周期窗口。用户说「每三个月的月末提醒一次」时，由你按**具体日历日**拆成若干条一次性提醒，逐条跑上面的 `rtc_once.py HH:MM "文案" --date YYYY-MM-DD`：
+
+- 日期按日历核算（如 3/31、6/30、9/30、12/31），先向用户确认这批日期，再逐条登记；每条成功后按 stdout 回显的日期与 `id` 当场核对；
+- 不自动续排：这一轮登记完即止，下一轮需要时由用户再次确认；
+- 不得把「每 N 月 / 月末」硬塞进周期窗口，也不得手改 `rules/routines.json`。
 
 ## §3.1 事件 `create`：自然语言时间只走 `--when`
 

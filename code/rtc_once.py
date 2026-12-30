@@ -147,6 +147,7 @@ def _main() -> int:
     target: date
     clock_str: str
     date_iso: str
+    used_default_clock = False
     if re.fullmatch(r"\d{1,2}:\d{2}", args.at):
         # 既有 HH:MM 路径。「今天」按工作区时区算，与 plan 的清理口径一致；
         # 进程本地是 UTC 时不能用 date.today()，否则跨午夜后会被当成过期清掉。
@@ -174,6 +175,7 @@ def _main() -> int:
         hh, mm = parsed.clock.hour, parsed.clock.minute
         clock_str = parsed.hhmm
         date_iso = parsed.date_iso
+        used_default_clock = parsed.used_default_clock
         if parsed.crosses_midnight:
             print("提示：该提醒落在另一个日历日（跨天）。", file=sys.stderr)
 
@@ -287,7 +289,17 @@ def _main() -> int:
             print(f"警告：合并既有状态失败（{exc}），请检查 state/alarms.json", file=sys.stderr)
 
     print(f"已登记：{iso} {start}–{end} 「{args.label}」一次性，id={wid}")
+    if used_default_clock:
+        print(
+            "提示：未指定时刻，已按默认 09:00 登记；如需改时刻，请在短语中写明时刻"
+            "（如「下周三下午3点」），或改用 HH:MM 位置参数配合 --date。"
+        )
     print("到点由 cron 的 rtc-due 自动投递；此处不会手动触发 due。")
+    # 延迟口径透明化（#296 / #297 H）：90 秒宽限向上取整到分钟，给出「最迟约」而非精确承诺。
+    # 准点投递由软件版（#184）另行解决，本 Python 规则包不承诺分钟内的精确时刻。
+    latest_min = min(end_min + 2, 23 * 60 + 59)
+    latest = f"{latest_min // 60:02d}:{latest_min % 60:02d}"
+    print(f"窗口 {start}–{end}，最迟约 {latest} 前发出（rtc-due 每 5 分钟一次）。")
     return 0
 
 

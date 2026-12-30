@@ -12,11 +12,12 @@
 | 格式检查 | `python -m ruff format --check code install.py` | 退出码 0 |
 | 类型检查 | `python -m mypy code install.py` | 退出码 0 |
 | 死代码检查 | `python -m vulture code install.py --min-confidence 60 --ignore-names row_factory --exclude code/tests` | 退出码 0 |
+| 重复代码检查 | `pwsh -NoLogo -NoProfile -File scripts/check-duplication.ps1` | 退出码 0（重复率 < 3%） |
 | 安装器冒烟 | `python install.py --workspace ./_smoke-ws --dry-run` | 退出码 0 |
 | 文档命令门禁 | `pwsh -NoLogo -NoProfile -File scripts/verify-docs.ps1` | 退出码 0 |
 | 启用 Git 钩子（每台机器一次） | `pwsh -NoLogo -NoProfile -File scripts/install-hooks.ps1` | `core.hooksPath = .husky` |
 
-`verify.ps1` 是唯一验收入口；它内部按「快 → 慢」排：脚本基线 → 根白名单 → 冲突标记 → 文档链接 → SemVer → 文档命令 → 格式 → Lint → 类型 → 死代码 → 测试 + 覆盖率（语句 80 / 分支 70 双判定） → 安装器冒烟。`-Fast` 只跑静态部分（钩子用），`-SkipStatic` 只跑测试、覆盖率与冒烟（CI 的 test 层用）。CI 分两层：`static` 跑 `-Fast`，`test` 矩阵跑 `-SkipStatic`。
+`verify.ps1` 是唯一验收入口；它内部按「快 → 慢」排：脚本基线 → 根白名单 → 冲突标记 → 文档链接 → SemVer → 文档命令 → 格式 → Lint → 类型 → 死代码 → 重复代码（< 3%） → 测试 + 覆盖率（语句 80 / 分支 70 双判定） → 安装器冒烟。`-Fast` 只跑静态部分（钩子用），`-SkipStatic` 只跑测试、覆盖率与冒烟（CI 的 test 层用）。CI 分两层：`static` 跑 `-Fast`，`test` 矩阵跑 `-SkipStatic`。
 
 ## 项目约定
 
@@ -95,7 +96,7 @@
 ## 两种「冗余」不是一回事
 
 - **校验冗余**（保留，只增不减）：同一类缺陷至少两条独立拦截路径。不许以「两个工具报同一件事」为由合并掉一条。
-- **代码冗余**（按时清理）：死代码、重复实现、注释掉的代码块。死代码由 `vulture` 增量拦，重复代码与注释块按定期节点清（`TASKS.md` T-009）。
+- **代码冗余**（按时清理）：死代码、重复实现、注释掉的代码块。死代码由 `vulture` 增量拦，重复代码由 `pylint duplicate-code` 增量拦（< 3%，见 D-026），注释块按定期节点清。
 - 判定冲突时以本条为准：拦缺陷的重复是资产，占地方的重复是负债。
 
 ## 未启用的通道（写理由，不沉默略过）
@@ -107,7 +108,7 @@
 | 运行期 schema 校验 | 已启用 | `argparse` + `contract/*.schema.json`（等价于 Zod 通道） |
 | AI 代码审查 | 未接入 | 误报率未测；接入前先做历史 PR 回放，未达标不启用合并阻断 |
 | 发布前七项审查 | 不适用 | 本轮不分发制品；一旦产出可分发物即按发布前流程执行 |
-| 重复代码度量 | 待定 | 工具未选定，见 `TASKS.md` T-009 |
+| 重复代码度量 | 已启用 | `pylint duplicate-code`，重复率 < 3%，见 `DECISIONS.md` D-026 |
 
 ## 校验矩阵（本项目）
 
