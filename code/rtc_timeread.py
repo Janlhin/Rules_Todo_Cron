@@ -28,6 +28,7 @@ from typing import Any
 
 import rtc_clock
 import rtc_core as core
+import rtc_db as state_db
 import rtc_logcontract as logcontract
 
 TIME_READ_NAME = "time-read.jsonl"
@@ -72,6 +73,8 @@ def _append_line(payload: dict[str, Any]) -> None:
             os.fsync(fd)
         finally:
             os.close(fd)
+        # 同一把锁内同步落 rtc.db；rtc_db 无项目内依赖，不引入循环导入（#367）。
+        state_db.append_time_read_event(core.WORKSPACE, payload)
 
 
 def record(
@@ -134,12 +137,18 @@ def format_deviation(stale_ms: int) -> str:
 
 
 def _as_datetime(raw: Any) -> datetime | None:
+    """解析本模块自身写入的 RFC 3339/9557 时间戳（含 ``[IANA]`` 注解）。"""
     if not isinstance(raw, str) or not raw.strip():
         return None
     try:
-        return datetime.fromisoformat(raw)
+        parsed = logcontract.parse_timestamp(raw)
     except ValueError:
+        print(f"time-read: 记录时间戳无法解析（{raw!r}），统计时跳过该条", file=sys.stderr)
         return None
+    if parsed.tzinfo is None:
+        print(f"time-read: 记录时间戳缺少时区偏移（{raw!r}），统计时跳过该条", file=sys.stderr)
+        return None
+    return parsed
 
 
 def _read_rows() -> list[dict[str, Any]]:
@@ -149,10 +158,12 @@ def _read_rows() -> list[dict[str, Any]]:
         return []
     out: list[dict[str, Any]] = []
     try:
-        lines = p.read_text(encoding="utf-8").splitlines()
+        lines = p.read_text(encoding="utf-8").split("\n")
     except OSError:
         return []
     for raw in lines:
+        if raw.endswith("\r"):
+            raw = raw[:-1]
         if not raw.strip():
             continue
         try:

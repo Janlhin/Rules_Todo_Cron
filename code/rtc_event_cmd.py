@@ -166,6 +166,20 @@ def _parse_date_arg(raw: str, what: str) -> str:
     return raw
 
 
+def _validate_rrule_arg(raw: str | None) -> str | None:
+    """结构化 --rrule 必须能被 RFC 5545 解析器无损解析，杜绝注入与放宽。"""
+    import rtc_rrule
+
+    text = (raw or "").strip() or None
+    if text is None:
+        return None
+    try:
+        rtc_rrule.parse_rrule(text)
+    except rtc_rrule.RruleError as exc:
+        raise core.Validation(f"--rrule 不是合法 RFC 5545 规则：{exc}") from exc
+    return text
+
+
 def _positive_minutes(value: int | None, what: str) -> int | None:
     if value is None:
         return None
@@ -347,9 +361,7 @@ def cmd_event_create(args: argparse.Namespace) -> int:
         if end <= start:
             raise core.Validation("create: --end 必须晚于 --start")
         _guard_structured_times("create", start, end, now=now, tz=tz, routine=routine)
-        rrule = args.rrule or None
-        if rrule is not None and not rrule.strip():
-            rrule = None
+        rrule = _validate_rrule_arg(args.rrule)
         used_default_clock = False
 
     owner = _parse_owner(args.owner)
@@ -453,7 +465,7 @@ def cmd_event_edit(args: argparse.Namespace) -> int:
     if args.deadline is not None:
         ev["deadline"] = _parse_date_arg(args.deadline, "deadline") if args.deadline else None
     if args.rrule is not None:
-        rrule = args.rrule.strip() or None
+        rrule = _validate_rrule_arg(args.rrule)
         ev["rrule"] = rrule
         ev["kind"] = "recurring" if rrule else "once"
 

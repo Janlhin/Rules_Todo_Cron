@@ -836,5 +836,120 @@ class TestStructuredTimeGuard(_WorkspaceCase):
         self.assertIn("2026-11-29T15:00:00+08:00[Asia/Shanghai]", out)
 
 
+class TestMigratedWritePreservesJscFields(_WorkspaceCase):
+    """#373：已迁移工作区事件写命令不得经 legacy 往返清空 JSCalendar 标准字段。"""
+
+    def setUp(self):
+        super().setUp()
+        self.write_routine()
+        self.manifest = jsc_store.manifest_path(self.ws)
+        self.manifest.parent.mkdir(parents=True, exist_ok=True)
+        self.manifest.write_text("{}", encoding="utf-8")
+        self.rich_uid = "550e8400-e29b-41d4-a716-446655440000@rtc-kit"
+        self.utc_uid = "550e8400-e29b-41d4-a716-446655440001@rtc-kit"
+        self.rich = {
+            "@type": "Event",
+            "uid": self.rich_uid,
+            "start": "2026-12-01T09:00:00",
+            "timeZone": "Asia/Shanghai",
+            "duration": "P1M",
+            "title": "月度复盘",
+            "status": "confirmed",
+            "privacy": "private",
+            "alerts": [{"action": "display", "trigger": "-PT15M", "relatedTo": "start"}],
+            "alertOverrides": {
+                "2026-12-08T09:00:00": {"action": "display", "trigger": "-PT5M", "relatedTo": "start"}
+            },
+            "recurrenceOverrides": {"2026-12-15T09:00:00": {"status": "cancelled"}},
+            "excludedRecurrenceRules": ["2026-12-25T09:00:00"],
+            "x-rtc:status": "scheduled",
+            "x-rtc:summary": "月度复盘",
+            "x-rtc:aliases": ["monthly"],
+        }
+        self.utc_event = {
+            "@type": "Event",
+            "uid": self.utc_uid,
+            "start": "2026-12-02T10:00:00Z",
+            "duration": "PT30M",
+            "title": "UTC 例会",
+            "privacy": "secret",
+            "x-rtc:status": "scheduled",
+        }
+        env = jsc_store.empty_envelope()
+        jsc_store.upsert_event(env, dict(self.rich))
+        jsc_store.upsert_event(env, dict(self.utc_event))
+        jsc_store.save_store(self.ws, env)
+
+    def _jsc(self) -> dict[str, dict]:
+        return {e["uid"]: e for e in jsc_store.all_events(jsc_store.load_store(self.ws, strict=True))}
+
+    def _assert_rich_intact(self, current: dict) -> None:
+        for key in (
+            "privacy",
+            "alerts",
+            "alertOverrides",
+            "recurrenceOverrides",
+            "excludedRecurrenceRules",
+            "timeZone",
+            "duration",
+        ):
+            self.assertEqual(current.get(key), self.rich[key], key)
+
+    def test_create_does_not_rewrite_existing_jsc_objects(self):
+        rc, _, err = self.cli(
+            "create",
+            "--title",
+            "新事件",
+            "--start",
+            START_ISO,
+            "--end",
+            END_ISO,
+            "--now",
+            CREATE_NOW,
+        )
+        self.assertEqual(rc, 0, err)
+        stored = self._jsc()
+        self.assertEqual(len(stored), 3)
+        self.assertEqual(stored[self.rich_uid], self.rich)
+        self.assertEqual(stored[self.utc_uid], self.utc_event)
+
+    def test_edit_complete_cancel_keep_standard_fields_and_p1m_duration(self):
+        rc, _, err = self.cli(
+            "edit", "--uid", self.rich_uid, "--title", "改标题", "--now", CREATE_NOW
+        )
+        self.assertEqual(rc, 0, err)
+        stored = self._jsc()
+        self.assertEqual(stored[self.rich_uid]["title"], "改标题")
+        self._assert_rich_intact(stored[self.rich_uid])
+        self.assertEqual(stored[self.utc_uid], self.utc_event)
+
+        for command in ("cancel", "complete"):
+            rc, _, err = self.cli(command, "--uid", self.rich_uid, "--now", CREATE_NOW)
+            self.assertEqual(rc, 0, err)
+            stored = self._jsc()
+            self._assert_rich_intact(stored[self.rich_uid])
+            self.assertEqual(stored[self.utc_uid], self.utc_event)
+
+    def test_edit_start_end_recomputes_duration_but_keeps_timezone(self):
+        rc, _, err = self.cli(
+            "edit",
+            "--uid",
+            self.rich_uid,
+            "--start",
+            "2026-12-03T09:00:00+08:00",
+            "--end",
+            "2026-12-03T10:15:00+08:00",
+            "--now",
+            CREATE_NOW,
+        )
+        self.assertEqual(rc, 0, err)
+        current = self._jsc()[self.rich_uid]
+        self.assertEqual(current["start"], "2026-12-03T09:00:00")
+        self.assertEqual(current["duration"], "PT1H15M")
+        self.assertEqual(current["timeZone"], "Asia/Shanghai")
+        for key in ("privacy", "alerts", "alertOverrides", "recurrenceOverrides", "excludedRecurrenceRules"):
+            self.assertEqual(current.get(key), self.rich[key], key)
+
+
 if __name__ == "__main__":
     unittest.main()

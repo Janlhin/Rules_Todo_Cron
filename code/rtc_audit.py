@@ -28,6 +28,7 @@ import gzip
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import sys
 from collections.abc import Iterator
@@ -38,6 +39,7 @@ from typing import Any
 
 import rtc_clock
 import rtc_core as core
+import rtc_db as state_db
 import rtc_logcontract as logcontract
 
 __all__ = [
@@ -59,6 +61,11 @@ AUDIT_NAME = "audit.jsonl"
 AUDIT_MAX_BYTES_DEFAULT = 8 * 1024 * 1024
 AUDIT_ARCHIVE_DIR = "archive"
 AUDIT_ARCHIVE_PREFIX = "audit-"
+
+# 轮转名格式：audit-<墙钟>-<单调序号>-<内容哈希>.jsonl.gz；序号保证同秒多次轮转不撞名。
+_ARCHIVE_NAME_RE = re.compile(
+    r"^audit-\d{8}T\d{6}-(\d{6})-[0-9a-f]{8}\.jsonl\.gz$"
+)
 
 # actor 取值：谁做的。
 # - program：确定性 cron / 程序自动写（plan / due / recovery / 预排激活…）
@@ -102,10 +109,20 @@ def archive_paths() -> list[Path]:
     return _archive_paths_for(audit_path())
 
 
+def _next_archive_seq(archive_dir: Path) -> int:
+    """从既有分片推导下一个单调序号，避免同秒撞名或覆盖旧分片。"""
+    seq = 0
+    for p in archive_dir.glob(f"{AUDIT_ARCHIVE_PREFIX}*.jsonl.gz"):
+        m = _ARCHIVE_NAME_RE.match(p.name)
+        if m:
+            seq = max(seq, int(m.group(1)))
+    return seq + 1
+
+
 def _rotate_locked(p: Path, stamp: datetime) -> Path | None:
     """在持有写锁的前提下，把当前审计文件压缩归档并清空当前文件。
 
-    归档名带 UTC 时间戳与内容哈希前缀，保证排序稳定且重复轮转可识别；
+    归档名用轮转墙钟 + 单调序号 + 内容哈希，保证排序稳定且同秒重复轮转不撞名；
     压缩失败时保留当前文件不动，绝不丢审计行。
     """
     try:
@@ -117,7 +134,11 @@ def _rotate_locked(p: Path, stamp: datetime) -> Path | None:
     archive_dir = p.parent / AUDIT_ARCHIVE_DIR
     archive_dir.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha256(raw).hexdigest()[:8]
-    name = f"{AUDIT_ARCHIVE_PREFIX}{stamp.astimezone().strftime('%Y%m%dT%H%M%S')}-{digest}.jsonl.gz"
+    seq = _next_archive_seq(archive_dir)
+    name = (
+        f"{AUDIT_ARCHIVE_PREFIX}{stamp.astimezone().strftime('%Y%m%dT%H%M%S')}"
+        f"-{seq:06d}-{digest}.jsonl.gz"
+    )
     final = archive_dir / name
     if not final.exists():
         tmp = archive_dir / f".{name}.tmp-{os.getpid()}"
@@ -155,9 +176,9 @@ def _append_line(payload: dict[str, Any]) -> None:
     limit = _audit_max_bytes()
     with core._exclusive_file_lock(p):
         if limit and p.exists() and p.stat().st_size >= limit:
-            stamp = _as_datetime(payload.get("ts")) or rtc_clock.now()
+            # 用轮转墙钟而非事件时间命名，避免历史事件时间造成归档名乱序。
             try:
-                _rotate_locked(p, stamp)
+                _rotate_locked(p, rtc_clock.now())
             except OSError as e:
                 print(f"audit: 轮转失败（{type(e).__name__}: {e}），本轮继续写当前文件", file=sys.stderr)
         fd = os.open(
@@ -172,6 +193,9 @@ def _append_line(payload: dict[str, Any]) -> None:
             os.fsync(fd)
         finally:
             os.close(fd)
+        # 同一把锁内同步落 rtc.db：轮转分片与统一库都保留完整事件流（#367）。
+        # rtc_db 无项目内依赖，不会引入循环导入；失败由 record() 统一兜底不阻断主操作。
+        state_db.append_audit_event(core.WORKSPACE, payload)
 
 
 def record(
@@ -230,10 +254,18 @@ def record(
 def _read_lines(p: Path) -> list[str]:
     if not p.exists():
         return []
-    if p.suffix == ".gz":
-        with gzip.open(p, "rt", encoding="utf-8") as fh:
-            return fh.read().splitlines()
-    return p.read_text(encoding="utf-8").splitlines()
+    try:
+        if p.suffix == ".gz":
+            with gzip.open(p, "rt", encoding="utf-8") as fh:
+                text = fh.read()
+        else:
+            text = p.read_text(encoding="utf-8")
+    except (OSError, EOFError, UnicodeDecodeError) as e:
+        # 坏 gzip / 截断分片不拖垮整条回放流，留一行诊断。
+        print(f"audit: 分片 {p.name} 读取失败（{type(e).__name__}: {e}），已跳过", file=sys.stderr)
+        return []
+    # 只按 \n 分行：splitlines() 会切开合法 JSON 字符串里的 U+2028/U+2029。
+    return [line[:-1] if line.endswith("\r") else line for line in text.split("\n")]
 
 
 def read_events(path: Path | None = None) -> list[dict[str, Any]]:
@@ -280,25 +312,34 @@ _STATE_TOP_KEYS = (
 
 
 def _as_datetime(value: Any) -> datetime | None:
+    """解析本模块自身写入的 RFC 3339/9557 时间戳（含 ``[IANA]`` 注解）。"""
     if value is None:
         return None
     if isinstance(value, datetime):
-        return value
+        return value if value.tzinfo is not None else None
     try:
-        return datetime.fromisoformat(str(value))
+        parsed = logcontract.parse_timestamp(str(value))
     except ValueError:
         return None
+    return parsed if parsed.tzinfo is not None else None
 
 
 def _events_up_to(events: list[dict[str, Any]], at: datetime | str | None) -> Iterator[dict[str, Any]]:
     """按落盘顺序筛出 ``ts <= at`` 的事件；``at`` 为空表示全部回放。"""
     cutoff = _as_datetime(at)
+    if at is not None and cutoff is None:
+        print(f"audit: 回放时点无法解析（{at!r}），已放弃按时点过滤", file=sys.stderr)
+        return
     for event in events:
         if cutoff is None:
             yield event
             continue
-        ts = _as_datetime(event.get("ts") or event.get("timestamp"))
-        if ts is not None and ts <= cutoff:
+        raw_ts = event.get("ts") or event.get("timestamp")
+        ts = _as_datetime(raw_ts)
+        if ts is None:
+            print(f"audit: 事件时间戳无法解析（{raw_ts!r}），回放跳过该事件", file=sys.stderr)
+            continue
+        if ts <= cutoff:
             yield event
 
 

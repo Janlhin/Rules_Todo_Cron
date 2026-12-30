@@ -24,7 +24,13 @@ $allowedDirs = @(
 $root = Split-Path -Parent $PSScriptRoot
 Push-Location $root
 try {
-    $entries = @(git ls-files | ForEach-Object { ($_ -split '/')[0] } | Sort-Object -Unique)
+    $tracked = @(git ls-files)
+    if ($LASTEXITCODE -ne 0) {
+        # git ls-files 非 0 = 仓库损坏 / 锁 / 权限问题；不能当成「没有违规」放行
+        [Console]::Error.WriteLine("git ls-files 读取失败（exit $LASTEXITCODE）：无法确认根目录白名单")
+        exit 1
+    }
+    $entries = @($tracked | ForEach-Object { ($_ -split '/')[0] } | Sort-Object -Unique)
     $offenders = @()
     foreach ($e in $entries) {
         if (Test-Path -LiteralPath $e -PathType Container) {
@@ -35,8 +41,12 @@ try {
         }
     }
 
-    $untracked = @(git ls-files --others --exclude-standard | ForEach-Object { ($_ -split '/')[0] } |
-            Sort-Object -Unique)
+    $untrackedRaw = @(git ls-files --others --exclude-standard)
+    if ($LASTEXITCODE -ne 0) {
+        [Console]::Error.WriteLine("git ls-files --others 读取失败（exit $LASTEXITCODE）：无法确认根目录白名单")
+        exit 1
+    }
+    $untracked = @($untrackedRaw | ForEach-Object { ($_ -split '/')[0] } | Sort-Object -Unique)
     foreach ($u in $untracked) {
         if ($allowedFiles -notcontains $u -and $allowedDirs -notcontains $u) {
             $offenders += "$u  (本地新增，尚未登记)"

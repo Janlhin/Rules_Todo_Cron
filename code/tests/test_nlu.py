@@ -523,6 +523,20 @@ class RecurringRejectedShapeCase(unittest.TestCase):
         self._assert_unsupported("每周三或者周五下午三点")
         self._assert_unsupported("每周三下午三点直到年底")
 
+    def test_single_character_conjunctions_and_second_clock_rejected(self):
+        # #374：周期分支必须全句消费，不得静默截断「或 / 和 / 及 / 与」或第二个时刻。
+        for phrase in (
+            "每周一或周三",
+            "每天下午三点或五点",
+            "每周三下午三点或周五",
+            "每周一和周三",
+            "每天下午三点及五点",
+            "每周一与周三",
+            "每天下午三点五点",
+        ):
+            with self.subTest(phrase=phrase):
+                self._assert_unsupported(phrase)
+
 
 class RecurringDisabledByDefaultCase(unittest.TestCase):
     """入口一次性契约：不开 recurring 开关时，周期短语仍按既有契约拒绝（行为不变）。"""
