@@ -1,11 +1,12 @@
-# Rules_Todo_Cron
+# Rules_Todo_Cron（`rtc`）
 
-**一套适配 agent 的「提醒 + 任务 + 判断」规则包。** 它不是另一个 agent，也不是应用或服务——是一组 Markdown 规则、技能说明和机器可读的 JSON Schema，装进任意能执行命令、能配置周期调度的 agent 宿主即可使用；也可以作为将来自行开发软件的规格书。
+**适配 agent 宿主的「提醒 + 任务 + 判断」确定性规则包**：`install.py` 负责接地，`code/rtc.py` 承担时间判定与状态读写（41 个顶层子命令，含 `logs verify` 共 42 个命令入口），宿主只负责周期唤醒与消息投递。
 
-> 简称 **RTC**。GitHub 仓库：[`Janlhin/Rules_Todo_Cron`](https://github.com/Janlhin/Rules_Todo_Cron)。
+> **1.0.0 发布口径**：范围 A —— 以当前 Python 规则包（`rtc.py` 命令面 + JSCalendar 模型）为稳定版，沿用 `Rules_Todo_Cron` / `rtc` 现名发布；改名作为 2.0 破坏性迁移。版本与变更记录见 [`pyproject.toml`](pyproject.toml)、[`CHANGELOG.md`](CHANGELOG.md)。GitHub 仓库：[`Janlhin/Rules_Todo_Cron`](https://github.com/Janlhin/Rules_Todo_Cron)。
 
-- **适用**：能执行本地命令、能配置周期调度、能把输出投递给用户的 agent 宿主。
-- **不适用**：只能聊天、不能跑本地命令、不能定时唤醒的纯窗口。
+- **适用**：能执行本地命令、能配置周期调度（无模型参与）、能把 `stdout` 投递给用户的 agent 宿主。参考接入见 [`platform/hermes.md`](platform/hermes.md) 与 [`platform/openclaw.md`](platform/openclaw.md)。
+- **不适用**：只能聊天、不能跑本地命令或不能定时唤醒的纯对话窗口；也不能把它当常驻服务或独立 App（仓库不监听端口、不管理账号）。
+- **干净模板**：仓库内所有个人信息、真实作息、本机路径与投递目标均为 `{{占位符}}`，不含任何人的实际使用数据。
 
 <table align="center">
   <tr>
@@ -16,183 +17,106 @@
   </tr>
 </table>
 
-> 这个仓库是**干净模板**：所有个人信息、真实作息、本机路径、账号与投递目标都已替换成 `{{占位符}}`。
-> 仓库里没有任何人的实际使用数据。
-
 ---
 
 ## 它解决什么问题
 
-个人助理类 agent 最常见的失败方式，是把「提醒」建模成「N 条一次性定时任务」，于是每天要重建这些任务。重建脚本一出错，提醒全线静默；自动修复器再补一遍，又可能翻倍。最后维护成本超过收益，整套系统被关掉。
+把「提醒」建模成 N 条一次性定时任务，就要每天重建；重建脚本出错会全线静默，自动修复器补一遍又可能翻倍。RTC 的做法是**一条周期触发器覆盖一类重复提醒**，状态存在数据里而不是任务条数里：
 
-RTC 的做法：
+- `rules/routines.json` 决定「何时响」；运行状态统一收在 `state/rtc.db`（兼容镜像随写刷新）
+- `ack` 是一个状态字段，不是「删掉剩余 N 条任务」
+- 判定链路是纯确定性代码，零模型调用；stdout 为空即静默，诊断走 stderr
+- 模型只在用户开口时负责理解自然语言、翻译命令、组织措辞
 
-- **一条周期触发器** 覆盖一类重复提醒，状态存在数据里，不在任务条数里
-- **用户确认（ack）是一个字段**，不是「删掉剩余 N 条任务」
-- **单一真相源、单向依赖**，禁止两个自动修复器互相纠正
-- **定时与状态交给普通代码**，模型只负责理解请求、组织措辞、守住边界
-
----
-
-## 五分钟理解结构
-
-```
-contract/     机器可读契约（JSON Schema）—— 未来写软件时读这里
-rules/        声明式规则 —— 人或模型读，描述「什么重要、能不能自己办、什么时候响」
-skills/       技能说明 —— 告诉 agent 什么时候做什么、怎么说、什么不能做
-templates/    工作区模板 —— 全部是 {{占位符}}，复制后填自己的值
-code/         确定性脚本 —— 时间计算、状态读写、统计
-platform/     运行时适配示例 —— 如何把规则接到某个具体平台
-```
-
-三层分离是核心：**规则是数据，技能是流程，代码是手脚，运行时只是宿主。** 换平台不改写规则；将来做成独立软件，直接消费 `contract/` 里的 schema。
+职责分层与状态机详见 [`docs/architecture.md`](docs/architecture.md)、[`docs/behavior-contract.md`](docs/behavior-contract.md)。
 
 ---
 
-## 快速开始
+## 三分钟上手
 
-以 OpenClaw 为例（其他运行时见 `platform/README.md` 的思路）：
+### 1. 先冒烟，再落地
 
-1. 把 `templates/` 里的 `*.example.md` 复制进工作区，去掉 `.example`，把 `{{...}}` 换成你自己的值
-2. 把 `rules/` 和 `skills/` 放进工作区
-3. 按 `platform/openclaw.md` 建定时任务
-4. 按 `rules/routines.example.md` 填你的时刻表 —— **这是唯一需要你决定的东西**
-
-最小可用版本：一个提醒窗口、一个投递渠道、一个任务清单（状态统一在 `state/rtc.db` 的 `tasks` 表，`state/tasks.db` 是兼容镜像，`tasks.md` 是导出视图）。别一次把功能全开。
-
----
-
-## 只包含四个操作（建议的 v1）
-
-```
-create     添加提醒
-list       列出提醒
-reschedule 改期
-cancel     取消
+```bash
+python install.py --workspace {{WORKSPACE_DIR}} --dry-run
+python install.py --workspace {{WORKSPACE_DIR}} --yes
 ```
 
-主动关心、情绪判断、优先级打分、推测意图——**都不在第一版**。它们应该从稳定的基础上长出来，而不是先写在规则里。
+`install.py` 首次安装探测本机时区并请确认（IANA 名落盘，缺 tzdata 拒绝安装），写出 `rules/routines.json`、部署 `code/` 与 `skills/`，并按需配置本地备份。全部参数见 `python install.py --help`。
 
----
+### 2. 最小工作区
 
-## 改表前先预演（simulate）
+```text
+{{WORKSPACE_DIR}}/
+  rules/routines.json     时刻表（唯一「何时响」真相源，安装器生成；rules/routines.example.md 是填写说明）
+  state/rtc.db            运行唯一真相（账本 / 任务 / 事件 / 历史 / 审计 / 回执，详见 docs/state-rtc-db.md）
+  tasks.md                任务导出视图（真相在 state/rtc.db 的 tasks 表，增删走 rtc tasks）
+  calendar/<YYYY>.ics     RFC 5545 导出出口（不是内部真相）
+```
 
-改 `rules/routines.json` 之后，别等明天被吵到或漏掉才发现问题。预演一条命令就能回答「那天会响几次、几点」：
+先只开一个提醒窗口、一个投递渠道、一个任务清单，确认至少一次真响后再扩展。
+
+### 3. 预演与日常链路
 
 ```bash
 python code/rtc.py --workspace {{WORKSPACE_DIR}} simulate
 python code/rtc.py --workspace {{WORKSPACE_DIR}} simulate --date 2026-11-17
-python code/rtc.py --workspace {{WORKSPACE_DIR}} simulate --date 2026-11-17 --json
+python code/rtc.py --workspace {{WORKSPACE_DIR}} plan
+python code/rtc.py --workspace {{WORKSPACE_DIR}} due
+python code/rtc.py --workspace {{WORKSPACE_DIR}} status --context
 ```
 
+`simulate` 只读，不写账本、不写印章文件，判定复用 `plan` 那套算术（有效期 / `skipDates` / `disabled` / 日期类型 / `expectFires`），结果与真跑一致。`plan` 每天重建当天窗口并顺手预排次日，`due` 每 5 分钟判断命中并打印待投递正文；`status --context` 是每轮注入宿主上下文的权威时间块（只读、fail-open），回答「今天 / 现在 / 今天安排」一律以本轮注入或现跑命令为准。
+
+自然语言时间走 `create --when "<中文短语>"`，由 `rtc_nlu` 基于注入的权威 now 与 IANA 时区确定性解析；结构化 `--start` / `--end` 只给已验证或机器生成的精确值：
+
+```bash
+python code/rtc.py --workspace {{WORKSPACE_DIR}} create --title "看牙" --when "明天下午三点"
 ```
-2026-11-17（周二）预计响 7 次
-  07:00–07:25  起床  6 次  每天
-  15:25–15:29  出门  1 次  一次性
-最早 07:00   最晚 15:25   同一时刻重叠：无
-跳过：meds-pm（已停用）
-```
-
-**只读**：不写 `state/alarms.json`、不写 `routines.json`、不碰印章文件。
-判定用的是 `plan` 那一套（有效期 / `skipDates` / `disabled` / 日期类型 / `expectFires` 算术校验），
-所以预演结果和真跑逐条一致——写两份逻辑迟早会各说一套。
-
-> 可信时间由外部 NTP 唯一时间源提供（批次轮询、quorum 仲裁、健康退避与缓存语义），见 [`docs/ntp-clock.md`](docs/ntp-clock.md)。
-
 
 ---
 
-## 规则怎么复用
+## 命令面分组总览
 
-`contract/` 下的 JSON Schema 定义了三类数据的字段与枚举：
+`python code/rtc.py --help` 列出全部 41 个顶层子命令；`logs verify` 是日志校验子入口，合计 42 个命令入口。子命令名、参数与退出码属于对外契约，完整参数以各子命令 `--help` 为准（[`code/README.md`](code/README.md)）。
+
+| 分组 | 子命令 | 作用 |
+|---|---|---|
+| 时间判定 | `now` `clock` `time-read` `simulate` `plan` `due` `pause` `resume` `checkup` | 权威时间与外部 NTP 状态、时基回读留痕、只读预演、当日排程与命中判定、临时静音、一屏全检查 |
+| 提醒与事件 | `ack` `check` `postpone` `cancel` `complete` `create` `edit` `disable` `enable` `remove-window` `set-time` `add-window` `delivery` `delivery-record` `status` `brief` `touch-tasks` | 确认 / 清单打勾 / 改期 / 取消 / 完成 / 事件 CRUD / 窗口定义 / 投递回执 / 状态与简报注入 |
+| 任务 | `tasks` `tasks-prep` | `state/rtc.db` 的 `tasks` 表增删改查与 `tasks.md` 导出；每日模板落成当天实例 |
+| 查询与导出 | `schedule` `history` `events` `stats` `list` `show` `export` `rebuild-ics` `logs` | 日 / 月 / 区间行程与执行结果、状态迁移、统计、事件合并视图、`.ics` 导出与重建、只追加日志流校验 |
+| 运维与备份 | `backup` `gitarchive` `remote-sync` `metrics` | 本地多盘 zip 冷备、本地 Git 账本、私有远端同步、指标同步与报表 |
+
+`stdout` 为空即静默，诊断走 `stderr`；退出码 `0` 正常 / `2` 状态冲突 / `3` 校验失败或部分应用 / `4` 无匹配窗口。退出码 `3` 的两种语义（拒绝执行 vs `postpone` 部分应用）见 [`docs/behavior-contract.md`](docs/behavior-contract.md)。
+
+---
+
+## 契约与数据真相
+
+`contract/` 共 **6 个 JSON Schema**（Draft 2020-12，开启 `format` 断言；唯一权威校验口径见 [`contract/README.md`](contract/README.md)）：
 
 | Schema | 描述 |
 |---|---|
-| `routine.schema.json` | 时刻表：窗口、间隔、期望次数、日期类型覆盖 |
-| `alarm-state.schema.json` | 运行状态：窗口状态机、ack、missed、跨日归档 |
+| `routine.schema.json` | 时刻表：日期类型、窗口、间隔、期望次数、例行播报与相位 |
+| `alarm-state.schema.json` | 运行账本：窗口状态机、ack、missed、跨日归档 |
 | `task.schema.json` | 任务：ID、状态、截止日、分区 |
+| `event.schema.json` | L2 事件一等公民：稳定 `uid`、`kind`、起止、RRULE、owner、deadline、提醒策略与旧 id 别名 |
+| `jscalendar.schema.json` | JSCalendar（RFC 8984）Event 子集：`start` 与 `timeZone` 分离，`x-rtc:*` 扩展 |
+| `log.schema.json` | 只追加日志信封 v1：`audit` / `time-read` / `delivery` 三流共用，OTel 风格字段 |
 
-`rules/*.md` 是这些契约的**人类可读渲染**；`contract/examples/*.json` 是可直接校验的示例。两者字段一一对应。将来写软件时，以 JSON 为源、Markdown 为视图即可，不需要重新推规则。
+**时间模型单向流动**（[`docs/time-model.md`](docs/time-model.md)）：JSCalendar 对象是账本与 API 的唯一真相；RFC 9557 字符串只由对象生成、用于日志/CLI/报错，**不反向解析回对象**；ICS（RFC 5545）是面向手机与第三方日历的导出/交换出口，不是内部真相。`export --ics` 与 `rebuild-ics` 维护 `calendar/<YYYY>.ics`（[`docs/ics-contract.md`](docs/ics-contract.md)）。
+
+**状态真相**（[`docs/state-rtc-db.md`](docs/state-rtc-db.md)）：运行统一收在 `state/rtc.db`（SQLite，DELETE journal），先写库、提交后再刷新兼容镜像。`state/alarms.json`、`state/alarms.next.json`、`state/intents.json`、`state/jscalendar.json`、`state/schedule/*.json`、`state/tasks.db`、`state/history.db`、`state/metrics.db`、`state/calendar-index.db` 与 `state/audit.jsonl` / `state/time-read.jsonl` / `state/delivery.log` 保留为兼容镜像；外部直改镜像时本次按镜像读取且不回写，下次写操作再收编。三条只追加流共用 v1 信封，`logs verify` 校验结构（[`docs/logging-contract.md`](docs/logging-contract.md)）。每日档案永久保留，备份以本地 Git 主账本 + 周度 zip 冷备为主（[`docs/troubleshooting.md`](docs/troubleshooting.md) §7/§8、[`docs/RESTORE.md`](docs/RESTORE.md)）。
 
 ---
 
-## 技术栈与版本
+## 宿主接入与文档地图
 
-| 项 | 值 | 登记位置 |
-|---|---|---|
-| 语言 | Python 3.11 / 3.13（CI 双版本） | `.python-version`（3.11）、`.github/workflows/tests.yml`（3.11 / 3.13 矩阵） |
-| 包管理 | pip + `pyproject.toml`（无 lockfile，CI 固定版本区间） | `pyproject.toml` |
-| 测试框架 | `unittest`（标准库） | `code/tests/` |
-| 覆盖率 | `coverage.py`：语句阈值在 `pyproject.toml`，分支阈值在 `scripts/check-coverage.ps1` | 两处各一条 |
-| Lint / 格式 | `ruff` | `pyproject.toml` |
-| 类型检查 | `mypy` | `pyproject.toml` |
-| 死代码 | `vulture --min-confidence 60`（只报置信度 ≥ 60 的条目；数值越高报得越少、门禁越松） | `scripts/verify.ps1` |
-| 重复代码 | `pylint duplicate-code`：默认最小相似行数 4，重复行占比 < 3%（只扫生产代码，排除 `code/tests`） | `scripts/check-duplication.ps1` |
-| 脚本入口 | PowerShell 7.4+（`pwsh`），禁止 `.cmd` / `.bat` | `scripts/*.ps1` |
-
-## 目录结构
-
-| 路径 | 职责 |
-|---|---|
-| `code/` | 确定性脚本（`rtc.py` 主链路、`rtc_plan.py` / `rtc_due.py` / `rtc_once.py` 宿主入口、`rtc_nlu.py` 交互前端时间解析）与回归测试 |
-| `contract/` | 机器可读契约（JSON Schema）与可校验示例 |
-| `rules/` | 声明式规则：`routines` / `priority-map` / `auto-resolver` / `formats` |
-| `skills/` | 5 份技能说明，由运行时加载 |
-| `templates/` | 工作区模板，全部为 `{{占位符}}` |
-| `platform/` | 运行时适配示例（`hermes` / `openclaw`） |
-| `docs/` | 架构、协作、故障处置、审计记录 |
-| `scripts/` | 门禁脚本（`verify.ps1` 为唯一验收入口） |
-| `tools/` | 实验与一次性工具，不属于主链路 |
-| `.github/` | CI 工作流 |
-
-## 验收标准
-
-以下命令全部退出码 0，才算「改对了」：
-
-```powershell
-pwsh -NoLogo -NoProfile -File scripts/verify.ps1
-python -m unittest discover -s code/tests -p "test_*.py"
-python install.py --workspace ./_smoke-ws --dry-run
-```
-
-`verify.ps1` 内部按「快 → 慢」执行：脚本基线 → 根目录白名单 → 冲突标记 → 文档链接 → SemVer → 文档命令 → 格式 → Lint → 类型 → 死代码 → 重复代码 → 测试与覆盖率（含阈值双判定） → 安装器冒烟。`-Fast` 只跑静态部分（pre-commit 用），`-SkipStatic` 只跑测试、覆盖率与冒烟（CI 的 test 层用）。
-
-### 校验要用哪个 python
-
-`ruff`、`mypy`、`coverage`、`pylint` 不在标准库里，`verify.ps1` 取解释器的顺序是：
-
-1. `$env:PYTHON`（显式指定，优先级最高）
-2. 仓库内 `.venv`（Windows 找 `.venv\Scripts\python.exe`，其他平台找 `.venv/bin/python`）
-3. PATH 上的 `python`
-
-前两条都不满足时，如果 PATH 上的 python 没装这些包，会看到 `No module named ruff` —— 那不是门禁坏了，是解释器选错了。本地这样准备一次即可：
-
-```powershell
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install ruff mypy coverage jsonschema vulture pylint tzdata
-# 或者用已有的虚拟环境：
-$env:PYTHON = "C:\path\to\venv\Scripts\python.exe"
-```
-
-`git commit` 时 pre-commit 钩子跑的是同一个脚本，所以钩子拦下「No module named ruff」也是这个原因，不是钩子装错了。
-
-## 目录一览
-
-| 路径 | 内容 |
-|---|---|
-| `README.md` | 本文件：定位、技术栈、目录、验收、已知限制 |
-| `AGENTS.md` | AI 协作约束（只放入口、禁止清单与链接） |
-| `DECISIONS.md` | 决策日志（含被否决方案与理由） |
-| `TASKS.md` | 任务队列与待裁决台账 |
-| `MANIFEST.md` | 第三方来源登记（名称 / 来源 / 版本 / SHA256 / 用途 / 许可结论） |
-| `LICENSE` | AGPL-3.0（仅适用于本仓库原创内容） |
-| `docs/architecture.md` | 分层架构、职责边界、为什么这样切、演进路径 |
-| `docs/behavior-contract.md` | 业务契约：plan → due → ack → rollover 的状态转换、输出/退出码、冲突与空日 |
-| `docs/state-rtc-db.md` | 统一状态库 `state/rtc.db`：分表结构、旧镜像兼容策略、各模块接线 |
-| `docs/contributing.md` | 怎么改、怎么填占位符、什么不能提交 |
-| `docs/troubleshooting.md` | 故障处置、备份与恢复 |
-| `docs/attribution.md` | 与上游项目的关系、许可边界 |
-| `docs/audit/2026-11-09-response.md` | 外部审计的逐条处置记录 |
+- **规则唯一载体**：[`AGENTS.md`](AGENTS.md) —— 强制入口、禁止清单与协作约定只在此处维护，本文件不复制；改仓库先从它进入。
+- **文档索引**：[`docs/README.md`](docs/README.md)（架构、时间模型、NLU、日志、故障处置、审计回应 [`docs/audit/2026-11-09-response.md`](docs/audit/2026-11-09-response.md) 等）。
+- **运行时适配**：[`platform/README.md`](platform/README.md) 给出接入新宿主的七个问题与影子模式验收顺序；已有 [`platform/hermes.md`](platform/hermes.md)、[`platform/openclaw.md`](platform/openclaw.md) 与 [`platform/jobs.example.json`](platform/jobs.example.json)。
+- **技能与代码**：`skills/` 下 5 份 `SKILL.md`（`alarm-clock` / `daily-routine` / `daily-task-manager` / `daily-task-prep` / `deletion-gate`）；`code/` 下 38 个 Python 模块，入口与职责见 [`code/README.md`](code/README.md)。
+- **治理与追溯**：[`DECISIONS.md`](DECISIONS.md)（决策日志）、[`TASKS.md`](TASKS.md)（任务队列与待裁决台账）、[`MANIFEST.md`](MANIFEST.md)（第三方登记）、[`CHANGELOG.md`](CHANGELOG.md)（变更与发布记录）。
 
 ## 包路径 → 运行时工作区路径
 
@@ -222,23 +146,23 @@ $env:PYTHON = "C:\path\to\venv\Scripts\python.exe"
 
 ---
 
-## 已知限制
+---
 
-- 这是一套**规格与模板**，不是开箱即用的产品：需要填配置、选运行时、建定时任务。
-- 提醒主链路的调度由 `code/rtc.py` 承担，但**投递**取决于宿主；不同宿主的 payload 与失败语义不同，本仓库只给示例。
-- 主链路统计走 `rtc.py metrics`；旧 Node 旁路 `code/metrics.mjs` 已按 Q-003 删除。
-- 覆盖率阈值已按实测基线收紧到语句 80% / 分支 70%（2026-11-20 实测 82% / 76%），但局部仍有空洞（`rtc_plan.py` 0%、`rtc_once.py` 62%），见 `TASKS.md` T-003。
-- `mypy` 已全量收紧到 `--strict`（`[tool.mypy]` 顶层开关，2026-11-21），`code/` 与 `install.py` 零错误。
-- 运行状态统一收在 `state/rtc.db`（唯一真相，表结构见 `docs/state-rtc-db.md`）；旧 `state/history.db`、`state/metrics.db`、`state/tasks.db`、`state/jscalendar.json`、`state/audit.jsonl` 等保留为兼容镜像。执行历史、统计、审计与任务查询命令保持不变；L2 行程本合并视图用 `rtc.py list --date|--year|--from/--to`（`--q` / `--kind` / `--owner`）、`show <uid|旧id>`，`.ics` 导出用 `rtc.py export --ics <目录或文件>`（复用 P2 序列化层）。
-- 变更审计在 `state/audit.jsonl`：只追加、不可变的事件流，记录谁在哪个子命令把哪个窗口从旧值改成新值；用于事后追溯与按时点回放重建，账本仍以 `alarms.json` / `routines.json` 为准。时基回读留痕在 `state/time-read.jsonl`，投递回执在 `state/delivery.log`；三条流共用 v1 统一信封（OTel 风格字段，见 `docs/logging-contract.md`），结构校验走 `rtc.py logs verify`。当前文件超过 8 MiB（`RTC_AUDIT_MAX_BYTES` 可覆盖）时自动 gzip 轮转到 `state/archive/audit-*.jsonl.gz`，读取与回放自动串上旧分片。
-- 时基回读留痕在 `state/time-read.jsonl`：每次 `rtc.py now` 追加一条 `rtc_now` 记录；非 rtc_now 的时间事实（含沿用上下文时间的违规 `context_inferred`）走 `rtc.py time-read` 登记，`rtc.py status` 统计当日违规次数（issue #208）。
-- 每轮注入块 `rtc.py status --context`：除权威时间外，块内带今日概况、欠账、下一档、最近投递回执、恢复状态与权威口径；只读、fail-open，账本/作息损坏仍输出时间与告警。涉及 RTC/提醒/日程/今天安排以本轮注入或现跑命令为准，RTC 易变状态不得写入长期记忆（#94）。
-- 只读一屏全检查 `rtc.py checkup [--json]`：聚合时间源/时区、今日窗口与漏响、投递回执、备份状态、SQLite 数据库健康（`history.db` / `tasks.db` / `metrics.db` 的 quick_check），一次输出全部关注项，不写任何文件。
-- 每日档案 `state/schedule/*.json` 永久保留；`rtc-plan` 每天把当前档案提交进本地私有 Git 仓库（根目录 live tree，commit 只记真实变化），完整 zip 默认每 7 天打一份冷备到**其他本地盘**的 `RTC-Backup`（目标盘和间隔由 `rules/backup.json` 指定）。恢复办法见 `docs/troubleshooting.md` §7 / §8。
-- 上游 `snarktank/clawchief` 没有附带许可证；本仓库不分发其任何原文，详见 `docs/attribution.md`。
+## 验收与已知限制
+
+**验收入口**：以 [`AGENTS.md`](AGENTS.md) 的「强制入口」表为准，`scripts/verify.ps1` 是唯一全量验收入口（覆盖脚本基线、根目录白名单、冲突标记、文档链接、SemVer、文档命令门禁、格式、Lint、类型、死代码、测试与覆盖率、安装器冒烟），CI 分 `static` 与 `test` 两层。质量基线：语句 ≥ 80% / 分支 ≥ 70% 双判定（T-003 已关闭：`rtc_plan.py` 100%、`rtc_once.py` 93%）、`mypy --strict`、`vulture --min-confidence 60`、重复代码率 < 3% 门禁（T-009）、操作系统级持锁与 `rev` 乐观锁防并发丢写（T-012）。
+
+**已知限制**：
+
+- **投递依赖宿主**：本仓库只保证命令判定与 `stdout` 正文；不同宿主的 payload 类型、渠道与失败语义不同，须按 [`platform/README.md`](platform/README.md) 做影子模式验收，并人为确认至少一次真响。
+- **外部 NTP 是唯一时间源**：本机墙钟不可信，拿不到可信外部时间即退出 `3` 且零写入、不回退墙钟；`--now` 仅只读查询 / dry-run 或 `RTC_TEST=1` 放行（[`docs/ntp-clock.md`](docs/ntp-clock.md)）。
+- **并发锁的边界**：持锁与 `rev` 校验保护本地盘上的同一工作区，不保证跨机或网络共享盘上的多写者；写坏配置/账本时退 `3` 并点名文件，绝不覆盖原文。
+- **自然语言入口是封闭词表**：确定性 L0/L1 解析覆盖日锚点、时刻、相对时长与基础/每 N 周期，并扩展隔周、每月最后一个工作日、每年第 N 周周几等形状；缺时刻时显式标注默认 09:00 而非静默套用（[`docs/nlu-l0-l1.md`](docs/nlu-l0-l1.md)）。词表外表达由宿主模型二次解析，结果必须回到确定性入口过契约校验；故障上报只保留本地脱敏草稿，经人工批准后才提交 issue，**不自动上报**（[`docs/incident-reporting.zh-CN.md`](docs/incident-reporting.zh-CN.md)）。
+- **时间模型约束**：RFC 9557 字符串不反向解析；DST 空档与重复墙钟显式拒绝；ICS 仅为导出出口，不参与判定。
+- **来源与许可**：上游 `snarktank/clawchief` 未附许可证，本仓库不分发其任何原文（[`docs/attribution.md`](docs/attribution.md)）。
+
+---
 
 ## 许可
 
-本仓库原创内容采用 **AGPL-3.0**，见 `LICENSE`。若你修改后以网络服务形式提供，AGPL 第 13 条要求向使用者提供对应源码。
-
-注意：AGPL 只覆盖本仓库原创部分，不覆盖任何第三方材料。
+本仓库原创内容采用 **AGPL-3.0**，见 [`LICENSE`](LICENSE)。若修改后以网络服务形式提供，AGPL 第 13 条要求向使用者提供对应源码；AGPL 只覆盖本仓库原创部分，不覆盖第三方材料。
