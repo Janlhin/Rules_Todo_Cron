@@ -106,6 +106,7 @@
 - **被否决**：① `--min-confidence 80`——首轮实测对真死函数零命中，等于没装；② 建 `vulture_whitelist.py`——多一个要维护的文件，且豁免项只有两条，命令行够用；③ 用 `pylint` 的未使用检查替代——为一条通道引入整套 pylint 与其配置，与「入口唯一」冲突。
 - **影响**：`pyproject.toml`（开发依赖）、`MANIFEST.md`（来源与许可）、`scripts/verify.ps1`、`.github/workflows/tests.yml`、`AGENTS.md`、`TASKS.md` T-005。
 - **复审条件**：豁免名单超过 3 条时，改为独立白名单文件；`vulture` 若出现回归版本，按依赖升级流程处理。
+- 2026-12-31 注：`scripts/verify.ps1` 的豁免名单扩到 7 个（追加 `protocol_version,log_message,do_GET,do_POST`）——后四者是缝 B 适配层 `code/rtc_http.py` 标准库 `http.server.BaseHTTPRequestHandler` 的协议常量与处理器方法名，由 stdlib 按固定命名动态派发，静态工具看不见引用，与 `row_factory` 同理豁免；豁免命令仍唯一入口（`AGENTS.md` 强制入口已同步）。
 
 ## D-011 根目录登记 CHANGELOG.md 与 SECURITY.md
 

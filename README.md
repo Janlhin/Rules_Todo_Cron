@@ -115,7 +115,7 @@ python code/rtc.py --workspace {{WORKSPACE_DIR}} create --title "看牙" --when 
 - **规则唯一载体**：[`AGENTS.md`](AGENTS.md) —— 强制入口、禁止清单与协作约定只在此处维护，本文件不复制；改仓库先从它进入。
 - **文档索引**：[`docs/README.md`](docs/README.md)（架构、时间模型、NLU、日志、故障处置、审计回应 [`docs/audit/2026-11-09-response.md`](docs/audit/2026-11-09-response.md) 等）。
 - **运行时适配**：[`platform/README.md`](platform/README.md) 给出接入新宿主的七个问题与影子模式验收顺序；已有 [`platform/hermes.md`](platform/hermes.md)、[`platform/openclaw.md`](platform/openclaw.md) 与 [`platform/jobs.example.json`](platform/jobs.example.json)。
-- **技能与代码**：`skills/` 下 5 份 `SKILL.md`（`alarm-clock` / `daily-routine` / `daily-task-manager` / `daily-task-prep` / `deletion-gate`）；`code/` 下 39 个 Python 模块，入口与职责见 [`code/README.md`](code/README.md)。
+- **技能与代码**：`skills/` 下 5 份 `SKILL.md`（`alarm-clock` / `daily-routine` / `daily-task-manager` / `daily-task-prep` / `deletion-gate`）；`code/` 下 40 个 Python 模块，入口与职责见 [`code/README.md`](code/README.md)。
 - **治理与追溯**：[`DECISIONS.md`](DECISIONS.md)（决策日志）、[`TASKS.md`](TASKS.md)（任务队列与待裁决台账）、[`MANIFEST.md`](MANIFEST.md)（第三方登记）、[`CHANGELOG.md`](CHANGELOG.md)（变更与发布记录）。
 
 ## 包路径 → 运行时工作区路径
