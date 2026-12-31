@@ -569,7 +569,6 @@ def _response(
     }
 
 
-
 def _ensure_workspace(ws: Path) -> None:
     """新工作区首次经缝 B 访问时建最小合法骨架，不覆盖用户已有文件。
 
@@ -596,6 +595,7 @@ def _ensure_workspace(ws: Path) -> None:
     payload = (json.dumps(skeleton, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     core.atomic_write_bytes(routine, payload)
 
+
 def _exec_one(
     ws: Path, command: str, params: Mapping[str, Any], idempotency_key: str | None
 ) -> dict[str, Any]:
@@ -604,8 +604,10 @@ def _exec_one(
     params = _normalize_params(command, params)
     # 只有截止日（YYYY-MM-DD）而无具体时刻时，由 RTC 侧按当天 09:00–09:04
     # 本地时刻补全结构化区间；网关不自行算时间，时间语义仍归核。
-    if command == "create" and "deadline" in params and not any(
-        k in params for k in ("when", "start", "end")
+    if (
+        command == "create"
+        and "deadline" in params
+        and not any(k in params for k in ("when", "start", "end"))
     ):
         deadline = str(params["deadline"])
         offset = getattr(core, "DEFAULT_OFFSET", "+08:00")

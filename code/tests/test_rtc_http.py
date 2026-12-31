@@ -27,8 +27,17 @@ sys.path.insert(0, str(CODE))
 import rtc_http  # noqa: E402
 
 GATEWAY_COMMANDS = (
-    "status", "schedule", "history", "due", "plan",  # overview 由网关映射到 status
-    "create", "add-window", "edit", "ack", "postpone", "cancel",
+    "status",
+    "schedule",
+    "history",
+    "due",
+    "plan",  # overview 由网关映射到 status
+    "create",
+    "add-window",
+    "edit",
+    "ack",
+    "postpone",
+    "cancel",
 )
 REQUIRED_SUCCESS_KEYS = ("contractVersion", "tzdbVersion", "code", "params", "rev", "seq")
 SHANGHAI = timezone(timedelta(hours=8))
@@ -40,7 +49,9 @@ def _routine(alarm_windows: list[dict] | None = None) -> dict:
         "timezone": "Asia/Shanghai",
         "tzOffset": "+08:00",
         "dateTypes": {"workday": [1, 2, 3, 4, 5], "weekend": [0, 6], "holidayOverrides": []},
-        "alarmWindows": alarm_windows if alarm_windows is not None else [
+        "alarmWindows": alarm_windows
+        if alarm_windows is not None
+        else [
             {
                 "id": "wake",
                 "label": "起床",
@@ -126,7 +137,9 @@ class RtcHttpCase(unittest.TestCase):
     def _core_cli(self, ws: Path, *args: str) -> tuple[int, str, str]:
         p = subprocess.run(
             [sys.executable, str(CODE / "rtc.py"), "--workspace", str(ws), *args],
-            capture_output=True, text=True, encoding="utf-8",
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
             env=dict(os.environ, RTC_TEST="1"),
         )
         return p.returncode, p.stdout, p.stderr
@@ -186,15 +199,31 @@ class ContractTest(RtcHttpCase):
             self.assertIn(cmd, rtc_http.COMMAND_CODES, f"缺少事件码 {cmd}")
         # 与 gateway/i18n.py 目录键对齐，保证网关能渲染结构化事件而非兜底文案。
         expected = {
-            "status": "STATUS", "create": "CREATED",
-            "add-window": "WINDOW_ADDED", "ack": "ACKED", "postpone": "POSTPONED",
+            "status": "STATUS",
+            "create": "CREATED",
+            "add-window": "WINDOW_ADDED",
+            "ack": "ACKED",
+            "postpone": "POSTPONED",
             "cancel": "CANCELLED",
         }
         for cmd, code in expected.items():
             self.assertEqual(rtc_http.COMMAND_CODES[cmd], code)
         self.assertIn("when", rtc_http.COMMANDS["create"].params)
-        for param in ("id", "label", "start", "end", "interval", "repeat", "ack",
-                      "ack_policy", "checklist", "oneoff", "date", "update", "dry_run"):
+        for param in (
+            "id",
+            "label",
+            "start",
+            "end",
+            "interval",
+            "repeat",
+            "ack",
+            "ack_policy",
+            "checklist",
+            "oneoff",
+            "date",
+            "update",
+            "dry_run",
+        ):
             self.assertIn(param, rtc_http.COMMANDS["add-window"].params)
         self.assertTrue(rtc_http.COMMANDS["add-window"].write)
 
@@ -221,9 +250,17 @@ class ContractTest(RtcHttpCase):
         self.assertNotIn("[dry-run]", json.dumps(body, ensure_ascii=False))
 
     def test_workspace_isolation_and_uid_path_rejection(self) -> None:
-        status, body = self._rpc("add-window", {
-            "id": "only-u1", "label": "仅 u1", "start": "09:00", "end": "09:30", "interval": 10,
-        }, ws=self.ws1)
+        status, body = self._rpc(
+            "add-window",
+            {
+                "id": "only-u1",
+                "label": "仅 u1",
+                "start": "09:00",
+                "end": "09:30",
+                "interval": 10,
+            },
+            ws=self.ws1,
+        )
         self.assertEqual(status, 200, body)
         u1_events = len(self._audit_events(self.ws1))
         u2_events = len(self._audit_events(self.ws2))
@@ -241,9 +278,14 @@ class ContractTest(RtcHttpCase):
         ]
         for bad in bad_workspaces:
             with self.subTest(bad=bad):
-                code = json.dumps({
-                    "contractVersion": "1.0", "workspace": bad, "command": "status", "params": {},
-                }).encode("utf-8")
+                code = json.dumps(
+                    {
+                        "contractVersion": "1.0",
+                        "workspace": bad,
+                        "command": "status",
+                        "params": {},
+                    }
+                ).encode("utf-8")
                 status, body = self._request("/rpc", code)
                 self.assertEqual(status, 400)
                 self._assert_error_shape(body, "E_BAD_WORKSPACE")
@@ -300,10 +342,19 @@ class ContractTest(RtcHttpCase):
         self.assertEqual(len(self._audit_events(self.ws1)), before)
 
     def test_add_window_command(self) -> None:
-        status, body = self._rpc("add-window", {
-            "id": "w2", "label": "午休", "start": "12:00", "end": "12:30",
-            "interval": 15, "repeat": 2, "ack": ["知道了"], "update": False,
-        })
+        status, body = self._rpc(
+            "add-window",
+            {
+                "id": "w2",
+                "label": "午休",
+                "start": "12:00",
+                "end": "12:30",
+                "interval": 15,
+                "repeat": 2,
+                "ack": ["知道了"],
+                "update": False,
+            },
+        )
         self.assertEqual(status, 200, body)
         self._assert_success_shape(body)
         self.assertEqual(body["code"], "WINDOW_ADDED")
@@ -313,9 +364,14 @@ class ContractTest(RtcHttpCase):
         self.assertEqual(body["params"]["events"][0]["action"], "add")
 
     def test_create_when_and_gateway_aliases(self) -> None:
-        status, body = self._rpc("create", {
-            "title": "交报表", "when": "明天下午三点", "planId": "plan-fixed-1",
-        })
+        status, body = self._rpc(
+            "create",
+            {
+                "title": "交报表",
+                "when": "明天下午三点",
+                "planId": "plan-fixed-1",
+            },
+        )
         self.assertEqual(status, 200, body)
         self._assert_success_shape(body)
         self.assertEqual(body["code"], "CREATED")
@@ -370,9 +426,17 @@ class ContractTest(RtcHttpCase):
                 self.assertEqual(status, 400)
                 self._assert_error_shape(body, "E_BAD_REQUEST")
 
-        status, body = self._request("/rpc", json.dumps({
-            "contractVersion": "9.9", "workspace": str(self.ws1), "command": "status", "params": {},
-        }).encode("utf-8"))
+        status, body = self._request(
+            "/rpc",
+            json.dumps(
+                {
+                    "contractVersion": "9.9",
+                    "workspace": str(self.ws1),
+                    "command": "status",
+                    "params": {},
+                }
+            ).encode("utf-8"),
+        )
         self.assertEqual(status, 400)
         self._assert_error_shape(body, "E_CONTRACT_VERSION")
 
@@ -387,10 +451,18 @@ class ContractTest(RtcHttpCase):
 
     def test_param_aliases_and_build_argv(self) -> None:
         spec = rtc_http.COMMANDS["add-window"]
-        argv = rtc_http._build_argv(spec, rtc_http._normalize_params("add-window", {
-            "title": "别名窗", "window": {"id": "win-a", "start": "09:00", "end": "09:30"},
-            "interval": 10, "dryRun": True,
-        }))
+        argv = rtc_http._build_argv(
+            spec,
+            rtc_http._normalize_params(
+                "add-window",
+                {
+                    "title": "别名窗",
+                    "window": {"id": "win-a", "start": "09:00", "end": "09:30"},
+                    "interval": 10,
+                    "dryRun": True,
+                },
+            ),
+        )
         self.assertEqual(argv[0], "--id")
         self.assertEqual(argv[1], "win-a")
         self.assertIn("--label", argv)
