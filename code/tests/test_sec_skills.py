@@ -11,12 +11,6 @@ REPO = Path(__file__).resolve().parents[2]
 AGENTS = REPO / "templates" / "AGENTS.example.md"
 ALARM = REPO / "skills" / "alarm-clock" / "SKILL.md"
 TASK_MGR = REPO / "skills" / "daily-task-manager" / "SKILL.md"
-REDACTED_DOCS = [
-    REPO / "docs" / "verification-2026-11-16.md",
-    REPO / "docs" / "l2-acceptance.md",
-    REPO / "docs" / "restore-evidence" / "2026-11-27" / "MANIFEST.txt",
-    REPO / "docs" / "restore-evidence" / "2026-11-27" / "01-install.stdout.txt",
-]
 
 GITHUB_LINK = re.compile(r"https://github\.com/Janlhin/Rules_Todo_Cron[^\s)\]]*")
 # 真实本机用户名 / 主机名，全 docs/ 不得残留；白名单外备份盘布局另行回报
@@ -92,12 +86,6 @@ class TestPublicDocsRedaction(unittest.TestCase):
                 REAL_LEAK.search(text),
                 f"{path.relative_to(REPO)} 仍含真实用户名/主机名/备份盘布局",
             )
-
-    def test_redacted_docs_have_no_residual_keywords(self):
-        for path in REDACTED_DOCS:
-            text = GITHUB_LINK.sub("", path.read_text(encoding="utf-8"))
-            for keyword in ("Janlhin\\", "DESKTOP-5M9V04K", "RTC-Backup"):
-                self.assertNotIn(keyword, text, f"{path.relative_to(REPO)} 仍含 {keyword}")
 
 
 if __name__ == "__main__":

@@ -31,7 +31,7 @@ import rtc_timeread as timeread  # noqa: E402
 
 RTC = REPO / "code" / "rtc.py"
 SCHEMA_PATH = REPO / "contract" / "log.schema.json"
-DOC_PATH = REPO / "docs" / "logging-contract.md"
+DOC_PATH = REPO / "docs" / "contracts" / "logging-contract.md"
 ENV = dict(os.environ, PYTHONIOENCODING="utf-8", RTC_TEST="1")
 
 try:

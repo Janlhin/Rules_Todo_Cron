@@ -1,6 +1,6 @@
 # 只追加日志契约（`audit.jsonl` / `time-read.jsonl` / `delivery.log`）
 
-> 机器可读形状见 [contract/log.schema.json](../contract/log.schema.json)；本文是同一份契约的
+> 机器可读形状见 [contract/log.schema.json](../../contract/log.schema.json)；本文是同一份契约的
 > 人类可读渲染。改一处必须改另一处，两者由 `code/tests/test_log_contract.py` 钉住。
 
 ## 1. 覆盖的三条流

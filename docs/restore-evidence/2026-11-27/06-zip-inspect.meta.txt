@@ -1,5 +1,0 @@
-name=06-zip-inspect
-exit=0
-elapsedMs=96
-argv=<DRILL_DIR>\probe_zip.py <DRILL_DIR>\target\RTC-20261127.zip
-

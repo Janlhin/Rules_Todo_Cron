@@ -1,5 +1,0 @@
-name=02-plan
-exit=0
-elapsedMs=390
-argv=<REPO>\code\rtc.py --workspace <DRILL_DIR>\ws plan --now 2026-11-27T06:00:00+08:00
-

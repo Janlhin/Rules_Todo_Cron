@@ -791,7 +791,7 @@ class TestReportJobDocs(unittest.TestCase):
     """契约与技能的口径必须落到文本里，否则模型醒来无从判断该写哪份。"""
 
     def test_behavior_contract_covers_multi_job(self):
-        text = (REPO / "docs" / "behavior-contract.md").read_text(encoding="utf-8")
+        text = (REPO / "docs" / "contracts" / "behavior-contract.md").read_text(encoding="utf-8")
         self.assertIn("多 job 主动汇报口径", text)
         self.assertIn("判定链路仍然零模型", text)
         for marker in (

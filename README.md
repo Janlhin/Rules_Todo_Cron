@@ -28,7 +28,7 @@
 - 判定链路是纯确定性代码，零模型调用；stdout 为空即静默，诊断走 stderr
 - 模型只在用户开口时负责理解自然语言、翻译命令、组织措辞
 
-职责分层与状态机详见 [`docs/architecture.md`](docs/architecture.md)、[`docs/behavior-contract.md`](docs/behavior-contract.md)。
+职责分层与状态机详见 [`docs/design/architecture.md`](docs/design/architecture.md)、[`docs/contracts/behavior-contract.md`](docs/contracts/behavior-contract.md)。
 
 ---
 
@@ -48,7 +48,7 @@ python install.py --workspace {{WORKSPACE_DIR}} --yes
 ```text
 {{WORKSPACE_DIR}}/
   rules/routines.json     时刻表（唯一「何时响」真相源，安装器生成；rules/routines.example.md 是填写说明）
-  state/rtc.db            运行唯一真相（账本 / 任务 / 事件 / 历史 / 审计 / 回执，详见 docs/state-rtc-db.md）
+  state/rtc.db            运行唯一真相（账本 / 任务 / 事件 / 历史 / 审计 / 回执，详见 docs/contracts/state-rtc-db.md）
   state/export/tasks.md   任务导出视图（只读缓存，首次 rtc tasks export 后生成；真相在 state/rtc.db 的 tasks 表，增删走 rtc tasks）
   calendar/<YYYY>.ics     RFC 5545 导出出口（不是内部真相）
 ```
@@ -87,7 +87,7 @@ python code/rtc.py --workspace {{WORKSPACE_DIR}} create --title "看牙" --when 
 | 查询与导出 | `schedule` `history` `events` `stats` `list` `show` `export` `rebuild-ics` `logs` | 日 / 月 / 区间行程与执行结果、状态迁移、统计、事件合并视图、`.ics` 导出与重建、只追加日志流校验 |
 | 运维与备份 | `backup` `gitarchive` `remote-sync` `metrics` | 本地多盘 zip 冷备、本地 Git 账本、私有远端同步、指标同步与报表 |
 
-`stdout` 为空即静默，诊断走 `stderr`；退出码 `0` 正常 / `2` 状态冲突 / `3` 校验失败或部分应用 / `4` 无匹配窗口。退出码 `3` 的两种语义（拒绝执行 vs `postpone` 部分应用）见 [`docs/behavior-contract.md`](docs/behavior-contract.md)。
+`stdout` 为空即静默，诊断走 `stderr`；退出码 `0` 正常 / `2` 状态冲突 / `3` 校验失败或部分应用 / `4` 无匹配窗口。退出码 `3` 的两种语义（拒绝执行 vs `postpone` 部分应用）见 [`docs/contracts/behavior-contract.md`](docs/contracts/behavior-contract.md)。
 
 ---
 
@@ -104,16 +104,16 @@ python code/rtc.py --workspace {{WORKSPACE_DIR}} create --title "看牙" --when 
 | `jscalendar.schema.json` | JSCalendar（RFC 8984）Event 子集：`start` 与 `timeZone` 分离，`x-rtc:*` 扩展 |
 | `log.schema.json` | 只追加日志信封 v1：`audit` / `time-read` / `delivery` 三流共用，OTel 风格字段 |
 
-**时间模型单向流动**（[`docs/time-model.md`](docs/time-model.md)）：JSCalendar 对象是账本与 API 的唯一真相；RFC 9557 字符串只由对象生成、用于日志/CLI/报错，**不反向解析回对象**；ICS（RFC 5545）是面向手机与第三方日历的导出/交换出口，不是内部真相。`export --ics` 与 `rebuild-ics` 维护 `calendar/<YYYY>.ics`（[`docs/ics-contract.md`](docs/ics-contract.md)）。
+**时间模型单向流动**（[`docs/contracts/time-model.md`](docs/contracts/time-model.md)）：JSCalendar 对象是账本与 API 的唯一真相；RFC 9557 字符串只由对象生成、用于日志/CLI/报错，**不反向解析回对象**；ICS（RFC 5545）是面向手机与第三方日历的导出/交换出口，不是内部真相。`export --ics` 与 `rebuild-ics` 维护 `calendar/<YYYY>.ics`（[`docs/contracts/ics-contract.md`](docs/contracts/ics-contract.md)）。
 
-**状态真相**（[`docs/state-rtc-db.md`](docs/state-rtc-db.md)）：运行统一收在 `state/rtc.db`（SQLite，DELETE journal），先写库、提交后再刷新兼容镜像。`state/alarms.json`、`state/alarms.next.json`、`state/intents.json`、`state/jscalendar.json`、`state/schedule/*.json`、`state/tasks.db`、`state/history.db`、`state/metrics.db`、`state/calendar-index.db` 与 `state/audit.jsonl` / `state/time-read.jsonl` / `state/delivery.log` 保留为兼容镜像；外部直改镜像时本次按镜像读取且不回写，下次写操作再收编。三条只追加流共用 v1 信封，`logs verify` 校验结构（[`docs/logging-contract.md`](docs/logging-contract.md)）。每日档案永久保留，备份以本地 Git 主账本 + 周度 zip 冷备为主（[`docs/troubleshooting.md`](docs/troubleshooting.md) §7/§8、[`docs/RESTORE.md`](docs/RESTORE.md)）。
+**状态真相**（[`docs/contracts/state-rtc-db.md`](docs/contracts/state-rtc-db.md)）：运行统一收在 `state/rtc.db`（SQLite，DELETE journal），先写库、提交后再刷新兼容镜像。`state/alarms.json`、`state/alarms.next.json`、`state/intents.json`、`state/jscalendar.json`、`state/schedule/*.json`、`state/tasks.db`、`state/history.db`、`state/metrics.db`、`state/calendar-index.db` 与 `state/audit.jsonl` / `state/time-read.jsonl` / `state/delivery.log` 保留为兼容镜像；外部直改镜像时本次按镜像读取且不回写，下次写操作再收编。三条只追加流共用 v1 信封，`logs verify` 校验结构（[`docs/contracts/logging-contract.md`](docs/contracts/logging-contract.md)）。每日档案永久保留，备份以本地 Git 主账本 + 周度 zip 冷备为主（[`docs/runbooks/troubleshooting.md`](docs/runbooks/troubleshooting.md) §7/§8、[`docs/runbooks/RESTORE.md`](docs/runbooks/RESTORE.md)）。
 
 ---
 
 ## 宿主接入与文档地图
 
 - **规则唯一载体**：[`AGENTS.md`](AGENTS.md) —— 强制入口、禁止清单与协作约定只在此处维护，本文件不复制；改仓库先从它进入。
-- **文档索引**：[`docs/README.md`](docs/README.md)（架构、时间模型、NLU、日志、故障处置、审计回应 [`docs/audit/2026-11-09-response.md`](docs/audit/2026-11-09-response.md) 等）。
+- **文档索引**：[`docs/README.md`](docs/README.md)（架构、时间模型、NLU、日志、故障处置等；一次性记录不保留工作树副本，git 历史即存档）。
 - **运行时适配**：[`platform/README.md`](platform/README.md) 给出接入新宿主的七个问题与影子模式验收顺序；已有 [`platform/hermes.md`](platform/hermes.md)、[`platform/openclaw.md`](platform/openclaw.md) 与 [`platform/jobs.example.json`](platform/jobs.example.json)。
 - **技能与代码**：`skills/` 下 5 份 `SKILL.md`（`alarm-clock` / `daily-routine` / `daily-task-manager` / `daily-task-prep` / `deletion-gate`）；`code/` 下 40 个 Python 模块，入口与职责见 [`code/README.md`](code/README.md)。
 - **治理与追溯**：[`DECISIONS.md`](DECISIONS.md)（决策日志）、[`TASKS.md`](TASKS.md)（任务队列与待裁决台账）、[`MANIFEST.md`](MANIFEST.md)（第三方登记）、[`CHANGELOG.md`](CHANGELOG.md)（变更与发布记录）。
@@ -154,13 +154,13 @@ python code/rtc.py --workspace {{WORKSPACE_DIR}} create --title "看牙" --when 
 
 **已知限制**：
 
-- **提醒投递粒度是 5 分钟**：主链路 `rtc-due` 每 5 分钟一跳（`*/5 * * * *`），提醒在命中的下一跳投递，所以**一次性提醒的准点误差上限约 5 分钟**（实际落点取决于登记时刻与 5 分钟相位的对齐）。`rtc_once.py` 的输出会写明窗口与「最迟约 HH:MM 前发出」；要整分准点须在宿主开启方案 E 的宿主原生 one-shot（默认关闭，[`docs/host-oneshot.md`](docs/host-oneshot.md)），纯软件准点不在本版（#184）。#296 / #297 已按方案 E + H 口径处理。
+- **提醒投递粒度是 5 分钟**：主链路 `rtc-due` 每 5 分钟一跳（`*/5 * * * *`），提醒在命中的下一跳投递，所以**一次性提醒的准点误差上限约 5 分钟**（实际落点取决于登记时刻与 5 分钟相位的对齐）。`rtc_once.py` 的输出会写明窗口与「最迟约 HH:MM 前发出」；要整分准点须在宿主开启方案 E 的宿主原生 one-shot（默认关闭，[`docs/host-oneshot.md`](docs/design/host-oneshot.md)），纯软件准点不在本版（#184）。#296 / #297 已按方案 E + H 口径处理。
 - **投递依赖宿主**：本仓库只保证命令判定与 `stdout` 正文；不同宿主的 payload 类型、渠道与失败语义不同，须按 [`platform/README.md`](platform/README.md) 做影子模式验收，并人为确认至少一次真响。
-- **外部 NTP 是唯一时间源**：本机墙钟不可信，拿不到可信外部时间即退出 `3` 且零写入、不回退墙钟；`--now` 仅只读查询 / dry-run 或 `RTC_TEST=1` 放行（[`docs/ntp-clock.md`](docs/ntp-clock.md)）。
+- **外部 NTP 是唯一时间源**：本机墙钟不可信，拿不到可信外部时间即退出 `3` 且零写入、不回退墙钟；`--now` 仅只读查询 / dry-run 或 `RTC_TEST=1` 放行（[`docs/contracts/ntp-clock.md`](docs/contracts/ntp-clock.md)）。
 - **并发锁的边界**：持锁与 `rev` 校验保护本地盘上的同一工作区，不保证跨机或网络共享盘上的多写者；写坏配置/账本时退 `3` 并点名文件，绝不覆盖原文。
-- **自然语言入口是封闭词表**：确定性 L0/L1 解析覆盖日锚点、时刻、相对时长与基础/每 N 周期，并扩展隔周、每月最后一个工作日、每年第 N 周周几等形状；缺时刻时显式标注默认 09:00 而非静默套用（[`docs/nlu-l0-l1.md`](docs/nlu-l0-l1.md)）。词表外表达由宿主模型二次解析，结果必须回到确定性入口过契约校验；故障上报只保留本地脱敏草稿，经人工批准后才提交 issue，**不自动上报**（[`docs/incident-reporting.zh-CN.md`](docs/incident-reporting.zh-CN.md)）。
+- **自然语言入口是封闭词表**：确定性 L0/L1 解析覆盖日锚点、时刻、相对时长与基础/每 N 周期，并扩展隔周、每月最后一个工作日、每年第 N 周周几等形状；缺时刻时显式标注默认 09:00 而非静默套用（[`docs/design/nlu-l0-l1.md`](docs/design/nlu-l0-l1.md)）。词表外表达由宿主模型二次解析，结果必须回到确定性入口过契约校验；故障上报只保留本地脱敏草稿，经人工批准后才提交 issue，**不自动上报**（[`docs/runbooks/incident-reporting.zh-CN.md`](docs/runbooks/incident-reporting.zh-CN.md)）。
 - **时间模型约束**：RFC 9557 字符串不反向解析；DST 空档与重复墙钟显式拒绝；ICS 仅为导出出口，不参与判定。
-- **来源与许可**：上游 `snarktank/clawchief` 未附许可证，本仓库不分发其任何原文（[`docs/attribution.md`](docs/attribution.md)）。
+- **来源与许可**：上游 `snarktank/clawchief` 未附许可证，本仓库不分发其任何原文（[`docs/meta/attribution.md`](docs/meta/attribution.md)）。
 
 ---
 

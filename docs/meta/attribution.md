@@ -45,7 +45,7 @@
 
 | 贡献者 | 范围 | 落点 |
 |---|---|---|
-| [@nqble](https://github.com/nqble) | 布尔判定思路：把「该不该响」收敛为纯布尔判断，交给确定性代码执行，不让模型临场猜 | [`docs/architecture.md`](architecture.md)「职责边界」、README 致谢 |
+| [@nqble](https://github.com/nqble) | 布尔判定思路：把「该不该响」收敛为纯布尔判断，交给确定性代码执行，不让模型临场猜 | [`docs/architecture.md`](../design/architecture.md)「职责边界」、README 致谢 |
 | [@nqble](https://github.com/nqble) | 2026-11 外部审计：独立复现审计发现 ①（按 mtime 判陈旧、接管锁会丢写入），并给出「持久 sidecar + 操作系统持锁」的替换方案（Windows `msvcrt.locking` / POSIX `fcntl.flock`），附 Windows 侧六项针对性检查与既有行为测试 | PR [#19](https://github.com/Janlhin/Rules_Todo_Cron/pull/19)：重写 `_exclusive_file_lock`，删除按 mtime 接管的旧实现 |
 
 审计提交的是**讨论用补丁，不是可直接部署的成品**。本仓库采纳时做了四处改动，与原补丁不同：

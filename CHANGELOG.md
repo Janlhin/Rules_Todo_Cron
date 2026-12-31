@@ -23,6 +23,14 @@
 - 2026-11-28：`cancel --undo` 支持撤销当天的误取消：按审计流里的取消前快照逐字段恢复今天账本实例，当天有效；跨日 / 无痕迹 / 永久停用窗口拒绝复活，写入走既有 rev 乐观锁（FR-3.4）。
 - 2026-11-26：引入本仓治理骨架（安全政策、变更记录、文档索引、PR 模板与 Dependabot 配置）；既有 `tests` 工作流与校验脚本保持不变。
 
+### Changed
+
+- 2026-12-31：`docs/` 目录重组为按职责分组的子目录：`contracts/`（12 个契约与数据模型：behavior-contract、logging-contract、ics-contract、type-contract、time-model、timezone、repeat-windows、channel-adapter、notify-gateway、intent-ledger、state-rtc-db、ntp-clock）、`runbooks/`（6 个运维手册：RESTORE、boot-wake、troubleshooting、incident-reporting 及其中文版、remote-sync）、`design/`（7 个设计文档：architecture、architecture-flow、proactive-report-design、nlu-l0-l1、host-hermes-hooks、host-oneshot，`docs/audit/2026-11-09-response.md` 并入为 `audit-response-2026-11-09.md`）、`meta/`（contributing、attribution、l2-acceptance）；`docs/README.md` 重写为目录地图。全仓库指向旧 docs 路径的引用同步更新约 120 处：根 `README.md` / `AGENTS.md` / `SECURITY.md`、`DECISIONS.md` 36 处、`TASKS.md` 10 处、`code/*.py` 文档字符串 28 处、测试 5 处。
+
+### Removed
+
+- 2026-12-31（按仓库所有者「最大化删除、留 git 历史」指令执行）：一次性记录与零引用调研稿整体移出工作树，不保留归档副本——`docs/restore-evidence/2026-11-27/` 全部 45 个文件、`docs/verification-2026-11-16.md`（文档命令实测留痕）、`docs/l2-acceptance.md`（L2 集成验收记录）、`docs/design/audit-response-2026-11-09.md`（外部审计逐条处置，545 行）、`docs/design/architecture-flow.md`（架构流程，与 architecture.md 重叠且零引用）、`docs/design/proactive-report-design.md`（早晚报方案调研，未落地）、`docs/contracts/repeat-windows.md`（组提醒用法，零引用，语义由 behavior-contract 覆盖）、`docs/contracts/type-contract.md`（零引用，类型契约由 `contract/*.schema.json` + `types/jscalendar.ts` + CI 漂移门禁承载）。均可在 git 历史中本次删除提交之前的版本取回（`git log --all --oneline -- <原路径>` + `git show <提交>:<路径>`，原路径下历史不变）；`docs/runbooks/RESTORE.md` §6.1 与验收项引用、`TASKS.md` T-006/T-024、`docs/README.md` 目录地图、根 `README.md`、`AGENTS.md` 删除授权边界与强制入口、`code/tests/test_sec_skills.py` 脱敏清单（改由全 docs/ 递归扫描测试承接）已同步改述。
+
 ### Fixed
 
 - 2026-12-31：任务导出视图迁出工作区根，改落在只读缓存 `state/export/tasks.md` 并置只读（#384 第 5 条）：安装器不再在工作区根部署 `tasks.md`；`rtc tasks migrate` 导入旧工作区根 `tasks.md` 后归档到 `state/legacy/`（重名加时间戳），旧文件仍在时导出在 stderr 提示去处；同步文档、技能与测试。

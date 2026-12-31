@@ -126,7 +126,7 @@
 
 一句话：**模型负责理解，规则负责边界，代码负责确定性。**
 
-**来源注记**：把「该不该响」收敛为纯布尔判断、交给确定性代码执行，这个分层来自 [@nqble](https://github.com/nqble) 的讨论。详见 [`attribution.md`](attribution.md)。
+**来源注记**：把「该不该响」收敛为纯布尔判断、交给确定性代码执行，这个分层来自 [@nqble](https://github.com/nqble) 的讨论。详见 [`attribution.md`](../meta/attribution.md)。
 
 
 
@@ -187,7 +187,7 @@ cron（no-agent）
 > 本地 Git 主账本（有第二块盘时，根目录每天 commit 真实变化）、`calendar/*.ics` 迁移；
 > `history.db` / `metrics.db` 在首次 `plan` / `due` 时自动生成。Git 的异地 `remotes`
 > 仍要自己填，默认只做本地提交。没有第二块盘时 zip 与 Git 会明确跳过，不会伪装成备份。
-> 细节见 [troubleshooting.md](troubleshooting.md) §7。
+> 细节见 [troubleshooting.md](../runbooks/troubleshooting.md) §7。
 
 四条硬规则：
 
@@ -207,7 +207,7 @@ cron（no-agent）
 
 **时间模型与真相口径（#182）**：
 
-- 三层分工（规范见 [time-model.md](time-model.md)）：数据模型层用 **JSCalendar（RFC 8984）对象**；日志 / CLI / 报错只出 **RFC 9557 字符串**，且只能由对象单向生成、禁止反向解析回对象；**ICS（RFC 5545）是与手机 / 第三方日历交换的导出格式**，不是内部真相源。
+- 三层分工（规范见 [time-model.md](../contracts/time-model.md)）：数据模型层用 **JSCalendar（RFC 8984）对象**；日志 / CLI / 报错只出 **RFC 9557 字符串**，且只能由对象单向生成、禁止反向解析回对象；**ICS（RFC 5545）是与手机 / 第三方日历交换的导出格式**，不是内部真相源。
 - **已合入（#182 P1/P2，PR #193 及后续 #200/#201/#202/#214/#216/#217）**：对象契约与 schema 校验、默认值不写回、读→写→读幂等、9557 单向渲染、偏移与时区名冲突显式报错、DST 空档/重复拒绝。
 - **已合入（#182 P3，PR #229）**：`rtc_jscalendar_ics.py` 提供 `to_ics` / `from_ics` JSCalendar↔ICS 双向转换，复用既有折行 / 转义 / VTIMEZONE 原语。
 - **已合入（#182 P4，本 PR）**：L2 事件定义账本切到 `state/jscalendar.json`（JSCalendar 对象真相）；迁移工具把旧 `events.json` / `calendar/*.ics` 投影成 JSC 对象并归档到 `state/legacy/`（dry-run、幂等、非破坏），运行时停止双写旧真相文件。执行态（ack / missed / fireCount / 当天窗口）仍属运行账本与审计，留在 `state/alarms.json` / history.db / audit.jsonl（time-model §9），不进事件定义对象。

@@ -1,5 +1,0 @@
-name=10-status-json-restored
-exit=0
-elapsedMs=147
-argv=<REPO>\code\rtc.py --workspace <DRILL_DIR>\ws status --json
-

@@ -1,5 +1,0 @@
-name=12-schedule-restored
-exit=0
-elapsedMs=140
-argv=<REPO>\code\rtc.py --workspace <DRILL_DIR>\ws schedule --month 2026-11
-

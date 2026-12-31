@@ -1,5 +1,0 @@
-name=05-backup
-exit=0
-elapsedMs=137
-argv=<REPO>\code\rtc.py --workspace <DRILL_DIR>\ws backup --to <DRILL_DIR>\target
-

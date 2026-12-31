@@ -1,5 +1,0 @@
-name=03-status-baseline
-exit=0
-elapsedMs=157
-argv=<REPO>\code\rtc.py --workspace <DRILL_DIR>\ws status
-
