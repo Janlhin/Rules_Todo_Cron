@@ -45,6 +45,8 @@ from datetime import date
 from pathlib import Path
 from typing import Any, TypeVar, cast
 
+import rtc_logcontract as logcontract
+
 DB_REL = Path("state") / "rtc.db"
 SCHEMA_VERSION = 1
 
@@ -1288,7 +1290,7 @@ def _insert_delivery_row(con: sqlite3.Connection, row: dict[str, Any]) -> None:
 
 def _parse_delivery_legacy(path: Path) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in logcontract.split_lines(path.read_text(encoding="utf-8")):
         line = line.strip()
         if not line:
             continue
@@ -1396,7 +1398,7 @@ def _insert_audit_row_once(con: sqlite3.Connection, payload: dict[str, Any]) -> 
 
 def _parse_audit_legacy(path: Path) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
-    for lineno, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+    for lineno, raw in enumerate(logcontract.split_lines(path.read_text(encoding="utf-8")), start=1):
         if not raw.strip():
             continue
         try:
@@ -1552,7 +1554,7 @@ def _parse_timeread_legacy(path: Path) -> list[dict[str, Any]]:
         text = path.read_text(encoding="utf-8")
     except OSError:
         return []
-    for raw in text.splitlines():
+    for raw in logcontract.split_lines(text):
         if not raw.strip():
             continue
         try:

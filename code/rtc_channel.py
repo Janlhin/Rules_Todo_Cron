@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any, Protocol, TextIO, runtime_checkable
 
 import rtc_clock
+import rtc_logcontract as logcontract
 
 # ---------------------------------------------------------------- 默认配置
 
@@ -196,7 +197,7 @@ class DryRunAdapter:
         if not path.exists():
             return []
         rows: list[dict[str, Any]] = []
-        for line in path.read_text(encoding="utf-8").splitlines():
+        for line in logcontract.split_lines(path.read_text(encoding="utf-8")):
             if not line.strip():
                 continue
             try:
