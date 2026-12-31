@@ -29,6 +29,16 @@
 失败响应：
   {"contractVersion":"1.0","isError":true,"code":"E_...","message":"..."}
 
+--json 命令的 params 形状：
+  `now` / `checkup` / `status --json` 等 json=True 命令统一把核的 JSON 读数
+  包在 params.data（{"events":[...], "data":<该命令 --json 权威读数>}），
+  消费方不得在 params 顶层直取业务字段。
+  其中 `now` 的 data.clock.calibrated 是强制字段（bool，必含，不缺省）：
+    true  = 外部 NTP 校准正常；
+    false = 外部 NTP 不可用，已降级本机墙钟（只读降级口径见 docs/ntp-clock.md §6）。
+  消费方（OpenPrism#266 /api/tzinfo）对缺失按 null 容错，缺字段不视为契约破坏；
+  新增字段属向后兼容变更，不动 contractVersion 主版本。
+
 硬约束：
   - 绝不返回成品用户句子：core 的 stdout 是投递正文，这里只丢弃/捕获，
     响应只由结构化审计事件（code + params）与 --json 结构化查询构成；

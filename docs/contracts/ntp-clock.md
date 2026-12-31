@@ -116,6 +116,19 @@ Windows 上 `IP_UNICAST_IF` 套接字选项直接报 `WinError 10014`（参数�
   - `export` 在 stderr 警告并在 `.ics` 写 `X-RTC-CLOCK-CALIBRATED:FALSE`。
 - **`--now` 门禁（D2 口径）**：只读查询与 dry-run 允许 `--now`；写命令仅在隔离测试环境 `RTC_TEST=1` 放行；不提供 `--allow-fake-time` 用户逃生门。放行后命令顶层与嵌套审计/历史时间戳统一使用冻结时钟，不混用真实 NTP 时间。
 
+### `clock` 块契约字段（`now --json` / `status --json` / `checkup --json` 同一口径）
+
+缝 B（`rtc_http.py`）把 `--json` 命令的读数统一包在 `params.data`，消费方（OpenPrism#266
+`/api/tzinfo`）按 `params.data.clock` 读取：
+
+| 字段 | 类型 | 语义 | 缺省行为 |
+|---|---|---|---|
+| `source` | string | 时间来源：`ntp` / `cache`（外部校准链路）或 `local-clock`（降级本机墙钟） | 时钟层整体不可用时命令自拼 `{"source": "local-clock", "calibrated": false}`，字段不缺省 |
+| `calibrated` | bool | `true` = 外部 NTP 校准正常；`false` = 外部 NTP 不可用，已降级本机墙钟（只读降级口径见上） | **强制字段，必含不缺省**：旧状态文件缺该键由 `_clock_info` `setdefault("calibrated", True)` 兜底；消费方对缺失按 `null` 容错（OpenPrism#266 预留），缺字段不视为契约破坏 |
+
+新增字段属向后兼容变更，不动缝 B `contractVersion` 主版本；条目变更须同步
+`code/rtc_http.py` 契约注释与 `code/tests/test_rtc_http.py`（`NowContractTest`）。
+
 ## 7. 批次轮询与健康退避
 
 ### 批次轮询（不要每轮把 80 个全打一遍）

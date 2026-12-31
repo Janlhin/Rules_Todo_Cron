@@ -139,6 +139,18 @@ class TestClockDisplay(RtcCase, FakeClockMixin):
         self.write_routine(base_routine())
         self.patch_clock()
 
+    def test_now_json_always_carries_calibrated_flag(self):
+        """缝 B 契约（OpenPrism#266 /api/tzinfo 消费）：now --json 的 clock.calibrated 必含不缺省。
+
+        校准态正常时恒为 True（state_info 缺 calibrated 由 _clock_info setdefault 兜底）；
+        降级路径（时钟层不可用 → False + local-clock）已在 TestFailClose 单独覆盖。
+        """
+        rc, out, err = _run_main(["--workspace", str(self.ws), "now", "--json", "--now", FIXTURE_NOW])
+        self.assertEqual(rc, 0, err)
+        data = json.loads(out)
+        self.assertIsInstance(data["clock"]["calibrated"], bool)
+        self.assertIs(data["clock"]["calibrated"], True)
+
     def test_now_json_reports_source_offset_and_health(self):
         rc, out, err = _run_main(["--workspace", str(self.ws), "now", "--json", "--now", FIXTURE_NOW])
         self.assertEqual(rc, 0, err)
