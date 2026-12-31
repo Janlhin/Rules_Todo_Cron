@@ -20,9 +20,12 @@ import tempfile
 import unittest
 from datetime import date, timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "code"))
+
+import rtc_tasks  # noqa: E402
 
 # 受控锚点：日期相关用例全部按这个固定时刻分组，不读本机时钟 / 时区，避免跨日时间炸弹。
 NOW = "2026-11-17T12:00:00+08:00"
@@ -839,6 +842,122 @@ class TestReadonlyExportCache(TasksCase):
         rc, _, err = self.cli("tasks", "migrate")
         self.assertEqual(rc, 0, err)
         self.assertEqual(len([r for r in self.rows() if r["id"] == "td-20261117-legacy"]), 1)
+
+
+class TestReadonlyExportCacheBoundaries(TasksCase):
+    """PR #388 未覆盖的只读缓存边界：dry-run / 归档冲突 / 幂等 / 外部解锁 / 写失败回滚。"""
+
+    def test_migrate_dry_run_never_archives_or_writes(self):
+        legacy = self.ws / "tasks.md"
+        hand_edit = "# 用户手改的旧清单\n\n- [ ] td-20261117-dry 只在预演里出现\n"
+        legacy.write_text(hand_edit, encoding="utf-8")
+        rc, out, err = self.cli("tasks", "migrate", "--dry-run")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("td-20261117-dry", out + err)
+        self.assertNotIn("已归档", out + err)
+        self.assertEqual(legacy.read_text(encoding="utf-8"), hand_edit, "dry-run 不得搬动或改写旧文件")
+        self.assertFalse((self.ws / "state" / "legacy").exists())
+        self.assertFalse(self.export_md().exists())
+        self.assertEqual(self.rows(), [])
+
+    def test_migrate_archive_collision_keeps_previous_archive(self):
+        legacy_dir = self.ws / "state" / "legacy"
+        legacy_dir.mkdir(parents=True)
+        previous = legacy_dir / "tasks.md"
+        previous.write_text("历史归档，不可覆盖\n", encoding="utf-8")
+        legacy = self.ws / "tasks.md"
+        legacy.write_text("## Today\n\n- [ ] td-20261117-collision 冲突归档\n", encoding="utf-8")
+        rc, _, err = self.cli("tasks", "migrate")
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(legacy.exists())
+        self.assertEqual(previous.read_text(encoding="utf-8"), "历史归档，不可覆盖\n")
+        archived = [p for p in legacy_dir.glob("tasks*.md") if p != previous]
+        self.assertEqual(len(archived), 1, "冲突时应另存带时间戳的档案，不覆盖既有档案")
+        self.assertIn("td-20261117-collision", archived[0].read_text(encoding="utf-8"))
+        self.assertIn("td-20261117-collision", {r["id"] for r in self.rows()})
+
+    def test_export_is_idempotent_and_never_overwrites_legacy_root_file(self):
+        legacy = self.ws / "tasks.md"
+        hand_edit = "# 用户手写的旧清单\n\n- [ ] td-20261117-hand 手改内容\n"
+        legacy.write_text(hand_edit, encoding="utf-8")
+        rc, _, err = self.cli("tasks", "add", "--id", "td-a", "--title", "新任务", "--now", NOW)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("旧的 tasks.md", err)
+        rc, _, err = self.cli("tasks", "export")
+        self.assertEqual(rc, 0, err)
+        first = self.read_export()
+        self.assertEqual(self.export_md().stat().st_mode & stat.S_IWRITE, 0)
+        for _ in range(2):
+            rc, _, err = self.cli("tasks", "export")
+            self.assertEqual(rc, 0, err)
+            self.assertIn("旧的 tasks.md", err, "旧根文件未迁移前每次导出都要提示，且不擅自搬动")
+            self.assertEqual(self.read_export(), first, "重复导出内容必须幂等")
+            self.assertEqual(self.export_md().stat().st_mode & stat.S_IWRITE, 0)
+            self.assertEqual(list(self.export_md().parent.glob("*.tmp")), [])
+        self.assertEqual(legacy.read_text(encoding="utf-8"), hand_edit)
+
+    def test_export_restores_readonly_when_cache_was_externally_unlocked(self):
+        rc, _, err = self.cli("tasks", "add", "--id", "td-a", "--title", "A", "--now", NOW)
+        self.assertEqual(rc, 0, err)
+        md = self.export_md()
+        os.chmod(md, 0o644)
+        self.assertNotEqual(md.stat().st_mode & stat.S_IWRITE, 0)
+        rc, _, err = self.cli("tasks", "export")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(md.stat().st_mode & stat.S_IWRITE, 0)
+
+    def test_write_export_view_failure_keeps_readonly_and_cleans_tmp(self):
+        rc, _, err = self.cli("tasks", "add", "--id", "td-a", "--title", "A", "--now", NOW)
+        self.assertEqual(rc, 0, err)
+        md = self.export_md()
+        before = md.read_text(encoding="utf-8")
+        with (
+            patch("rtc_tasks.os.replace", side_effect=OSError("simulated replace failure")),
+            self.assertRaises(OSError),
+        ):
+            rtc_tasks._write_export_view(md, "# 不应落盘\n")
+        self.assertEqual(md.read_text(encoding="utf-8"), before, "替换失败不得破坏旧视图")
+        self.assertEqual(md.stat().st_mode & stat.S_IWRITE, 0, "替换失败后旧视图仍需保持只读")
+        self.assertEqual(list(md.parent.glob("*.tmp")), [], "替换失败必须清理临时文件")
+
+    def test_migrate_keeps_existing_done_row_and_preserves_hand_edited_legacy(self):
+        stamp = "2026-11-17T00:00:00+08:00"
+        self.seed_host_db()
+        con = self.db()
+        con.execute(
+            """INSERT INTO tasks (id, title, due_date, start_time, end_time, category, status,
+                                  done_ts, source, created_ts, updated_ts)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                "td-20261117-done",
+                "旧库已完成",
+                "2026-11-17",
+                None,
+                None,
+                "",
+                "done",
+                stamp,
+                "tasks.md",
+                stamp,
+                stamp,
+            ),
+        )
+        con.commit()
+        con.close()
+        legacy = self.ws / "tasks.md"
+        hand_edit = (
+            "## Today\n\n- [x] td-20261117-done 旧库已完成（手改标题）\n- [ ] td-20261117-new 旧清单新增\n"
+        )
+        legacy.write_text(hand_edit, encoding="utf-8")
+        rc, _, err = self.cli("tasks", "migrate")
+        self.assertEqual(rc, 0, err)
+        rows = {r["id"]: r for r in self.rows()}
+        self.assertEqual(rows["td-20261117-done"]["status"], "done")
+        self.assertEqual(rows["td-20261117-done"]["done_ts"], stamp, "不得覆盖既有完成记录")
+        self.assertEqual(rows["td-20261117-done"]["title"], "旧库已完成")
+        self.assertIn("td-20261117-new", rows)
+        archived = self.ws / "state" / "legacy" / "tasks.md"
+        self.assertEqual(archived.read_text(encoding="utf-8"), hand_edit, "手改旧清单应原样归档")
 
 
 class TestPrep(TasksCase):

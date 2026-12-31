@@ -926,14 +926,20 @@ def _write_export_view(md: Path, content: str) -> None:
     只读位（Windows 不允许替换只读目标文件），替换成功后重新置只读。
     """
     tmp = md.with_name(f".{md.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    unlocked = False
     try:
         tmp.write_text(content, encoding="utf-8")
         if md.exists():
             with contextlib.suppress(OSError):
                 os.chmod(md, WRITABLE_MODE)
+                unlocked = True
         os.replace(tmp, md)
         os.chmod(md, EXPORT_MODE)
     except BaseException:
+        # 覆盖失败时把临时可写位恢复回来，避免旧视图被留在可手写状态。
+        if unlocked and md.exists():
+            with contextlib.suppress(OSError):
+                os.chmod(md, EXPORT_MODE)
         tmp.unlink(missing_ok=True)
         raise
 
