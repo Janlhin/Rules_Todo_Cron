@@ -10,7 +10,7 @@
 | `rtc_core.py` | 契约校验、锁与原子写、`plan` / `due` / `ack` / 改期类命令、CLI 与 `main()` | 仅标准库 |
 | `rtc_archive.py` | 每日多盘 zip 备份、按天 git 归档 | 仅标准库 |
 | `rtc_metrics.py` | 指标账本：建表 / 同步 / 导出 / report | 仅标准库 |
-| `rtc_history.py` | 执行历史的唯一真相源：`state/history.db` 四表（windows / daily / checklist / events）、同步、事件、回填 | 仅标准库 |
+| `rtc_history.py` | 执行历史适配层：真相在 `state/rtc.db` 的 history 四表（windows / daily / checklist / events），`state/history.db` 为兼容镜像；同步、事件、回填 | 仅标准库 |
 | `rtc_events.py` | L2 事件模型：旧窗口投影成一等公民 Event、双向别名表（影子账本；#116 旧 `.ics` 设计层，迁移后读写委派 JSCalendar 账本） | 仅标准库 |
 | `rtc_ics.py` | RFC 5545 iCalendar：旧当天状态只读导出；P2 双向层——`calendar/<YYYY>.ics` 序列化/解析、一年一文件、跨年交叉段；`load_all_events_with_snapshot` / `write_events(expected_snapshot=...)` 提供整年覆盖写的 CAS 保护（#125） | 仅标准库 |
 | `rtc_calindex.py` | L2 事件 SQL 只读索引：`state/calendar-index.db`，`rebuild` 从全部 `.ics` 重建，与直扫逐条对账 | 仅标准库 |
@@ -51,11 +51,11 @@ python rtc.py --workspace <dir> list --date 2026-12-15   # 那天的事件 + 旧
 python rtc.py --workspace <dir> list --year 2026 --q 报告 --kind once --owner self
 python rtc.py --workspace <dir> show <uid 或旧 id>       # 单事件全字段（含别名/提醒策略/DDL/状态）
 python rtc.py --workspace <dir> export --ics <目录或文件> # RFC 5545 .ics 导出（复用 P2 rtc_ics；不给路径走 stdout）
-python rtc.py --workspace <dir> postpone travel --to 2026-12-16  # 把提醒挪到别的日子
-python rtc.py --workspace <dir> cancel   travel                # 取消一个安排
-python rtc.py --workspace <dir> complete travel --text "打完了"  # 完成 + 停用
-python rtc.py --workspace <dir> disable  tea                   # 永不提醒
-python rtc.py --workspace <dir> enable   tea                   # 又想起来了
+python rtc.py --workspace <dir> postpone --window travel --to 2026-12-16  # 把提醒挪到别的日子
+python rtc.py --workspace <dir> cancel   --window travel                # 取消一个安排
+python rtc.py --workspace <dir> complete --window travel --text "打完了"  # 完成 + 停用
+python rtc.py --workspace <dir> disable  --window tea                   # 永不提醒
+python rtc.py --workspace <dir> enable   --window tea                   # 又想起来了
 python rtc.py create --title 看牙 --start 2026-12-01T15:00:00+08:00 --end 2026-12-01T15:30:00+08:00
 python rtc.py create --title 健身 --when "每周三晚上八点"
 python rtc.py edit --uid <uid> --title 洗牙

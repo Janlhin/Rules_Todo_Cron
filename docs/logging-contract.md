@@ -11,8 +11,8 @@
 | `time-read` | `state/time-read.jsonl` | 时基回读留痕：本轮判断依据的时刻、来源、偏差、触发者（#208） | `rtc_timeread.record` |
 | `delivery` | `state/delivery.log` | 投递回执：宿主投完一条后补一行结果 | `rtc_core.record_delivery` |
 
-三条流都是**只追加流水账**，不是账本本体。当前状态真相仍是 `state/alarms.json` /
-`rules/routines.json` / `state/history.db`；日志流用于事后追溯、按时点回放与对账。
+三条流都是**只追加流水账**，不是账本本体。运行状态真相统一收在 `state/rtc.db`（口径见
+`docs/state-rtc-db.md`）；「何时响」的配置真相是 `rules/routines.json`。日志流用于事后追溯、按时点回放与对账。
 
 ## 2. 物理口径（三条流一致）
 

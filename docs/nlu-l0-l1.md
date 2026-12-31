@@ -83,7 +83,7 @@
   再滤掉 `DTSTART` 之前的日期，保证重复展开与首个 occurrence 一致。
 - **开关默认关闭**（`recurring=False`）：`rtc_once.py` 一次性入口仍是既有契约，
   周期短语按既有契约拒绝；事件命令层 `create --when` 以 `recurring=True` 解析，
-  落库映射见行为契约 §5d.1；occurrence 展开仍由 P3 接线。
+  落库映射见行为契约「L2 事件 CRUD 与提醒策略契约（P5）」一节；occurrence 展开已由 P3 接线（`rtc_occurrence`）。
 
 ## 4. 不支持清单（明确拒绝，不偷偷降级）
 
@@ -128,8 +128,9 @@ stderr 给出「现有契约不支持：<原因>」，**不**硬塞进某个单�
 
 ## 6. 已知边界（本轮不做，登记进 TASKS 待补）
 
-- 周期写路径：`create --when` 已把解析结构落进影子账本（`start` / `end` / `rrule`）；
-  按 occurrence 走 plan/due/ack 的展开联动仍由 P3 接线，本层不产出展开实例。
+- 周期写路径：`create --when` 已把解析结构落进账本（`start` / `end` / `rrule`）；
+  按 occurrence 走 plan/due/ack 的展开联动已由 P3 接线（`rtc_occurrence` 适配层，
+  `rtc_core` 的 plan/due/ack 已消费）；本层只落 `rrule` 与首个 `start`，不产出展开实例。
 - 剩余周期形状：裸「工作日」/「节假日」与「每月最后一个周几」等，见 §4（T-014 已收窄）。
 - 裸周几 / 月锚点缺时刻时的默认 09:00：已由 T-015 落地只读标记 + 入口显式提示 / 改写路径，见 §3.3。
 - 春切空档 / 秋切重复的歧义本地时间：按 `zoneinfo` 默认 `fold=0` 解析，见

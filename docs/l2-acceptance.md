@@ -3,7 +3,7 @@
 - 验收日期：2026-12-20（Asia/Shanghai）
 - 集成分支：`feat/l2-p7-integration`，base `origin/main`（`438f7c5`，含 #182 P3 #229 与 P4 #230）
 - 性质：**P7 集成验收分支**，不替代各段 PR、本身是否合并按证据决定。各段改动仍以其自身 PR 为准。
-- 时间模型口径（#182）：**JSCalendar（RFC 8984）对象是事件定义唯一真相**（`state/jscalendar.json`）；RFC 9557 字符串只做单向展示；**ICS（RFC 5545）只是导出/交换出口**，由 `export` 按需从 JSC 账本再生成。旧 `state/events.json` 影子账本与 `calendar/*.ics` 在迁移后归档 `state/legacy/`，运行时不再读、不再双写。执行态账本 `rules/routines.json` / `state/alarms.json` 不在事件定义迁移范围。
+- 时间模型口径（#182）：**JSCalendar（RFC 8984）对象是事件定义唯一真相**（验收时点为 `state/jscalendar.json`；2026-12-21 并库后统一收 `state/rtc.db`，`state/jscalendar.json` 为兼容镜像）；RFC 9557 字符串只做单向展示；**ICS（RFC 5545）只是导出/交换出口**，由 `export` 按需从 JSC 账本再生成。旧 `state/events.json` 影子账本与 `calendar/*.ics` 在迁移后归档 `state/legacy/`，运行时不再读、不再双写。执行态账本不在事件定义迁移范围。
 - 验收方式：全部命令在仓库外临时工作区执行；`rules/backup.json` 的 `targets` 先指到临时备份目录。**未触碰真实工作区，也未写真实备份盘。**
 - 临时验收产物（工作区、命令快照、日志）在仓库外 `../_acceptance-p7/`，不纳入仓库；下文「证据路径」相对该目录或对应测试文件。
 
@@ -52,7 +52,7 @@ P7 分支已 rebase 到当前 main（`438f7c5`）。叠栈内容对应 #117–#1
 
 | # | 验收点 | 命令（摘要） | 退出码 | 结论 | 证据 |
 |---|---|---|---|---|---|
-| 1 | 事件一等公民 | `create --title 周会 --start … --end … --rrule "FREQ=WEEKLY;BYDAY=WE" --owner self --now <now>`；`show <uid> --json` | `0` / `0` | **通过**。`show --json` 含 `uid / kind / start / end / rrule / owner / deadline / status / reminderPolicy / aliases`，字段齐全；已迁移工作区真相为 `state/jscalendar.json` | `test_events_p5.py`（P5 CRUD 用例）、`test_jscalendar_store.py`（账本往返 + 桥接） |
+| 1 | 事件一等公民 | `create --title 周会 --start … --end … --rrule "FREQ=WEEKLY;BYDAY=WE" --owner self --now <now>`；`show <uid> --json` | `0` / `0` | **通过**。`show --json` 含 `uid / kind / start / end / rrule / owner / deadline / status / reminderPolicy / aliases`，字段齐全；已迁移工作区事件定义真相为 JSCalendar 对象账本（验收时点 `state/jscalendar.json`；现统一收 `state/rtc.db`） | `test_events_p5.py`（P5 CRUD 用例）、`test_jscalendar_store.py`（账本往返 + 桥接） |
 | 2 | 账本可重建（删索引不丢定义） | 迁移后删 `state/calendar-index.db*`；从 JSC 账本重建索引；再 `list --year 2026 --json` 比对指纹 | 重建后 `0` | **通过**。索引是派生缓存，从 JSC 账本重建后 `(uid, start, ocid)` 指纹与删前一致；旧 `.ics` 仅归档出口，不作重建源 | `test_jscalendar_store.py` 迁移 / 幂等用例、`test_ics_write_path.py` `TestCalindexConsistency` |
 | 3 | RRULE occurrence（跨周 + 跨年） | 引擎 `expand_occurrences("FREQ=WEEKLY;BYDAY=WE")`；链路 `list --date <周三> --json`；`plan --now 周三 19:00`；`plan --now 周四 09:00`；`due --now 周三 19:00` | 链路 `0` / `0` / `0` / `0` | **通过**。引擎展开跨周周三；链路每个周三当天 1 条实例、非周三 0 条、跨年仍命中；plan 周三实例化 1 窗口、周四 0 窗口；due 当天只响一次、不重不漏 | `test_occurrence.py`、`test_events_p5.py` |
 | 4 | NLU 短语 `create --when` | `create --title … --when "明天下午三点"` / `"每周三晚上八点"` / `"每年11月5日"` / `"半小时后"` / `"3天后"` / `"下个月1号"`（`--now 2026-11-28T12:00:00+08:00`） | 支持短语 `0`；不支持 `2` | **通过**。可解析短语走 create 落账本：一次性 `once` 无 rrule；周期产出对应 RRULE；缺时刻短语套默认 09:00（见 T-015 已知缺口）；词表外短语退出 `2` | `test_events_p5.py` `TestEventCreateFromPhrase` |

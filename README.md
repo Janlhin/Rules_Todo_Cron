@@ -2,7 +2,7 @@
 
 **适配 agent 宿主的「提醒 + 任务 + 判断」确定性规则包**：`install.py` 负责接地，`code/rtc.py` 承担时间判定与状态读写（41 个顶层子命令，含 `logs verify` 共 42 个命令入口），宿主只负责周期唤醒与消息投递。
 
-> **1.0.0 发布口径**：范围 A —— 以当前 Python 规则包（`rtc.py` 命令面 + JSCalendar 模型）为稳定版，沿用 `Rules_Todo_Cron` / `rtc` 现名发布；改名作为 2.0 破坏性迁移。版本与变更记录见 [`pyproject.toml`](pyproject.toml)、[`CHANGELOG.md`](CHANGELOG.md)。GitHub 仓库：[`Janlhin/Rules_Todo_Cron`](https://github.com/Janlhin/Rules_Todo_Cron)。
+> **1.0.0 发布口径**：范围 A —— 以当前 Python 规则包（`rtc.py` 命令面 + JSCalendar 模型）为稳定版，沿用 `Rules_Todo_Cron` / `rtc` 现名发布；改名作为 2.0 破坏性迁移。版本与变更记录见 [`pyproject.toml`](pyproject.toml)（当前为开发版本 `0.1.0`，`1.0.0` 是本口径的发布目标）、[`CHANGELOG.md`](CHANGELOG.md)。GitHub 仓库：[`Janlhin/Rules_Todo_Cron`](https://github.com/Janlhin/Rules_Todo_Cron)。
 
 - **适用**：能执行本地命令、能配置周期调度（无模型参与）、能把 `stdout` 投递给用户的 agent 宿主。参考接入见 [`platform/hermes.md`](platform/hermes.md) 与 [`platform/openclaw.md`](platform/openclaw.md)。
 - **不适用**：只能聊天、不能跑本地命令或不能定时唤醒的纯对话窗口；也不能把它当常驻服务或独立 App（仓库不监听端口、不管理账号）。

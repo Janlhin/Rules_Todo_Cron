@@ -32,6 +32,7 @@ rollover（次日 plan 时）       跨日：昨天终态归档进 history.db，
 | `delivered` | 一次性/复盘已送达，不等确认 | 是 |
 | `acked` | 用户确认（或清单全部勾完） | 是 |
 | `missed` | 到点没投递成功（`missedReason` 说明原因） | 是 |
+| `never_fired` | 整窗零触发（一次都没响过），只告知不要求补确认 | 是 |
 | `skipped` | 生成时已过期 / 暂停日 / 显式跳过 | 是 |
 | `cancelled` | 用户取消 | 是 |
 
@@ -42,7 +43,7 @@ rollover（次日 plan 时）       跨日：昨天终态归档进 history.db，
 | `pending` | `ringing` / `skipped` / `missed` / `cancelled` | `due` / `plan` / `cancel` |
 | `ringing` | `ringing`（下一 tick）/ `acked` / `delivered` / `missed` / `cancelled` | `due` / `ack` / `cancel` |
 | `acked` / `delivered` / `missed` / `skipped` | `pending`（**仅** `check --undo` 撤销打勾，清单未勾完） | `check` |
-| `cancelled` | 取消前状态（**仅**当天 `cancel --undo` 按痕迹回退，见 §5d） | `cancel --undo` |
+| `cancelled` | 取消前状态（**仅**当天 `cancel --undo` 按痕迹回退，见 §5e） | `cancel --undo` |
 
 三条不许发生的转换：
 
@@ -263,7 +264,7 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 
 - **原子与并发**：临界区内单次 `O_APPEND` 写完整行 + 换行 + `fsync`；多进程并发追加走与时刻表/账本同一套 sidecar 互斥锁，不允许半截行或撕裂缝。
 - **失败不阻断**：审计写失败只打 stderr 一行，绝不冒泡成 Traceback、不影响主操作——审计不参与判定（与心跳、history.db 同一口径）。
-- **回放边界**：`replay_state` / `replay_routine` 是纯函数，按 `ts <= 截止时点` 折叠事件流重建当时账本/时刻表。本批**仍以 `alarms.json` / `routines.json` 为唯一真相源**，审计流不是真相源；回放只用于核对与追溯。命令行暴露方式本批未加（仅库函数），后续若开放只允许给已有命令加参数，不新增子命令。
+- **回放边界**：`replay_state` / `replay_routine` 是纯函数，按 `ts <= 截止时点` 折叠事件流重建当时账本/时刻表。审计流不是真相源；回放只用于核对与追溯（撰写时点以 `alarms.json` / `routines.json` 为账本，2026-12-21 并库后运行账本统一收 `state/rtc.db`，见 `docs/state-rtc-db.md`）。命令行暴露方式本批未加（仅库函数），后续若开放只允许给已有命令加参数，不新增子命令。
 - **隐私**：记录不含个人信息、绝对路径、token；`target` 只用逻辑 id。
 - **轮转与压缩**：当前 `audit.jsonl` 达到 8 MiB（可用环境变量 `RTC_AUDIT_MAX_BYTES` 覆盖，0 = 禁用）后，在下一次追加前持同一把写锁压缩归档到 `state/archive/audit-<UTC时间戳>-<内容哈希8位>.jsonl.gz`，再用空文件原子替换当前文件。归档分片按文件名升序排列；`read_events()` 与回放会自动串上旧分片，不因轮转断档。压缩/归档失败时保留当前文件继续写，不丢审计行。轮转不删除历史分片，不改变既有行内容。
 
@@ -364,7 +365,7 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 - `end` 缺省时长（A5）：`end` 缺省默认与 `start` 同刻（零时长事件），不在适配器里藏默认分钟数；旧窗口 `end` 缺省同样回退 `start`。
 - `.ics` 往返边界（A6）：`createdAt` / `updatedAt` / `source` 是本地投影留痕，**不随 `.ics` 走**；交换格式只带 RFC `DTSTAMP`（修订时间戳）与 `X-RTC-REV`；`source`（`routineId` / `ledgerDate`）属内部溯源，不进 `.ics` 属性。
 - UID 算法取舍（A7）：P1 不收敛新旧两套算法。新层 `uid` 是 UUIDv4 + `@rtc-kit` 的稳定身份；旧 `ocid` / `id` 进 `aliases` 兼容读取；旧导出的 `id-<开始时间>@rtc-kit` 回退算法只作兼容读取，P2 `.ics` 改读新模型后统一使用新 `uid`。
-- 真相边界：P1 旧 `rules/routines.json` + `state/alarms.json` 仍是唯一真相；`events.json` 是派生影子副本，**派生永不反写真相**（沿用 §五 规则 1）。迁移只读旧文件，不回写；影子视图由 `.ics` 重建，同样不反向回写 `.ics` 或旧文件。
+- 真相边界：撰写时点 P1 以旧 `rules/routines.json` + `state/alarms.json` 为唯一真相，`events.json` 是派生影子副本，**派生永不反写真相**（沿用 §五 规则 1）；此后经 #182 P4（JSCalendar 对象）与 2026-12-21 并库（`state/rtc.db`），事件定义与运行账本真相见 `docs/state-rtc-db.md`，派生不反写真相的规则不变。迁移只读旧文件，不回写；影子视图由 `.ics` 重建，同样不反向回写 `.ics` 或旧文件。
 - 迁移四条性质（#182 P4，`rtc_jscalendar_migrate.py`）：默认 dry-run；真跑落 JSC 账本并非破坏归档 `state/legacy/`（manifest 留源文件哈希）；幂等（重跑不重复归档、产物稳定）；回滚是归档的逆操作（按 manifest 把旧副本复制回原位，删 JSC 账本与归档清单）。旧 `rtc_migrate.py --to-ics` 仅作用于未迁移工作区的历史迁移脚本。
 - 热路径边界：`rtc_events` / `rtc_migrate` **不得**被 `plan` / `due` / `ack` tick 路径 import；有静态断言测试守住。
 - 旧命令面零改动：`status` / `history` / `schedule` / `due` / `rtc_report.py`（早报素材脚本，不是 `rtc.py` 子命令） 的 stdout + stderr + 退出码，迁移前后逐字节一致（golden 用例按 SHA256 比对）。P2 另补空工作区（无 `events.json` / 无 `calendar/`）五条命令与 `origin/main` 基线的 SHA256 golden 对照；CI 浅克隆拿不到 main ref 时退化为当前 code 两遍自比。

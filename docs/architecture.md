@@ -171,11 +171,11 @@ cron（no-agent）
 | 数据        | 唯一位置                             | 谁写                          | 性质             |
 | --------- | -------------------------------- | --------------------------- | -------------- |
 | 何时响       | `rules/routines.json`            | 人（经 `rtc.py set-time` 等）    | 配置             |
-| 今天的账本     | `state/alarms.json`              | **只有** `rtc.py`             | **唯一真相**       |
+| 今天的账本     | `state/rtc.db`（`state/alarms.json` 为兼容镜像） | **只有** `rtc.py`             | **唯一真相**       |
 | 次日预排账本    | `state/alarms.next.json`         | `plan` 06:00 写，跨日 `due` 激活 | 临时槽位，激活后删除      |
 | 某天到底怎么排的  | `state/schedule/YYYY-MM-DD.json` | `plan` 写一次，永久               | 权威存档（不可再算出来）   |
 | 统计查询      | `state/metrics.db`               | `metrics sync`              | **派生索引，可删可重建** |
-| L2 事件定义账本 | `state/jscalendar.json`         | `rtc_event_cmd.py`（事件级 CRUD）经 `rtc_events` 落 JSC 对象；迁移工具一次性投影 | **JSCalendar 对象唯一真相**（#182 P4）；旧 `state/events.json` 影子副本迁移后归档 `state/legacy/`，运行时不再读、不再双写 |
+| L2 事件定义账本 | `state/rtc.db` 的事件表（`state/jscalendar.json` 为兼容镜像） | `rtc_event_cmd.py`（事件级 CRUD）经 `rtc_events` 落 JSC 对象；迁移工具一次性投影 | **JSCalendar 对象唯一真相**（#182 P4；2026-12-21 并库后统一收 `state/rtc.db`）；旧 `state/events.json` 影子副本迁移后归档 `state/legacy/`，运行时不再读、不再双写 |
 | 未落地的意图（cancel / ack） | `state/intents.json`             | `cancel` / `ack` 登记 / `due` 核对 / 落地后清理 | **旁路对账记录，可缺失重建** |
 | 变更追溯/回放   | `state/audit.jsonl`              | 各写操作成功后追加一条          | **只追加事件流，不是真相源** |
 | 给模型看的今日行程 | `AGENTS.md` 的受控区块                | `plan` / `due` / `ack` 自动刷新 | **派生视图，可随时删**  |
@@ -210,7 +210,7 @@ cron（no-agent）
 - **已合入（#182 P1/P2，PR #193 及后续 #200/#201/#202/#214/#216/#217）**：对象契约与 schema 校验、默认值不写回、读→写→读幂等、9557 单向渲染、偏移与时区名冲突显式报错、DST 空档/重复拒绝。
 - **已合入（#182 P3，PR #229）**：`rtc_jscalendar_ics.py` 提供 `to_ics` / `from_ics` JSCalendar↔ICS 双向转换，复用既有折行 / 转义 / VTIMEZONE 原语。
 - **已合入（#182 P4，本 PR）**：L2 事件定义账本切到 `state/jscalendar.json`（JSCalendar 对象真相）；迁移工具把旧 `events.json` / `calendar/*.ics` 投影成 JSC 对象并归档到 `state/legacy/`（dry-run、幂等、非破坏），运行时停止双写旧真相文件。执行态（ack / missed / fireCount / 当天窗口）仍属运行账本与审计，留在 `state/alarms.json` / history.db / audit.jsonl（time-model §9），不进事件定义对象。
-- 现存的 `calendar/<YYYY>.ics`、`state/calendar-index.db`、`state/events.json` 与 `rtc_ics` / `rtc_calindex` / `rtc_events` / `rtc_query` / `rtc_occurrence` / `rtc_rrule` / `rtc_nlu` 周期分支，属 #116 旧 `.ics` 设计层（PR #117–#124 已落 main）；在 #182 P3/P4 落地前，运行时真相仍是旧 `rules/routines.json` / `state/alarms.json`，这些模块的真相假设以 #182 后续分期为准。
+- 现存的 `calendar/<YYYY>.ics`、`state/calendar-index.db`、`state/events.json` 与 `rtc_ics` / `rtc_calindex` / `rtc_events` / `rtc_query` / `rtc_occurrence` / `rtc_rrule` / `rtc_nlu` 周期分支，属 #116 旧 `.ics` 设计层（PR #117–#124 已落 main）；#182 P3/P4 与 2026-12-21 并库后，运行时真相已统一收在 `state/rtc.db`（事件定义为 JSCalendar 对象，见 `docs/state-rtc-db.md`），这些模块的旧真相假设按各模块 docstring 的演进注收编。
 - 旧迁移工具（`rtc_migrate.py --to-ics`）按备份 manifest 可回滚；迁移期旧 `routines.json` / `alarms.json` 只读，不删不改。
 
 
@@ -314,10 +314,11 @@ cron（no-agent）
 
 
 ```
-state/history.db      四张表：windows / daily / checklist / events  ← 历史（唯一真相源）
+state/rtc.db          统一状态库：history 四表 + 任务 + 事件 + 当天账本 ← 唯一真相源
+state/history.db      history 兼容镜像（随写刷新）                      ← 派生镜像
 state/audit.jsonl     只追加审计流：谁在哪个子命令把哪个逻辑对象改成什么 ← 事件溯源，不可变
 state/schedule/*.json 每日完整快照，永久                              ← 派生副本（人读、可 diff）
-alarms.json           当天计划 + 最近 14 天执行摘要                     ← 主链路当前状态
+alarms.json           当天计划 + 最近 14 天执行摘要                     ← 兼容镜像（真相在 rtc.db）
 metrics.db            统计索引，可缺失                                 ← 旁路
 intents.json          未落地 cancel/ack 意图（当天有效，可删可重建） ← 旁路
 ```
