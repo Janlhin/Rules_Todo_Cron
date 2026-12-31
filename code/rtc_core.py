@@ -4667,10 +4667,7 @@ _HANDEDIT_REFUSAL = (
 
 
 def _routine_missing_refusal() -> str:
-    return (
-        f"找不到时刻表 {ROUTINE}；请先恢复（例如从 "
-        "state/backups/routines.program-last.json 复制回来）"
-    )
+    return f"找不到时刻表 {ROUTINE}；请先恢复（例如从 state/backups/routines.program-last.json 复制回来）"
 
 
 def _handedit_gate(args: argparse.Namespace) -> int | None:

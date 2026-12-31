@@ -392,7 +392,10 @@ class TestMissingRoutineGate(_SealCase):
         hand_bytes = self.routine_file().read_bytes()
         rtc.set_workspace(self.ws)
         err = io.StringIO()
-        with patch.object(rtc, "handedit_status", return_value=rtc.HANDEDIT_MISSING), contextlib.redirect_stderr(err):
+        with (
+            patch.object(rtc, "handedit_status", return_value=rtc.HANDEDIT_MISSING),
+            contextlib.redirect_stderr(err),
+        ):
             rc = rtc.cmd_plan(argparse.Namespace(now="2026-11-18T06:00:00+08:00", force=True))
         self.assertEqual(rc, 0, err.getvalue())
         self.assertIn("找不到时刻表", err.getvalue())
