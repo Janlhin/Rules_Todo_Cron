@@ -101,6 +101,15 @@ tick 之间，`now <= end` 精确比较**必然**失败，窗口永不投递并�
   日内最后一个 tick（`23:59:00.5`）靠 90 秒宽限仍能命中，跨午夜的 tick（次日 `00:00`）
   **不补响**。深夜提醒要么接受「当天最后一跳」语义，要么把时刻挪到次日 `00:00` 之后。
 
+### 2.3 手改 `rules/routines.json` 的写入闸门（issue #384）
+
+- 印章 `state/routine-seal.json` 的摘要与当前文件对不上 = 文件被 RTC 之外的东西改过。
+- 此时所有会写时刻表的命令（`set-time` / `add-window`（非 `--dry-run`）/ `postpone` / `cancel`（含 `--undo`）/ `complete` / `disable` / `enable` / `remove-window`）与 `rtc_once.py` 一律退出 `3`，stderr 提示 `--force-handedit`；拒绝发生在任何副作用（意图登记 / 账本 / 审计）之前。事件级 `--uid` / `--alias` 路径不写时刻表，不受此闸门约束。
+- 带 `--force-handedit`：先把当前文件重新盖章（手改内容被显式采纳为新基线），再执行本次写入。
+- 时刻表文件缺失（印章还在）单独按「找不到时刻表」处理：写命令同样退出 `3`，提示先恢复（如 `state/backups/routines.program-last.json`），不报成外部手改；即便带 `--force-handedit` 也不放行、不盖空印章。
+- `plan` 不做写入闸门：照常出计划并告警；但手改未确认或时刻表缺失时跳过过期一次性提醒清理，不写回、不盖章。
+- `add-window --dry-run` 照旧只读放行（不写盘）。
+
 ## 3. 输出与退出码契约
 
 | 命令 | stdout | 退出码 | 诊断 |
@@ -304,7 +313,7 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 - **TTL 当天有效**：意图带 `requestedAt`，只在登记当天生效；次日自动失效，**不许永久压制**窗口——用户改主意后窗口要能重新正常响。
 - **成功即清**：账本被真正落到终态（cancel 置 `cancelled`；ack 置 `acked`，或 snooze 成功平移）后，删掉对应意图。
 - **due 核对**：某窗口存在未落地意图（意图在、账本仍 `pending` / `ringing`）→ 这次 `due` **不响**（rc=0、零响应正文），攒一条告警（cancel 为「取消没生效，需人工确认」，ack 为「确认没生效，需人工确认」）；告警复用 #78 的 `guard.json` 节流，同一窗口同一种意图同一天只投一次。
-- **告警升级链（issue #250）**：异常持续 30 分钟未处理时，`status`（含 `--context` 注入块）与 `checkup` 输出 `🔔 告警升级：…` 持续提醒——今日 `missed` 超过 30 分钟未确认、今日投递失败超过 30 分钟、或心跳停摆超过 `HEARTBEAT_STALE_MIN`（为避免既有 `status --json` 快照被心跳时间漂移破坏，心跳停摆只在 `status --context`、`checkup` 与早报注入块提示，普通 `status` 只报前两类）；`status --json` 仅在存在升级时附带 `escalation` 数组。异常确认/消失后自动恢复静默，不改既有 `due` 的静默与告警节流口径。
+- **告警升级链（issue #250 / #384）**：异常持续 30 分钟未处理时，`status`（含 `--context` 注入块）与 `checkup` 输出 `🔔 告警升级：…` 持续提醒——今日已响未确认（`missed`）超过 30 分钟、今日整窗漏响（`never_fired`，旧账本 `missed` 且 `fireCount == 0` 兼容）超过 30 分钟、今日投递失败超过 30 分钟、或心跳停摆超过 `HEARTBEAT_STALE_MIN`（为避免既有 `status --json` 快照被心跳时间漂移破坏，心跳停摆只在 `status --context`、`checkup` 与早报注入块提示，普通 `status` 只报前几类）；两类提醒分开计数、分开成句，措辞分别为「已响未确认」与「漏响（未响过）」。`status --json` 仅在存在升级时附带 `escalation` 数组。异常确认/消失后自动恢复静默，不改既有 `due` 的静默与告警节流口径。
 - **status**：列出未落地意图（「未落地的意图：N」并点名 window id）；`--json` 字段 `pending_intent_ids`（window id 列表；种类区分走文本行，不新增 JSON 字段以保持 status 输出逐字节兼容）。
 - **RTC_NOW 告警（issue #183 ④）**：环境变量 `RTC_NOW` 存在时，`status` 文本多一行 `  ⚠ …调试开关，生产不得开启…`，`--json` 多一个 `rtc_now_warning` 字段（**仅此时出现**，不存在则输出与以前逐字节一致）；`--context` 在权威时间块与 `[RTC 规则]` 之后追加一行 `[RTC 告警]`。判定行为与退出码一律不变——本地回放仍要用它。
 - **边界**：本旁路只做系统侧兜底；不涉及 #17 的模型侧整改，也不读 #25 的心跳字段。

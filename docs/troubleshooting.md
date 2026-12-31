@@ -258,6 +258,8 @@ python install.py --workspace "<WORKSPACE_DIR>" --smoke
 - 想知道现在到底有几个窗口：`rtc.py status`
 - 想回到程序上一份：`state/backups/routines.program-last.json`
 - 动手改之前先看清备份，别二次覆盖
+- 手改未确认时，写时刻表的命令（`set-time` / `add-window` / `postpone` / `cancel` / `complete` / `disable` / `enable` / `remove-window`）与 `rtc_once.py` 会退出 `3` 并提示 `--force-handedit`：确认以手改内容为准就加上它（先重新盖章、把手改采纳为新基线再写）；否则先恢复上一份底稿。
+- 只读预览不进闸门：`add-window --dry-run` 只打印将要插入的窗口、不落盘，手改未确认时照样能用来预览；不带 `--dry-run` 的 `add-window` 才会被闸门拦下。
 
 ### 6.2 文件被写坏（0 字节 / 缺字段 / 不是 JSON）
 

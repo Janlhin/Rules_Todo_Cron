@@ -379,5 +379,48 @@ class TestOnceTickTolerance(_OnceCase):
         self.assertEqual(wake["missedReason"], "window_expired")
 
 
+class TestOnceHandeditGate(_OnceCase):
+    """#384：routines.json 手改未确认时 rtc_once 拒绝登记；显式 --force-handedit 才放行。"""
+
+    def test_once_refuses_handedit_until_force(self):
+        routine = base_routine()
+        self.write_routine(routine)
+        today = core.now_for(routine).date().isoformat()
+        rc, _, err = self.cli("plan", now=f"{today}T06:00:00+08:00")
+        self.assertEqual(rc, 0, err)
+
+        hand = base_routine()
+        hand["alarmWindows"][0]["label"] = "手改过的起床"
+        self.write_routine(hand)
+        raw = (self.ws / "rules" / "routines.json").read_bytes()
+
+        rc, out, err = self.run_once("15:00", "寄材料", "--date", today)
+        self.assertEqual(rc, 3, err)
+        self.assertIn("--force-handedit", err)
+        self.assertEqual((self.ws / "rules" / "routines.json").read_bytes(), raw, "拒绝时不许动时刻表")
+
+        rc, out, err = self.run_once("15:00", "寄材料", "--date", today, "--force-handedit")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("已登记", out)
+        windows = self.routine_windows()
+        self.assertEqual(windows[0]["label"], "手改过的起床", "手改内容被显式采纳为新基线")
+        self.assertTrue(any(w["id"].startswith("once-1500-") for w in windows))
+        self.assertNotIn("被 RTC 之外", err, "显式确认后不该再报手改")
+
+    def test_once_missing_routine_with_seal_reports_missing(self):
+        """印章还在但时刻表被删：报「找不到时刻表」，不能报成外部手改。"""
+        routine = base_routine()
+        self.write_routine(routine)
+        today = core.now_for(routine).date().isoformat()
+        rc, _, err = self.cli("plan", now=f"{today}T06:00:00+08:00")
+        self.assertEqual(rc, 0, err)
+        (self.ws / "rules" / "routines.json").unlink()
+
+        rc, _, err = self.run_once("15:00", "寄材料", "--date", today)
+        self.assertEqual(rc, 2, err)
+        self.assertIn("找不到时刻表", err)
+        self.assertNotIn("被 RTC 之外", err)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
