@@ -97,6 +97,9 @@ class TestPostponeStorageErrors(RtcCase):
         routine = base_routine()
         routine["alarmWindows"][0].update(validFrom="2026-11-18", validUntil="2026-11-20")
         self.write_routine(routine)
+        # setUp 的 plan 已盖过印章，这里直接重写时刻表等于手改；去掉印章模拟初装
+        # （尚无印章的首次写入），否则会先撞上 #384 的手改闸门。
+        (self.ws / "state" / "routine-seal.json").unlink(missing_ok=True)
         original = rtc.atomic_write
 
         def fail(path, *a, **kw):

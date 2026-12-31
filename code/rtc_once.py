@@ -152,6 +152,12 @@ def _main() -> int:
     )
     ap.add_argument("--workspace", default=str(DEFAULT_WS), help="RTC 工作区（测试时可指向副本）")
     ap.add_argument("--ack", default="知道了", help="确认词，默认「知道了」")
+    ap.add_argument(
+        "--force-handedit",
+        dest="force_handedit",
+        action="store_true",
+        help="确认以手改后的 rules/routines.json 为新基线（先重新盖章）后再登记",
+    )
     args = ap.parse_args()
 
     ws = Path(args.workspace)
@@ -161,6 +167,16 @@ def _main() -> int:
         return fail(f"找不到时刻表 {routines}")
     if not RT.is_file():
         return fail(f"找不到 rtc.py {RT}")
+    if core.handedit_pending():
+        if not args.force_handedit:
+            print(
+                "拒绝执行：rules/routines.json 被 RTC 之外的东西改过（与上次程序写出的摘要对不上）；"
+                "确认以手改内容为准请加 --force-handedit（会先重新盖章），"
+                "否则先从 state/backups/routines.program-last.json 恢复",
+                file=sys.stderr,
+            )
+            return 3
+        seal_routine(ws, routines)
     if not ONCE_MIN_WINDOW_MIN <= args.window_min <= 30:
         return fail(
             f"--window-min 必须在 {ONCE_MIN_WINDOW_MIN}..30 之间：宿主每 5 分钟才检查一次，"

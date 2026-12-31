@@ -169,5 +169,119 @@ class TestConcurrentWriteSeal(_SealCase):
         self.assertEqual(rtc.audit_routine(writer_b), [], "并发写入后不该报成手改")
 
 
+class TestForceHandeditGate(_SealCase):
+    """#384：手改未确认时写命令退 3 并指明 --force-handedit；显式带才重新盖章放行。"""
+
+    def hand_edit(self, label: str = "手改过的起床"):
+        r = base_routine()
+        r["alarmWindows"][0]["label"] = label
+        self.write_routine(r)
+        return r
+
+    def test_write_command_refuses_handedit_without_flag(self):
+        before_seal = self.seal()
+        hand = self.hand_edit()
+        rc, out, err = self.cli("set-time", "--window", "wake", "--start", "07:10")
+        self.assertEqual(rc, 3, err)
+        self.assertIn("被 RTC 之外的东西改过", err)
+        self.assertIn("--force-handedit", err, "拒绝时必须告诉用户怎么显式确认手改")
+        self.assertEqual(
+            json.loads(self.routine_file().read_text(encoding="utf-8")), hand, "拒绝时不许动手改后的文件"
+        )
+        self.assertEqual(self.seal(), before_seal, "拒绝时不许重新盖章")
+
+    def test_force_handedit_reseals_and_applies_the_write(self):
+        self.hand_edit()
+        rc, out, err = self.cli("set-time", "--window", "wake", "--start", "07:10", "--force-handedit")
+        self.assertEqual(rc, 0, err)
+        after = json.loads(self.routine_file().read_text(encoding="utf-8"))
+        self.assertEqual(after["alarmWindows"][0]["label"], "手改过的起床", "手改内容被显式采纳为新基线")
+        self.assertEqual(after["alarmWindows"][0]["start"], "07:10")
+        self.assert_sealed()
+        self.assert_next_plan_quiet()
+
+    def test_all_routine_writers_refuse_until_force_handedit(self):
+        cmds = [
+            ("disable", "--window", "wake"),
+            ("enable", "--window", "wake"),
+            ("postpone", "--window", "wake"),
+            ("cancel", "--window", "wake"),
+            ("complete", "--window", "wake"),
+            ("set-time", "--window", "wake", "--start", "07:10"),
+            (
+                "add-window",
+                "--id",
+                "bed",
+                "--label",
+                "睡前",
+                "--start",
+                "22:00",
+                "--end",
+                "22:30",
+                "--interval",
+                "5",
+                "--repeat",
+                "3",
+            ),
+            ("remove-window", "--window", "wake"),
+        ]
+        hand = self.hand_edit()
+        for argv in cmds:
+            rc, out, err = self.cli(*argv)
+            self.assertEqual(rc, 3, f"{argv[0]} 应被手改闸门拒绝：{err}")
+            self.assertIn("--force-handedit", err, argv[0])
+            self.assertEqual(
+                json.loads(self.routine_file().read_text(encoding="utf-8")),
+                hand,
+                f"{argv[0]} 被拒绝时不许改动 routines.json",
+            )
+
+    def test_add_window_dry_run_stays_read_only_under_handedit(self):
+        hand = self.hand_edit()
+        rc, out, err = self.cli(
+            "add-window",
+            "--id",
+            "bed",
+            "--label",
+            "睡前",
+            "--start",
+            "22:00",
+            "--end",
+            "22:30",
+            "--interval",
+            "5",
+            "--repeat",
+            "3",
+            "--dry-run",
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(self.routine_file().read_text(encoding="utf-8")), hand)
+
+    def test_plan_skips_expired_oneoff_prune_under_handedit(self):
+        """手改未确认时 plan 不能顺手写回：否则盖章会把手改内容当成新基线。"""
+        r = base_routine()
+        r["alarmWindows"].append(
+            {
+                "id": "old-once",
+                "label": "过期的一次性",
+                "start": "09:00",
+                "end": "09:05",
+                "intervalMin": 5,
+                "expectFires": 1,
+                "ackHints": ["知道了"],
+                "oneOff": True,
+                "validFrom": "2026-11-01",
+                "validUntil": "2026-11-01",
+            }
+        )
+        self.write_routine(r)
+        hand_bytes = self.routine_file().read_bytes()
+
+        rc, out, err = self.cli("plan", "--force", now="2026-11-18T06:00:00+08:00")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("跳过过期一次性提醒清理", err)
+        self.assertEqual(self.routine_file().read_bytes(), hand_bytes, "手改未确认时不许写回")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

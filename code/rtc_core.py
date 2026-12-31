@@ -637,6 +637,11 @@ def atomic_write(
         # 等别人放手期间每试一次都重验，等来的改动照样按冲突拒绝，绝不盖掉。
         if expected_digest is not None and file_digest(path) != expected_digest:
             raise Conflict(f"{path.name} 在写入期间被改动过")
+        if path == ROUTINE and expected_digest is not None and handedit_pending():
+            # 印章摘要对不上 = 时刻表在上次程序写出后被手改过（#384）。不给写：
+            # 否则这次写会把手改内容顺手盖章成新基线。确认手改请走 --force-handedit
+            # （命令入口的 _handedit_gate 已重新盖章，这里看到的摘要就是一致的）。
+            raise Validation(_HANDEDIT_REFUSAL)
         if expected_rev is not None and path.exists():
             found = load_json(path).get("rev", 0)
             if int(found) != expected_rev:
@@ -2894,7 +2899,13 @@ def cmd_plan(args: argparse.Namespace) -> int:
         rdigest = file_digest(ROUTINE)
         rnow = load_routine()
         removed = _prune_expired_oneoffs(rnow, today)
-        if removed:
+        if removed and handedit_pending():
+            # 手改未确认时不能顺手写回：盖章会把未经确认的手改内容当成新基线（#384）。
+            print(
+                "plan: 时刻表被 RTC 之外的东西改过，本次跳过过期一次性提醒清理（先处理手改）",
+                file=sys.stderr,
+            )
+        elif removed:
             _write_routine(rnow, rdigest)
             audit.record(
                 "prune-expired",
@@ -4122,6 +4133,9 @@ def cmd_postpone(args: argparse.Namespace) -> int:
 
     stdout 保持为空：它由用户交互触发，不是定时任务，不该被投递出去。
     """
+    gate = _handedit_gate(args)
+    if gate is not None:
+        return gate
     # 摘要先取，再读内容：这样「读取之后被改过」一定会被发现
     digest = file_digest(ROUTINE)
     routine = load_routine()
@@ -4502,6 +4516,9 @@ def _write_routine(routine: dict[str, Any], digest: str | None) -> str:
     写完必须顺手盖章（摘要 + 底稿副本）。盖章漏了，下一次 plan 就会把程序
     自己的改动当成「有人手改」来报警，手改真发生时反倒没人信了。
     返回本次写出的内容摘要，供调用方在回滚时当守卫用。
+
+    手改闸门（#384）：印章对不上的文件，atomic_write 在锁内抛 Validation（退出 3），
+    不把手改内容静默当成新基线；显式带 ``--force-handedit`` 由命令入口先重新盖章。
     """
     return atomic_write(ROUTINE, routine, expected_rev=None, expected_digest=digest)
 
@@ -4569,6 +4586,8 @@ def _commit_routine_then_state(
 # 换成了 1 个自己编的），而文字约束拦不住它。这里给一条**可验证**的约束：
 # 程序每次写完都记一份摘要，下次 plan 发现摘要对不上，就说明这文件被
 # RTC 之外的东西改过——备份原件 + 当场说出来。不阻断提醒，但不再沉默。
+# 发布前复盘（#384）补第二道闸：摘要对不上的文件，写命令不能静默当成新基线
+# 继续写——默认退 3，显式带 --force-handedit 才重新盖章并放行。
 
 ROUTINE_SEAL = "routine-seal.json"
 
@@ -4577,6 +4596,44 @@ BACKUP_DIR = "backups"
 
 def seal_path() -> Path:
     return WORKSPACE / "state" / ROUTINE_SEAL
+
+
+def handedit_pending() -> bool:
+    """routines.json 自上次程序写出后是否被外部改过（印章摘要对不上）。
+
+    没有印章（新工作区 / 老版本）时不算手改——首次 plan 会补盖。
+    """
+    try:
+        if not seal_path().exists():
+            return False
+        seal = load_json(seal_path())
+        want = seal.get("digest") if isinstance(seal, dict) else None
+    except (Validation, ValueError, TypeError, OSError, AttributeError):
+        return False
+    if not want:
+        return False
+    return file_digest(ROUTINE) != str(want)
+
+
+_HANDEDIT_REFUSAL = (
+    "rules/routines.json 被 RTC 之外的东西改过（与上次程序写出的摘要对不上）；"
+    "确认以手改内容为准请加 --force-handedit（会先重新盖章），"
+    "否则先从 state/backups/routines.program-last.json 恢复"
+)
+
+
+def _handedit_gate(args: argparse.Namespace) -> int | None:
+    """写时刻表前的显式闸门（#384）：手改未获确认 → 退 3 并说清怎么确认。
+
+    返回 None 表示放行：没手改，或带了 --force-handedit（先把当前内容重新盖章）。
+    """
+    if not handedit_pending():
+        return None
+    if getattr(args, "force_handedit", False):
+        seal_routine()
+        return None
+    print(f"校验失败：{_HANDEDIT_REFUSAL}", file=sys.stderr)
+    return 3
 
 
 def seal_routine(digest: str | None = None) -> None:
@@ -4696,6 +4753,9 @@ def cmd_set_time(args: argparse.Namespace) -> int:
     stdout 保持为空：由用户交互触发，不是定时任务，不该被投递出去。
     改的是「时刻」不是「日期」，不会改变今天已经生成的窗口。
     """
+    gate = _handedit_gate(args)
+    if gate is not None:
+        return gate
     digest = file_digest(ROUTINE)
     routine = load_routine()
     defs = routine.get("alarmWindows") or []
@@ -4816,6 +4876,10 @@ def cmd_add_window(args: argparse.Namespace) -> int:
     `--date YYYY-MM-DD` 就等价于「只在这一天生效」——这是「明天 9 点提醒我」
     这类一句话诉求的最短路径，日期不该混进 `--start`。
     """
+    if not args.dry_run:
+        gate = _handedit_gate(args)
+        if gate is not None:
+            return gate
     digest = file_digest(ROUTINE)
     # dry-run 是「预览」，必须是纯只读：时刻表坏了就直说，不能借自愈顺手改文件。
     # 否则用户以为只是看一眼，磁盘上的 routines.json / 印章 / 备份已经变了。
@@ -5172,6 +5236,9 @@ def cmd_cancel(args: argparse.Namespace) -> int:
         return 2
     if getattr(args, "uid", None) or getattr(args, "alias", None):
         return event_cmd.cmd_event_cancel(args)
+    gate = _handedit_gate(args)
+    if gate is not None:
+        return gate
     if getattr(args, "undo", False):
         return _cmd_cancel_undo(args)
 
@@ -5356,6 +5423,9 @@ def cmd_complete(args: argparse.Namespace) -> int:
         return 2
     if getattr(args, "uid", None) or getattr(args, "alias", None):
         return event_cmd.cmd_event_complete(args)
+    gate = _handedit_gate(args)
+    if gate is not None:
+        return gate
 
     digest = file_digest(ROUTINE)
     routine = load_routine()
@@ -5442,6 +5512,9 @@ def cmd_disable(args: argparse.Namespace) -> int:
 
     stdout 保持为空：它由用户交互触发，不是定时任务，不该被投递出去。
     """
+    gate = _handedit_gate(args)
+    if gate is not None:
+        return gate
     digest = file_digest(ROUTINE)
     routine = load_routine()
     tz = resolve_tz(routine)
@@ -5516,6 +5589,9 @@ def cmd_remove_window(args: argparse.Namespace) -> int:
     响过或有终态记录（acked / delivered / missed / never_fired / ringing），
     则只删定义、保留账本里的历史，不抹掉已经发生的事实。
     """
+    gate = _handedit_gate(args)
+    if gate is not None:
+        return gate
     digest = file_digest(ROUTINE)
     routine = load_routine()
     tz = resolve_tz(routine)
@@ -5584,6 +5660,9 @@ def cmd_remove_window(args: argparse.Namespace) -> int:
 
 def cmd_enable(args: argparse.Namespace) -> int:
     """重新启用一个被停用的窗口。"""
+    gate = _handedit_gate(args)
+    if gate is not None:
+        return gate
     digest = file_digest(ROUTINE)
     routine = load_routine()
     # --now 接受但不使用：启用不涉及时间判断，留着是为了与其它命令的参数约定一致
@@ -5700,6 +5779,16 @@ def _sync_routine_truth_if_writer(func: Callable[..., int], args: argparse.Names
         ics_sync.sync_routine_windows_to_ics(WORKSPACE)
     except (ics.IcsError, ics.IcsConflict, Conflict, OSError) as e:
         print(f"routine: .ics 同步失败（{type(e).__name__}: {e}），下次写命令自愈", file=sys.stderr)
+
+
+def _add_force_handedit_flag(parser: argparse.ArgumentParser) -> None:
+    """给写时刻表的子命令挂上 --force-handedit（#384）。"""
+    parser.add_argument(
+        "--force-handedit",
+        dest="force_handedit",
+        action="store_true",
+        help="确认以手改后的 rules/routines.json 为新基线（先重新盖章），本次写入才放行",
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -5837,6 +5926,7 @@ def main(argv: list[str] | None = None) -> int:
     spo.add_argument("--deadline", action="store_true", help="移动截止日而不是生效日")
     spo.add_argument("--now")
     spo.set_defaults(func=cmd_postpone)
+    _add_force_handedit_flag(spo)
 
     scan = sub.add_parser("cancel")
     scan.add_argument("--window", help="窗口 id（窗口级取消，旧行为不变）")
@@ -5850,6 +5940,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     scan.add_argument("--now")
     scan.set_defaults(func=cmd_cancel)
+    _add_force_handedit_flag(scan)
 
     scom = sub.add_parser("complete")
     scom.add_argument("--window", help="窗口 id（窗口级完成，旧行为不变）")
@@ -5858,6 +5949,7 @@ def main(argv: list[str] | None = None) -> int:
     scom.add_argument("--text", help="完成时的备注")
     scom.add_argument("--now")
     scom.set_defaults(func=cmd_complete)
+    _add_force_handedit_flag(scom)
 
     sce = sub.add_parser("create", help="L2 新建事件（结构化参数或 --when 中文短语）")
     sce.add_argument("--title", required=True, help="事件标题")
@@ -5905,22 +5997,26 @@ def main(argv: list[str] | None = None) -> int:
     sdis.add_argument("--window", required=True, help="窗口 id")
     sdis.add_argument("--now")
     sdis.set_defaults(func=cmd_disable)
+    _add_force_handedit_flag(sdis)
 
     sen = sub.add_parser("enable")
     sen.add_argument("--window", required=True, help="窗口 id")
     sen.add_argument("--now")
     sen.set_defaults(func=cmd_enable)
+    _add_force_handedit_flag(sen)
 
     srm = sub.add_parser("remove-window", help="彻底删除窗口定义；今日未响过的账本条目一并移除")
     srm.add_argument("--window", required=True, help="窗口 id")
     srm.add_argument("--now")
     srm.set_defaults(func=cmd_remove_window)
+    _add_force_handedit_flag(srm)
 
     sst = sub.add_parser("set-time")
     sst.add_argument("--window", required=True, help="窗口 id")
     sst.add_argument("--start", required=True, help="新起始时刻 HH:MM")
     sst.add_argument("--end", help="新结束时刻 HH:MM（省略=保持不变）")
     sst.set_defaults(func=cmd_set_time)
+    _add_force_handedit_flag(sst)
 
     saw = sub.add_parser("add-window", help="新增或更新周期窗口（不再手改 routines.json）")
     saw.add_argument("--id", required=True, help="窗口 id")
@@ -5999,6 +6095,7 @@ def main(argv: list[str] | None = None) -> int:
     saw.add_argument("--update", action="store_true", help="更新已有窗口（字段级合并）")
     saw.add_argument("--dry-run", action="store_true", help="只打印将要写入的窗口，不落盘")
     saw.set_defaults(func=cmd_add_window)
+    _add_force_handedit_flag(saw)
 
     ssch = sub.add_parser("schedule")
     ssch.add_argument("date", nargs="?", help="YYYY-MM-DD")

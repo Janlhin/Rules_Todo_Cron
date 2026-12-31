@@ -101,6 +101,14 @@ tick 之间，`now <= end` 精确比较**必然**失败，窗口永不投递并�
   日内最后一个 tick（`23:59:00.5`）靠 90 秒宽限仍能命中，跨午夜的 tick（次日 `00:00`）
   **不补响**。深夜提醒要么接受「当天最后一跳」语义，要么把时刻挪到次日 `00:00` 之后。
 
+### 2.3 手改 `rules/routines.json` 的写入闸门（issue #384）
+
+- 印章 `state/routine-seal.json` 的摘要与当前文件对不上 = 文件被 RTC 之外的东西改过。
+- 此时所有会写时刻表的命令（`set-time` / `add-window`（非 `--dry-run`）/ `postpone` / `cancel`（含 `--undo`）/ `complete` / `disable` / `enable` / `remove-window`）与 `rtc_once.py` 一律退出 `3`，stderr 提示 `--force-handedit`；拒绝发生在任何副作用（意图登记 / 账本 / 审计）之前。事件级 `--uid` / `--alias` 路径不写时刻表，不受此闸门约束。
+- 带 `--force-handedit`：先把当前文件重新盖章（手改内容被显式采纳为新基线），再执行本次写入。
+- `plan` 不做写入闸门：照常出计划并告警；但手改未确认时跳过过期一次性提醒清理，不写回、不盖章。
+- `add-window --dry-run` 照旧只读放行（不写盘）。
+
 ## 3. 输出与退出码契约
 
 | 命令 | stdout | 退出码 | 诊断 |
