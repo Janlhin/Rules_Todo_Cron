@@ -469,7 +469,7 @@ python code/rtc_jscalendar_migrate.py --workspace <临时工作区> --apply     
 | `state/calendar-index.db` | SQLite 只读派生索引，可从 JSC 账本从零重建 |
 | `calendar/<YYYY>.ics` | 导出出口（RFC 5545），由 `export` 按需从 JSC 账本再生成，不是真相 |
 
-索引被删不怕：重建后查询结果与删前逐条一致（见 `docs/l2-acceptance.md` 验收项 2）。
+索引被删不怕：重建后查询结果与删前逐条一致（验收留痕见 git 历史 `docs/l2-acceptance.md` 验收项 2，该记录已移出工作树）。
 
 ### 8.3 回滚
 

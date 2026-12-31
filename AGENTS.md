@@ -74,7 +74,7 @@
 - `docs/design/architecture.md` —— 分层与职责边界
 - `docs/meta/contributing.md` —— 怎么改、占位符怎么填
 - `docs/runbooks/troubleshooting.md` —— 故障处置与备份恢复
-- `docs/design/audit-response-2026-11-09.md` —— 外部审计逐条处置
+- 外部审计逐条处置（2026-11-09）—— 记录已移出工作树，git 历史取回：`docs/design/audit-response-2026-11-09.md`
 
 ## 删除授权边界
 
