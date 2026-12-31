@@ -154,6 +154,7 @@ python code/rtc.py --workspace {{WORKSPACE_DIR}} create --title "看牙" --when 
 
 **已知限制**：
 
+- **提醒投递粒度是 5 分钟**：主链路 `rtc-due` 每 5 分钟一跳（`*/5 * * * *`），提醒在命中的下一跳投递，所以**一次性提醒的准点误差上限约 5 分钟**（实际落点取决于登记时刻与 5 分钟相位的对齐）。`rtc_once.py` 的输出会写明窗口与「最迟约 HH:MM 前发出」；要整分准点须在宿主开启方案 E 的宿主原生 one-shot（默认关闭，[`docs/host-oneshot.md`](docs/host-oneshot.md)），纯软件准点不在本版（#184）。#296 / #297 已按方案 E + H 口径处理。
 - **投递依赖宿主**：本仓库只保证命令判定与 `stdout` 正文；不同宿主的 payload 类型、渠道与失败语义不同，须按 [`platform/README.md`](platform/README.md) 做影子模式验收，并人为确认至少一次真响。
 - **外部 NTP 是唯一时间源**：本机墙钟不可信，拿不到可信外部时间即退出 `3` 且零写入、不回退墙钟；`--now` 仅只读查询 / dry-run 或 `RTC_TEST=1` 放行（[`docs/ntp-clock.md`](docs/ntp-clock.md)）。
 - **并发锁的边界**：持锁与 `rev` 校验保护本地盘上的同一工作区，不保证跨机或网络共享盘上的多写者；写坏配置/账本时退 `3` 并点名文件，绝不覆盖原文。
