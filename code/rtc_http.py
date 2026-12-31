@@ -72,6 +72,8 @@ CONTRACT_VERSION = "1.0"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8788
 MAX_BODY_BYTES = 1024 * 1024
+# 超限拒收时最多愿意从 socket 排空丢弃的请求体字节数；超过则直接 Connection: close。
+_DRAIN_LIMIT_BYTES = 2 * 1024 * 1024
 MAX_IDEMPOTENCY_CACHE = 1024
 # 写命令幂等响应的跨进程持久化库（位于各 workspace 的 state/ 下，不触碰核的 rtc.db）。
 IDEMPOTENCY_DB_NAME = "http-idempotency.db"
@@ -953,20 +955,40 @@ class RpcHandler(BaseHTTPRequestHandler):
         # 只留方法/路径/状态，不记录请求正文，避免日志里出现用户文案。
         sys.stderr.write("rtc-http: " + (format % args) + "\n")
 
-    def _send_json(self, status: int, body: Mapping[str, Any]) -> None:
+    def _send_json(self, status: int, body: Mapping[str, Any], *, close: bool = False) -> None:
         raw = json.dumps(body, ensure_ascii=False, default=str).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
+        if close:
+            # 拒绝请求时不再复用连接：避免残留请求体污染下一个请求。
+            self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(raw)
 
-    def _error(self, status: int, code: str, message: str) -> None:
+    def _error(self, status: int, code: str, message: str, *, close: bool = False) -> None:
         self._send_json(
             status,
             {"contractVersion": CONTRACT_VERSION, "isError": True, "code": code, "message": message},
+            close=close,
         )
+
+    def _drain_request_body(self, declared_length: int) -> bool:
+        """按 Content-Length 丢弃剩余请求体，返回是否完整排空。
+
+        超限拒收路径必须先排空 socket 再回错误响应：否则服务端提前关闭连接，
+        客户端仍在写请求体会遇到 BrokenPipeError（HTTP/1.1 keep-alive 下尤甚）。
+        为防恶意超大声明，排空量封顶 _DRAIN_LIMIT_BYTES，超过则交由
+        ``Connection: close`` 直接断开。
+        """
+        remaining = min(declared_length, _DRAIN_LIMIT_BYTES)
+        while remaining > 0:
+            chunk = self.rfile.read(min(remaining, 65536))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+        return remaining == 0
 
     def do_GET(self) -> None:  # noqa: N802
         if self.path.split("?", 1)[0] != "/health":
@@ -999,7 +1021,11 @@ class RpcHandler(BaseHTTPRequestHandler):
             self._error(HTTPStatus.BAD_REQUEST, "E_BAD_REQUEST", "非法 Content-Length")
             return
         if length <= 0 or length > MAX_BODY_BYTES:
-            self._error(HTTPStatus.BAD_REQUEST, "E_BAD_REQUEST", "请求体为空或超过大小限制")
+            if length > 0:
+                # 先排空（丢弃）剩余请求体，让客户端把 body 写完后再收到 400，
+                # 否则未读即关连接会让客户端写入途中抛 BrokenPipeError。
+                self._drain_request_body(length)
+            self._error(HTTPStatus.BAD_REQUEST, "E_BAD_REQUEST", "请求体为空或超过大小限制", close=True)
             return
         raw = self.rfile.read(length)
         try:
