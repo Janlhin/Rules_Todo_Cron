@@ -2429,30 +2429,50 @@ def escalation_notices(
 ) -> list[str]:
     """持续未处理的异常 → 告警升级行（只读，status / brief 每轮持续提醒）。
 
-    覆盖：今日 ``missed`` 超过 30 分钟仍未被确认；今日投递失败超过 30 分钟；
+    覆盖：今日已响未确认（``missed``）超过 30 分钟；今日整窗漏响（``never_fired``，
+    旧账本 ``missed`` + ``fires==0`` 同义兼容）超过 30 分钟；今日投递失败超过 30 分钟；
     心跳停摆超过 ``HEARTBEAT_STALE_MIN``。异常消失后下一次输出自动恢复静默。
+
+    措辞口径（issue #384 #6）：``missed`` = 响过了但没人确认（「已响未确认」）；
+    ``never_fired`` = 一次都没响（「漏响（未响过）」）。两者分开计数、分开成句。
     """
     notes: list[str] = []
     if state:
-        missed = []
+        unacked: list[dict[str, Any]] = []
+        never_fired: list[dict[str, Any]] = []
         for w in state.get("windows", []) or []:
-            if not isinstance(w, dict) or str(w.get("state") or "") != "missed":
+            if not isinstance(w, dict):
+                continue
+            st = str(w.get("state") or "")
+            if st not in {"missed", "never_fired"}:
                 continue
             stamp = w.get("missedAt") or w.get("end")
             if str(stamp or "")[:10] != now.date().isoformat():
                 continue
             age = _minutes_since(stamp, now)
-            if age is not None and age >= ESCALATION_AFTER_MIN:
-                missed.append(w)
-        if missed:
+            if age is None or age < ESCALATION_AFTER_MIN:
+                continue
+            if st == "never_fired" or int(w.get("fireCount", 0) or 0) == 0:
+                never_fired.append(w)
+            else:
+                unacked.append(w)
+
+        def _escalation_shown(items: list[dict[str, Any]]) -> str:
             shown = "、".join(
                 f"{w.get('label') or w.get('id')}（{str(w.get('start') or '')[11:16] or '?'}）"
-                for w in missed[:5]
+                for w in items[:5]
             )
-            more = "" if len(missed) <= 5 else f"，等 {len(missed)} 条"
+            return shown if len(items) <= 5 else f"{shown}，等 {len(items)} 条"
+
+        if unacked:
             notes.append(
-                f"🔔 告警升级：今日 {len(missed)} 条提醒漏响超过 {ESCALATION_AFTER_MIN} 分钟未确认："
-                f"{shown}{more}；回复确认可止损"
+                f"🔔 告警升级：今日 {len(unacked)} 条提醒已响未确认超过 {ESCALATION_AFTER_MIN} 分钟："
+                f"{_escalation_shown(unacked)}；回复确认可止损"
+            )
+        if never_fired:
+            notes.append(
+                f"🔔 告警升级：今日 {len(never_fired)} 条提醒漏响（未响过）超过 {ESCALATION_AFTER_MIN} 分钟："
+                f"{_escalation_shown(never_fired)}；请检查设备与调度是否正常"
             )
 
     day = now.date().isoformat()
