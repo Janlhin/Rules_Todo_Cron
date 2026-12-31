@@ -53,7 +53,8 @@ def agg(name: str, rows: list[dict]) -> dict:
             "msync_full_points": [(r["date"], r.get("msync_full_ms"), r.get("plan_full_equiv_ms"))
                                   for r in rs if r.get("msync_full_ms")],
             "end": {k: last.get(k) for k in ("date", "audit_bytes", "history_bytes", "tasks_bytes", "jsc_bytes",
-                                             "tasks_md_bytes", "sched_files", "sched_bytes", "backup_files",
+                                             "tasks_md_bytes", "export_tasks_md_bytes",
+                                             "sched_files", "sched_bytes", "backup_files",
                                              "backup_bytes", "tasks_rows", "history_rows", "js_events",
                                              "routine_windows", "alarms_bytes")},
         }
