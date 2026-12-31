@@ -610,15 +610,14 @@ class ContractTest(RtcHttpCase):
         with self.assertRaisesRegex(ValueError, "RTC_HTTP_TOKEN"):
             rtc_http.create_server(host="0.0.0.0", port=0)
 
-    def test_overview_registered_and_event_code(self) -> None:
-        self.assertIn("overview", rtc_http.COMMANDS)
-        self.assertEqual(rtc_http.COMMAND_CODES["overview"], "OVERVIEW")
+    def test_overview_not_registered(self) -> None:
+        # overview 不注册为缝 B 命令（网关把 overview 映射到 status）；直接请求
+        # 返回 400 E_UNKNOWN_COMMAND，保持 API 面最小。
+        self.assertNotIn("overview", rtc_http.COMMANDS)
+        self.assertNotIn("overview", rtc_http.COMMAND_CODES)
         status, body = self._rpc("overview", {"date": "2026-12-31"})
-        self.assertEqual(status, 200, body)
-        self._assert_success_shape(body)
-        self.assertEqual(body["code"], "OVERVIEW")
-        for sub in ("status", "schedule", "history"):
-            self.assertIn(sub, body["params"])
+        self.assertEqual(status, 400, body)
+        self._assert_error_shape(body, "E_UNKNOWN_COMMAND")
 
     def test_internal_exception_sanitized(self) -> None:
         secret = str(self.root / "private" / "secret-path")
@@ -659,6 +658,17 @@ class ContractTest(RtcHttpCase):
         )
         self.assertNotIn("", argv)
         self.assertEqual(argv, ["--for-date", "2026-12-31"])
+
+    def test_plan_dry_run_goes_through_preview_branch(self) -> None:
+        # plan 的 dry_run/preview 只走 :preview 分支（只读 simulate），不落写路径；
+        # 也不写审计账本。写路径上原有的 plan+dry_run→PREVIEW 分支已删除。
+        before = len(self._audit_events(self.ws1))
+        status, body = self._rpc("plan", {"dry_run": True, "for_date": "2026-12-31"})
+        self.assertEqual(status, 200, body)
+        self._assert_success_shape(body)
+        self.assertEqual(body["code"], "PLAN_PREVIEW")
+        self.assertTrue(body["params"]["preview"])
+        self.assertEqual(len(self._audit_events(self.ws1)), before, "dry-run 不得写审计账本")
 
 
 if __name__ == "__main__":

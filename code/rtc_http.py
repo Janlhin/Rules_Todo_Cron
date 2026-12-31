@@ -148,9 +148,6 @@ COMMANDS: dict[str, CommandSpec] = {
         write=True,
     ),
     "status": CommandSpec("status", {"context": _p("--context", "bool"), "now": _p("--now")}, json=True),
-    # overview 是缝 B 组合只读命令（不调用核的 overview 子命令），由 _exec_one 分发到
-    # status/schedule/history；此处注册以保证契约发现与 _normalize_params 可用。
-    "overview": CommandSpec("overview", {"date": _p("", "positional")}, json=True),
     "create": CommandSpec(
         "create",
         {
@@ -325,7 +322,6 @@ COMMAND_CODES: dict[str, str] = {
     "status": "STATUS",
     "schedule": "SCHEDULE_OK",
     "history": "HISTORY_OK",
-    "overview": "OVERVIEW",
     "create": "CREATED",
     "edit": "EDIT_OK",
     "postpone": "POSTPONED",
@@ -717,27 +713,6 @@ def _exec_one(
             seq,
         )
 
-    if command == "overview":
-        result: dict[str, Any] = {}
-        date = params.get("date")
-        for sub, extra in (
-            ("status", {}),
-            ("schedule", {"date": date} if date else {}),
-            ("history", {"date": date} if date else {}),
-        ):
-            spec = COMMANDS[sub]
-            argv = [spec.cli, *_build_argv(spec, extra)]
-            rc, stdout, stderr = _core_call(ws, argv)
-            if rc == 0:
-                result[sub] = _parse_json_stdout(stdout)
-            elif rc == 4:
-                result[sub] = None  # 没有快照属正常，不算 overview 失败
-            else:
-                err_code, status, message = _error_status(rc, stderr)
-                raise RpcError(err_code, message, status)
-        rev, seq = _rev_seq(ws)
-        return _response(ws, COMMAND_CODES["overview"], result, rev, seq)
-
     # 写路径禁止伪造时刻（--now）；只有只读 / dry-run 预演允许。
     has_now = "now" in {_camel_to_snake(k) for k in params}
     if has_now and ((command == "due" and not params.get("dry_run")) or (command == "plan" and not preview)):
@@ -802,8 +777,6 @@ def _exec_one(
             code = "MISSED"
         else:
             code = "DUE_SILENT"
-    elif command == "plan" and params.get("dry_run"):
-        code = "PREVIEW"
 
     if events:
         out_params.setdefault("targets", [ev.get("target") for ev in events if ev.get("target") is not None])
