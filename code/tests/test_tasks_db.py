@@ -847,6 +847,39 @@ class TestReadonlyExportCache(TasksCase):
 class TestReadonlyExportCacheBoundaries(TasksCase):
     """PR #388 未覆盖的只读缓存边界：dry-run / 归档冲突 / 幂等 / 外部解锁 / 写失败回滚。"""
 
+    def test_migrate_zero_candidates_keeps_legacy_unless_confirmed(self):
+        legacy = self.ws / "tasks.md"
+        hand_written = "# 我的手写清单\n\n1. 买菜\n2. 交电费\n"
+        legacy.write_text(hand_written, encoding="utf-8")
+        rc, out, err = self.cli("tasks", "migrate")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("未解析出可导入的任务", err)
+        self.assertIn("已保留原文件", err)
+        self.assertEqual(legacy.read_text(encoding="utf-8"), hand_written, "0 候选时不得搬走旧根文件")
+        self.assertFalse((self.ws / "state" / "legacy").exists())
+        self.assertEqual(self.rows(), [])
+        self.assertTrue(self.export_md().is_file())
+
+        # 显式确认后才归档，且不写入新任务。
+        rc, _, err = self.cli("tasks", "migrate", "--archive-legacy")
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(legacy.exists())
+        self.assertEqual(
+            (self.ws / "state" / "legacy" / "tasks.md").read_text(encoding="utf-8"), hand_written
+        )
+        self.assertEqual(self.rows(), [])
+
+    def test_migrate_with_candidates_imports_and_archives_normally(self):
+        legacy = self.ws / "tasks.md"
+        content = "## Today\n\n- [ ] td-20261117-new 旧清单新增\n"
+        legacy.write_text(content, encoding="utf-8")
+        rc, _, err = self.cli("tasks", "migrate")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("已归档到", err)
+        self.assertFalse(legacy.exists())
+        self.assertEqual((self.ws / "state" / "legacy" / "tasks.md").read_text(encoding="utf-8"), content)
+        self.assertEqual([r["id"] for r in self.rows()], ["td-20261117-new"])
+
     def test_migrate_dry_run_never_archives_or_writes(self):
         legacy = self.ws / "tasks.md"
         hand_edit = "# 用户手改的旧清单\n\n- [ ] td-20261117-dry 只在预演里出现\n"

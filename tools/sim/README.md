@@ -55,8 +55,9 @@ Useful options:
   (new-year / leap-day / DST gap / DST fall-back); default 24, `0` = all.
 - `--resume` — continue from the day after the last complete `metrics.jsonl` entry.
 - `--keep-fsync` — keep real `fsync`/SQLite synchronous behavior (slower, closer to disk latency).
-- `--no-fast-metrics` — compatibility flag (the engine's `metrics_sync` has been natively
-  incremental by snapshot fingerprint since PR #258; only `metrics_dump` throttling is harness-side).
+- `--no-fast-metrics` — no-op compatibility flag (the engine's `metrics_sync` has been natively
+  incremental by snapshot fingerprint since PR #258; only `metrics_dump` throttling is harness-side,
+  so this flag no longer switches the sync path).
 - `--backup-root DIR` — sandbox root for per-world backup zips; default `<tools/sim>/backups`.
   Each world writes to `<backup-root>/<world>/`.
 
@@ -79,7 +80,10 @@ Jan 1 (cross-year), every Feb 29 (non-leap century years such as 2100 are skippe
 and — for `dst_ny` — the 2nd Sunday of March (spring gap) and 1st Sunday of November
 (fall-back) of each year. Milestones are evenly sampled up to `--milestone-limit` per
 kind and listed in `summary.json -> milestones`, so long horizons stay bounded while
-still covering multi-year DST, leap days and year boundaries.
+still covering multi-year DST, leap days and year boundaries. With `--max-days`, the
+actual run stops at `summary.json -> end` while milestones still cover the planned
+`horizon_end`; `summary.json -> smoke_truncated` and `milestone_checks_note` mark that
+those checks only verify the commands do not crash, not long-horizon behavior.
 
 Outputs under `<output-dir>/<world>/`: `ws/` (final copied workspace), `metrics.jsonl`,
 `anomalies.jsonl`, `progress.log`, `summary.json`, `summary.md`, and `ics-exports/`.

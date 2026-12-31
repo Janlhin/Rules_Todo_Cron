@@ -34,16 +34,37 @@ import install  # noqa: E402
 class SimHorizonTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        # rtc10y 导入时会设 RTC_TEST=1；离开本测试模块时还原，避免污染同进程其它用例。
-        cls._env_backup = dict(os.environ)
+        # rtc10y 导入时会设 RTC_TEST=1；只记录它实际改动/删除的键，
+        # 离开本测试模块时按差异还原，避免抹掉同进程其它用例新增的环境变量。
+        before = dict(os.environ)
         import rtc10y
 
         cls.sim = rtc10y
+        cls._env_restore: dict[str, str | None] = {}
+        for key in set(os.environ) | set(before):
+            if os.environ.get(key) != before.get(key):
+                cls._env_restore[key] = before.get(key)  # None 表示原先不存在
 
     @classmethod
     def tearDownClass(cls) -> None:
-        os.environ.clear()
-        os.environ.update(cls._env_backup)
+        for key, old_value in cls._env_restore.items():
+            if old_value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = old_value
+
+    def test_teardown_class_only_reverts_env_keys_changed_on_import(self):
+        marker = "RTC_SIM_HORIZON_MARKER"
+        env_before = dict(os.environ)
+        os.environ[marker] = "keep"
+        try:
+            type(self).tearDownClass()
+            self.assertEqual(
+                os.environ.get(marker), "keep", "tearDownClass 不得抹掉其它用例新增的环境变量"
+            )
+        finally:
+            os.environ.clear()
+            os.environ.update(env_before)
 
     def test_sim_years_end_supports_long_horizons_and_leap_start(self):
         start = date(2026, 12, 22)
@@ -92,6 +113,35 @@ class SimHorizonTest(unittest.TestCase):
         plain = self.sim.milestone_dates(start, end, dst_ny=False, limit_per_kind=4)
         self.assertEqual(set(plain), {"new_year", "leap_day"})
 
+    def test_sim_years_for_end_matches_sim_years_end_and_validates_order(self):
+        start = date(2026, 12, 22)
+        for years in (1, 10, 30, 50, 100):
+            self.assertEqual(self.sim.sim_years_for_end(start, self.sim.sim_years_end(start, years)), years)
+        self.assertEqual(self.sim.sim_years_for_end(date(2028, 2, 29), date(2029, 2, 27)), 1)
+        self.assertEqual(self.sim.sim_years_for_end(start, date(2036, 12, 22)), 11)
+        self.assertEqual(self.sim.sim_years_for_end(start, start), 1)
+        with self.assertRaises(ValueError):
+            self.sim.sim_years_for_end(date(2036, 12, 21), start)
+
+    def test_sample_dates_limit_contract(self):
+        dates = [date(2027 + i, 1, 1) for i in range(30)]
+        self.assertEqual(self.sim._sample_dates(dates, 0), dates)
+        self.assertEqual(self.sim._sample_dates(dates, 100), dates)
+        self.assertEqual(self.sim._sample_dates(dates, 1), [dates[0]])
+        for limit in (2, 3, 8):
+            sampled = self.sim._sample_dates(dates, limit)
+            self.assertEqual(len(sampled), limit)
+            self.assertEqual(sampled[0], dates[0])
+            self.assertEqual(sampled[-1], dates[-1])
+        milestone = self.sim.milestone_dates(
+            date(2026, 12, 22), date(2056, 12, 21), dst_ny=True, limit_per_kind=1
+        )
+        for kind, values in milestone.items():
+            self.assertEqual(len(values), 1, kind)
+            self.assertEqual(values[0], self.sim.milestone_dates(
+                date(2026, 12, 22), date(2056, 12, 21), dst_ny=True, limit_per_kind=0
+            )[kind][0], kind)
+
     def test_cli_years_defaults_and_exclusivity(self):
         base = ["rtc10y.py", "--world", "w", "--profile", "baseline", "--src-ws", "unused"]
         with (
@@ -118,6 +168,42 @@ class SimHorizonTest(unittest.TestCase):
 
         with (
             patch.object(sys, "argv", [*base, "--years", "30", "--end", "2056-12-21"]),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            with self.assertRaises(SystemExit) as cm:
+                self.sim.main()
+            self.assertEqual(cm.exception.code, 2)
+
+    def test_cli_end_derives_years_and_validates_order(self):
+        base = ["rtc10y.py", "--world", "w", "--profile", "baseline", "--src-ws", "unused"]
+        for start, end, expected in (
+            ("2026-12-22", "2036-12-21", 10),
+            ("2028-02-29", "2029-02-27", 1),
+            ("2026-12-22", "2056-12-21", 30),
+        ):
+            with (
+                patch.object(self.sim, "World") as world_cls,
+                patch.object(sys, "argv", [*base, "--start", start, "--end", end]),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                world_cls.return_value.name = "w"
+                world_cls.return_value.sim_t0 = 0.0
+                self.sim.main()
+            args = world_cls.call_args.args[0]
+            self.assertEqual((args.start, args.end, args.years), (start, end, expected))
+
+        err = io.StringIO()
+        with (
+            patch.object(sys, "argv", [*base, "--start", "2026-12-22", "--end", "2026-12-21"]),
+            contextlib.redirect_stderr(err),
+        ):
+            with self.assertRaises(SystemExit) as cm:
+                self.sim.main()
+            self.assertEqual(cm.exception.code, 2)
+            self.assertIn("不能早于", err.getvalue())
+
+        with (
+            patch.object(sys, "argv", [*base, "--start", "2026-12-22", "--end", "not-a-date"]),
             contextlib.redirect_stderr(io.StringIO()),
         ):
             with self.assertRaises(SystemExit) as cm:
@@ -194,6 +280,9 @@ class SimHorizonTest(unittest.TestCase):
             self.assertEqual(summary["horizon_years"], 30)
             self.assertEqual(summary["horizon_end"], "2056-12-21")
             self.assertEqual(summary["days"], 2)
+            self.assertTrue(summary["smoke_truncated"])
+            self.assertIn("不构成长期行为证明", summary["milestone_checks_note"])
+            self.assertIn("不构成行为证明", (out / "smoke" / "summary.md").read_text(encoding="utf-8"))
             self.assertEqual(set(summary["milestones"]), {"new_year", "leap_day", "dst_gap", "dst_dup"})
             for kind, dates in summary["milestones"].items():
                 self.assertLessEqual(len(dates), 3, kind)

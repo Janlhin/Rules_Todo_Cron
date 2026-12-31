@@ -58,8 +58,22 @@ def sim_years_end(start: date, years: int) -> date:
     return anniversary - timedelta(days=1)
 
 
+def sim_years_for_end(start: date, end: date) -> int:
+    """由 ``--end`` 反推模拟年数：取满足 ``sim_years_end(start, n) >= end`` 的最小 n（≥1）。
+
+    按日历年跨度（含 2/29 起点在非闰年退到 2/28 的规则）反推，避免 ``days // 365``
+    在多闰年或跨年边界上少算一年；要求 ``end >= start``。
+    """
+    if end < start:
+        raise ValueError(f"--end ({end.isoformat()}) 不能早于 --start ({start.isoformat()})")
+    years = max(1, end.year - start.year)
+    while sim_years_end(start, years) < end:
+        years += 1
+    return years
+
+
 def _sample_dates(dates: list[date], limit: int) -> list[date]:
-    """均匀抽样里程碑日期，始终保留首尾；limit<=0 表示全量。"""
+    """均匀抽样里程碑日期；``limit>=2`` 始终保留首尾，``limit==1`` 只保留首项；``limit<=0`` 全量。"""
     if limit <= 0 or len(dates) <= limit:
         return dates
     if limit == 1:
@@ -160,7 +174,8 @@ class World:
         self.keep_fsync = bool(getattr(args, "keep_fsync", False))
         # ---- 续跑 / 提速（阶段二） ----
         self.resume = bool(getattr(args, "resume", False))
-        self.fast_metrics = not bool(getattr(args, "no_fast_metrics", False))
+        # --no-fast-metrics 已退化为空操作兼容开关：引擎原生增量同步始终生效。
+        self.fast_metrics = True
         self.cur_day: date | None = None
         self.msync_fast_ms = 0.0
         self.msync_full_ms = 0.0
@@ -1218,7 +1233,7 @@ class World:
         check("tasks_list", ["tasks", "list", "--json"])
         check("tasks_export", ["tasks", "export"])
         check("export_ics", ["export", "--ics", str(self.out / "ics-exports" / "final")])
-        # 按实际模拟跨度动态生成跨年 / 闰日 / 多年 DST 里程碑（长周期按上限抽样）
+        # 按计划跨度动态生成跨年 / 闰日 / 多年 DST 里程碑（长周期按上限抽样）
         milestones = milestone_dates(
             self.start,
             self.end,
@@ -1229,6 +1244,14 @@ class World:
             for d in dates:
                 check(f"{kind}_list_{d}", ["list", "--date", d])
                 check(f"{kind}_sim_{d}", ["simulate", "--date", d, "--now", self.iso(ts)])
+        # --max-days 冒烟时只实际模拟了前 N 天，里程碑检查仅验证不崩溃，不是长期行为证明。
+        smoke_truncated = bool(self.args.max_days > 0 and self.end > end)
+        milestone_checks_note = (
+            "里程碑检查按计划跨度（horizon_end）生成，冒烟模式下多数日期未被逐日模拟；"
+            "这些检查只验证命令不崩溃，不构成长期行为证明。"
+            if smoke_truncated
+            else "里程碑检查按计划跨度生成，检查覆盖已逐日模拟日期（仅验证不崩溃，不等于行为正确性证明）。"
+        )
 
         # 数据量清单
         inv = {}
@@ -1282,12 +1305,14 @@ class World:
             "horizon_end": self.end.isoformat(),
             "horizon_years": getattr(self.args, "years", None),
             "milestones": milestones,
+            "smoke_truncated": smoke_truncated,
+            "milestone_checks_note": milestone_checks_note,
             "tz": self.tz_name, "elapsed_s": round(time.perf_counter() - self.sim_t0, 1),
             "resume": self.resume_info,
             "fast_metrics": self.fast_metrics,
             "fast_metrics_note": ("引擎原生 metrics_sync 已按快照 (mtime_ns,size) 指纹增量同步（PR #258）；"
                                   "harness 仅计时并把 metrics_dump 由每天改为每周一，其余引擎行为未改。"
-                                  "--no-fast-metrics 保留为兼容开关。"),
+                                  "--no-fast-metrics 现为空操作兼容开关，不再切换同步路径。"),
             "setup": getattr(self, "setup_log", {}),
             "templates": self.templates, "extra_templates": self.extra_templates,
             "stats": self._merged_stats(), "yearly": yearly,
@@ -1306,7 +1331,8 @@ class World:
             f"# {self.name}（{self.profile}）{years} 年模拟结果",
             f"- 区间：{self.start} → {end}（{total_days} 天；计划跨度至 {self.end}），"
             f"时区 {self.tz_name}，耗时 {summary['elapsed_s']}s",
-            f"- 里程碑检查：{ {k: len(v) for k, v in milestones.items()} }",
+            f"- 里程碑检查：{ {k: len(v) for k, v in milestones.items()} }"
+            + ("（冒烟模式下未逐日模拟的日期仅验证不崩溃，不构成行为证明）" if smoke_truncated else ""),
             f"- 异常条数：{len(self.anomalies)}（{summary['anomalies_by_kind']}）",
             f"- 目录体积：{json.dumps(dir_stats, ensure_ascii=False)}",
             f"- 最大文件：{top_files[:8]}",
@@ -1347,20 +1373,28 @@ def main() -> int:
     ap.add_argument("--resume", action="store_true",
                     help="断点续跑：不删目录，接着 metrics.jsonl 最后一个完整日的次日继续（中断日按断电处理）")
     ap.add_argument("--no-fast-metrics", action="store_true",
-                    help="不做 metrics_sync 增量旁路（原始 O(N²) 全量重扫，极慢，仅用于对照）")
+                    help="空操作兼容开关：引擎自 PR #258 起原生按快照指纹增量同步 metrics_sync，"
+                         "不再有 harness 旁路，此开关不改变同步路径")
     args = ap.parse_args()
     if args.end and args.years is not None:
         ap.error("--end 与 --years 互斥，请二选一")
-    s = date.fromisoformat(args.start)
+    try:
+        s = date.fromisoformat(args.start)
+        e = date.fromisoformat(args.end) if args.end else None
+    except ValueError as exc:
+        ap.error(f"日期须为 YYYY-MM-DD：{exc}")
+    if e is not None and e < s:
+        ap.error(f"--end ({e.isoformat()}) 不能早于 --start ({s.isoformat()})")
     if args.years is not None:
         if args.years < 1:
             ap.error("--years 必须 ≥ 1")
         args.end = sim_years_end(s, args.years).isoformat()
-    elif args.end is None:
+    elif e is None:
         args.years = 10
         args.end = sim_years_end(s, args.years).isoformat()
     else:
-        args.years = (date.fromisoformat(args.end) - s).days // 365
+        args.years = sim_years_for_end(s, e)
+        args.end = e.isoformat()
     w = World(args)
     w.run()
     print(f"[{w.name}] done in {time.perf_counter() - w.sim_t0:.1f}s -> {w.out / 'summary.json'}")
