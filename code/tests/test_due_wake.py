@@ -36,7 +36,7 @@ from test_rtc import RtcCase, base_routine  # noqa: E402
 
 os.environ.setdefault("RTC_TEST", "1")
 
-DUE = REPO / "code" / "rtc_due.py"
+DUE = REPO / "code" / "rtc_wake.py"
 BASE_ENV = dict(os.environ, PYTHONIOENCODING="utf-8", RTC_TEST="1")
 
 FAKE_HERMES = r"""#!/usr/bin/env python3

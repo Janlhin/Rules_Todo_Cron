@@ -60,7 +60,7 @@ class TestInvalidNow(RtcCase):
 
     def test_invalid_now_wrappers(self):
         repo = Path(__file__).resolve().parents[2]
-        for name in ["rtc_plan.py", "rtc_due.py"]:
+        for name in ["rtc_plan.py", "rtc_wake.py"]:
             with self.subTest(script=name):
                 result = subprocess.run(
                     [sys.executable, str(repo / "code" / name)],

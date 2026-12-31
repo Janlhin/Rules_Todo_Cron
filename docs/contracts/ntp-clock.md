@@ -197,7 +197,7 @@ clock --all
 | `quorum 不足` | 看 `health` 里 `backoff` / `fail` 计数；单区全挂属正常，别区凑齐即可；退避到点会自动重试 |
 | 缓存一直 stale | 查是否被误判重启（monotonic / bootTime 跳变）；可删除 `state/ntp-cache.json` 强制重查 |
 | 某域名时通时不通 | 同域多 IP 个别超时属正常，模块会换 IP；连续失败才进退避 |
-| `rtc.py due` exit 3：外部 NTP 不可用 | 看 `state/clock-failures.json` 的 `pending/count/failures` 与 `state/ntp-health.json`；这是时钟故障，不是宿主停摆，下一成功 tick 只补计划、不报「刚恢复」、不唤醒模型。真实例：2026-12-20 20:10:45 失败，20:05/20:15 正常；2026-12-19 00:00:33 失败后 00:05:34 曾被旧逻辑误判停摆。经 `rtc_due.py` cron 入口时该错误会静默退出 0（stdout 空，不投微信），仅本地 stderr 留诊断；其他错误仍非 0 |
+| `rtc.py due` exit 3：外部 NTP 不可用 | 看 `state/clock-failures.json` 的 `pending/count/failures` 与 `state/ntp-health.json`；这是时钟故障，不是宿主停摆，下一成功 tick 只补计划、不报「刚恢复」、不唤醒模型。真实例：2026-12-20 20:10:45 失败，20:05/20:15 正常；2026-12-19 00:00:33 失败后 00:05:34 曾被旧逻辑误判停摆。经 `rtc_wake.py`（due 入口，原 rtc_due.py）cron 入口时该错误会静默退出 0（stdout 空，不投微信），仅本地 stderr 留诊断；其他错误仍非 0 |
 
 ## 11. 残余风险：UDP SNTP 没有 NTS
 
@@ -260,7 +260,7 @@ clock --all
 
 - 现场 `hermes cron jobs.json`：`rtc-due` 的 `deliver=weixin`、`failure_deliver=weixin`；
   所以直接退 3 会在 20:10:45 把真实失败文案推到微信。
-- 处理放在 `rtc_due.py`：捕获 `rtc.main(argv)` 输出，仅当 `rc==3` 且 stderr 精确含
+- 处理放在 `rtc_wake.py`（due 入口，原 rtc_due.py）：捕获 `rtc.main(argv)` 输出，仅当 `rc==3` 且 stderr 精确含
   `拒绝使用本机时间：外部 NTP 不可用` 时，本地 stderr 写诊断并以 **0 退出**、stdout
   保持空——Hermes 把该 tick 记成 silent/ok，不触发 `failure_deliver`；`clock-failures.json`
   证据仍保留（`pending=true`、`count` 递增），下一成功 tick 仍走「时钟故障不算停摆」，

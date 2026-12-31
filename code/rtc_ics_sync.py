@@ -29,10 +29,10 @@ import sys
 from collections.abc import Iterator
 from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import rtc_calindex as calindex  # noqa: E402
 import rtc_clock  # noqa: E402
 import rtc_events as events  # noqa: E402
 import rtc_ics as ics  # noqa: E402
@@ -40,9 +40,17 @@ import rtc_jscalendar as jsc  # noqa: E402
 import rtc_jscalendar_store as store  # noqa: E402
 
 # 与 ``rtc_migrate`` 保持一致的相对路径；不在模块级 import migrate，避免
-# migrate → calindex → ics → core → event_cmd → sync 的环。
+# migrate → ics → core → event_cmd → sync 的环（日历索引已并入 rtc_migrate，
+# 同样只允许函数内懒加载）。
 ROUTINE_REL = Path("rules") / "routines.json"
 STATE_REL = Path("state") / "alarms.json"
+
+
+def _calindex() -> ModuleType:
+    """日历索引入口（已并入 rtc_migrate）：函数内懒加载，避免模块级 import 环。"""
+    import rtc_migrate as calindex  # noqa: PLC0415
+
+    return calindex
 
 
 def _read_json(path: Path) -> dict[str, Any] | None:
@@ -196,14 +204,14 @@ def sync_envelope_to_ics(workspace: Path, envelope: dict[str, Any]) -> int:
     """
     if store.is_migrated(workspace):
         catalog = store.load_catalog(workspace)
-        calindex.rebuild(workspace)
+        _calindex().rebuild(workspace)
         return len(catalog)
     existing, snapshot = ics.load_all_events_with_snapshot(workspace)
     by_uid = {str(e["uid"]): e for e in existing}
     merged = [_shadow_to_ics(ev, by_uid.get(str(ev["uid"]))) for ev in events.all_events(envelope)]
     written = ics.write_events(workspace, merged, expected_snapshot=snapshot)
     _remove_stale_year_files(workspace, written)
-    calindex.rebuild(workspace)
+    _calindex().rebuild(workspace)
     return len(merged)
 
 
@@ -295,7 +303,7 @@ def _sync_routine_to_jsc(workspace: Path, routine: dict[str, Any], ref_day: date
         if digest is None or core.file_digest(path) != digest:
             raise core.Conflict(f"{path.name} 在读取之后被改动过")
         store.save_store(workspace, envelope)
-    return calindex.rebuild(workspace)
+    return int(_calindex().rebuild(workspace))
 
 
 def _project_routine(
@@ -365,7 +373,7 @@ def rebuild_ics_from_shadow(workspace: Path) -> int:
     merged = [_shadow_to_ics(ev, by_uid.get(str(ev["uid"]))) for ev in events.all_events(envelope)]
     written = ics.write_events(workspace, merged, expected_snapshot=snapshot)
     _remove_stale_year_files(workspace, written)
-    calindex.rebuild(workspace)
+    _calindex().rebuild(workspace)
     return len(merged)
 
 
@@ -386,8 +394,8 @@ def sync_routine_windows_to_ics(workspace: Path, *, as_of: date | None = None) -
     merged, snapshot = _project_routine(workspace, routine, ref_day)
     written = ics.write_events(workspace, merged, expected_snapshot=snapshot)
     _remove_stale_year_files(workspace, written)
-    calindex.rebuild(workspace)
-    # 函数内懒加载 migrate：模块级 import 会走 migrate → calindex → ics → core →
+    _calindex().rebuild(workspace)
+    # 函数内懒加载 migrate：模块级 import 会走 migrate → ics → core →
     # event_cmd → sync 的环。
     import rtc_migrate as migrate  # noqa: PLC0415
 

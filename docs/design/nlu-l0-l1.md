@@ -9,7 +9,7 @@
 - 解析器在 `code/rtc_nlu.py`，只被交互入口 `code/rtc_once.py` 与事件写命令层
   `code/rtc_event_cmd.py`（`create --when`）import；事件命令层用函数内惰性 import，
   模块加载期不拉解析器。
-- `rtc_core`、`rtc_plan`、`rtc_due` 及判定链路模块**不得**依赖解析器；该约束有
+- `rtc_core`、`rtc_plan`、`rtc_wake`（due 入口）及判定链路模块**不得**依赖解析器；该约束有
   双重机器判据（见 `code/tests/test_nlu.py`）：
   - 静态 AST 扫描：除 `rtc_once.py` / `rtc_event_cmd.py` 外，任何 `code/*.py` 都不允许 import `rtc_nlu`；
   - 运行时子进程：全新解释器加载核心判定链，`sys.modules` 里不得出现 `rtc_nlu`。

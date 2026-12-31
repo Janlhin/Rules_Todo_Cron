@@ -1658,7 +1658,7 @@ def _run_install(args: argparse.Namespace, journal: _InstallJournal) -> int:
     )
     cmd_due = (
         f'hermes cron create "*/5 * * * *" --name rtc-due --no-agent '
-        f"--script rtc_due.py --deliver <target> --failure-deliver <target> "
+        f"--script rtc_wake.py --deliver <target> --failure-deliver <target> "
         f"--catch-up off --timezone {tz_name}"
     )
     cmd_report = (

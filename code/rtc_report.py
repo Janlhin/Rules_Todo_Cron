@@ -16,7 +16,7 @@
 用法（宿主 cron 的 --script 直接调用，不带参数）：
     python rtc_report.py --workspace <dir> [--date YYYY-MM-DD]
 
-调试/回放时可用环境变量 RTC_NOW 覆盖「现在」（与 rtc_plan.py / rtc_due.py 同口径，
+调试/回放时可用环境变量 RTC_NOW 覆盖「现在」（与 rtc_plan.py / rtc_wake.py 的 due 入口同口径，
 仅本地手工测试用）；`--date` 显式给出时优先于 RTC_NOW。
 """
 

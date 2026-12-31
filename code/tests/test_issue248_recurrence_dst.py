@@ -35,7 +35,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "code"))
 
 import rtc_jscalendar as jsc  # noqa: E402
-import rtc_jscalendar_migrate as migrate  # noqa: E402
+import rtc_migrate as migrate  # noqa: E402
 import rtc_occurrence as occurrence  # noqa: E402
 import rtc_rrule as rrule  # noqa: E402
 
@@ -225,7 +225,7 @@ class TestRecurringL2NY(Issue248Case):
             )[0],
             0,
         )
-        migrate.apply_migration(self.ws, dry_run=False)
+        migrate.jsc_apply_migration(self.ws, dry_run=False)
         self.assert_fires(
             "2027-01-04", "2027-01-04T09:00:00-05:00", "周会", "2027-01-04T06:00:00-05:00", weekly
         )
@@ -245,7 +245,7 @@ class TestRecurringL2NY(Issue248Case):
             encoding="utf-8",
             newline="\r\n",
         )
-        migrate.apply_migration(self.ws, dry_run=False)
+        migrate.jsc_apply_migration(self.ws, dry_run=False)
         for year in (2028, 2032, 2036, 2040):
             with self.subTest(year=year):
                 wins = [

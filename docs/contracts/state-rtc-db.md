@@ -35,7 +35,7 @@
 - `rtc_tasks`：读写分别走 `tasks_read_connection` / `tasks_write_connection`，提交关闭后 `mirror_tasks`；`state/export/tasks.md` 仍是只读导出视图（#384）。纯待办只进 `tasks` 表，不写 ICS。
 - `rtc_history` / `rtc_metrics`：按统一表名或旧表名读取，写后镜像回 `history.db` / `metrics.db`；`metrics_dump` 只导出 metrics 两表。
 - `rtc_jscalendar_store`：`events` 表是 JSCalendar 对象真相，写后镜像回 `jscalendar.json`；ICS 导出仍由 `export` 按需生成，是出口不是内部真相。
-- `rtc_calindex`：读写走 `calendar_*_connection`，重建后镜像回 `calendar-index.db`；删除索引后可从 JSC 账本重建。
+- `rtc_migrate` 的日历索引部分（原 `rtc_calindex`，已并入）：读写走 `calendar_*_connection`，重建后镜像回 `calendar-index.db`；删除索引后可从 JSC 账本重建。
 - `rtc_audit` / `rtc_timeread`：保留原有 sidecar + OS 锁与只追加语义，临界区内写入统一库并同步兼容镜像；仅当前工作区的 `state/audit.jsonl` / `state/time-read.jsonl` 路由到统一库，任意临时文件仍直读。
 - `rtc_archive`：`SQLITE_ARCHIVE` 纳入 `state/rtc.db`，与旧 SQLite 库一样经 SQLite backup API 取一致性快照后进入 zip / Git / 远端同步；`BACKUP_FILES` 同时保留旧兼容镜像。
 - `rtc_migrate`：迁移状态读取统一走 `read_alarm_state`。

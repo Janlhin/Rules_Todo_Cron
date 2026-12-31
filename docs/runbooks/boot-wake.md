@@ -44,9 +44,9 @@
 宿主当前**不安装**本文上面那种开机/登录钩子（#159 已取消）：不注册 `schtasks`、
 不加启动项/注册表、不新增常驻进程或 Hermes cron、不改用户其他应用配置。唤醒
 完全搭在已有的每 5 分钟 `rtc-due`（Hermes cron `no_agent` 任务，运行
-`code/rtc_due.py`）上：
+`code/rtc_wake.py`，原 rtc_due.py 的 due 入口已并入）上：
 
-1. `rtc_due.py` 在调用 `rtc.py due` 前后只读统计 `history.db` 的 `recovery` 事件数；
+1. `rtc_wake.py`（due 入口）在调用 `rtc.py due` 前后只读统计 `history.db` 的 `recovery` 事件数；
 2. 只有本次 due **新产生** `recovery` 事件（真正停摆恢复 tick）才进 `rtc_due_wake.maybe_wake()`；
 3. 先拿 `state/.due-wake.lock`（持久 sidecar + 操作系统字节锁，不按 mtime 判陈旧、不删除锁文件；其他进程持锁时记 `skipped_locked` 跳过本次唤醒，进程退出由内核释放锁），再隐藏执行只读 `rtc_wake.py`；
    素材为空（健康工作区 / 同一停摆已处理 / 时钟故障）立刻退出，**绝不启模型**；
@@ -97,10 +97,10 @@
 
 真实宿主 `hermes cron jobs.json` 里 `rtc-due` 的 `deliver` 与 `failure_deliver` 都是
 `weixin`：直接让 `rtc.py due` 退 3，Hermes 会把失败通知推到微信（2026-12-20 20:10:45
-真实事故即如此）。因此静默处理放在 RTC 自己的 `rtc_due.py` 入口，而不是改 Hermes
+真实事故即如此）。因此静默处理放在 RTC 自己的 `rtc_wake.py`（due 入口）里，而不是改 Hermes
 任务设置：
 
-- `rtc_due.py` 捕获 `rtc.main(argv)` 的 stdout/stderr；仅在 `rc == 3` 且 stderr 含精确
+- `rtc_wake.py`（due 入口）捕获 `rtc.main(argv)` 的 stdout/stderr；仅在 `rc == 3` 且 stderr 含精确
   短语 `拒绝使用本机时间：外部 NTP 不可用` 时，**返回 0、不输出 stdout**（Hermes 记
   silent/ok，不触发 `failure_deliver`），把原 stderr 与一行本地诊断写回 stderr；
   `rtc_core` 已先落 `state/clock-failures.json` 证据（若缺失则兜底补记），不改账本/心跳，

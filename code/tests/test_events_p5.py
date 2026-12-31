@@ -36,8 +36,8 @@ import rtc_core as core  # noqa: E402
 import rtc_event_cmd as event_cmd  # noqa: E402
 import rtc_events as events  # noqa: E402
 import rtc_history as hist  # noqa: E402
-import rtc_jscalendar_migrate as jsc_migrate  # noqa: E402
 import rtc_jscalendar_store as jsc_store  # noqa: E402
+import rtc_migrate as jsc_migrate  # noqa: E402
 
 RTC = REPO / "code" / "rtc.py"
 REPORT = REPO / "code" / "rtc_report.py"
@@ -174,7 +174,7 @@ class TestEventCreate(_WorkspaceCase):
         self.write_routine()
         rc, _, err, _ = self.create_event(title="迁移前事件")
         self.assertEqual(rc, 0, err)
-        jsc_migrate.apply_migration(self.ws, dry_run=False)
+        jsc_migrate.jsc_apply_migration(self.ws, dry_run=False)
         path = jsc_store.store_path(self.ws)
         path.write_text("{ not json", encoding="utf-8")
         before = path.read_bytes()
@@ -701,7 +701,6 @@ class TestHotPathGuard(unittest.TestCase):
         "rtc.py",
         "rtc_core.py",
         "rtc_plan.py",
-        "rtc_due.py",
         "rtc_due_wake.py",
         "rtc_once.py",
         "rtc_brief.py",

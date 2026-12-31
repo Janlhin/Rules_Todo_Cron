@@ -23,7 +23,7 @@
       "schedule": { "kind": "cron", "expr": "*/5 * * * *", "tz": "{{TIMEZONE}}" },
       "payload": {
         "kind": "command",
-        "argv": ["{{PYTHON}}", "{{SCRIPTS_DIR}}/rtc_due.py", "--workspace", "{{WORKSPACE}}"]
+        "argv": ["{{PYTHON}}", "{{SCRIPTS_DIR}}/rtc_wake.py", "--due", "--workspace", "{{WORKSPACE}}"]
       },
       "delivery": { "mode": "none" },
       "comment": "到点判定；必须每 5 分钟跑一次"

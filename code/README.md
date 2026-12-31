@@ -13,17 +13,16 @@
 | `rtc_history.py` | 执行历史适配层：真相在 `state/rtc.db` 的 history 四表（windows / daily / checklist / events），`state/history.db` 为兼容镜像；同步、事件、回填 | 仅标准库 |
 | `rtc_events.py` | L2 事件模型：旧窗口投影成一等公民 Event、双向别名表（影子账本；#116 旧 `.ics` 设计层，迁移后读写委派 JSCalendar 账本） | 仅标准库 |
 | `rtc_ics.py` | RFC 5545 iCalendar：旧当天状态只读导出；P2 双向层——`calendar/<YYYY>.ics` 序列化/解析、一年一文件、跨年交叉段；`load_all_events_with_snapshot` / `write_events(expected_snapshot=...)` 提供整年覆盖写的 CAS 保护（#125） | 仅标准库 |
-| `rtc_calindex.py` | L2 事件 SQL 只读索引：`state/calendar-index.db`，`rebuild` 从全部 `.ics` 重建，与直扫逐条对账 | 仅标准库 |
-| `rtc_migrate.py` | 离线迁移工具：旧窗口 → 事件影子账本；`--to-ics` 迁到旧层 `.ics` + 索引，并从 `.ics` 重建影子视图（dry-run/备份/幂等/rollback）。属 #116 旧设计层；#182 P4 事件定义迁移另走 `rtc_jscalendar_migrate.py` | 仅标准库 |
+| `rtc_migrate.py` | 离线迁移与日历索引（原 `rtc_calindex.py` / `rtc_jscalendar_migrate.py` 已并入）：旧窗口 → 事件影子账本；`--to-ics` 迁到旧层 `.ics` + 索引并从 `.ics` 重建影子视图；日历索引 `state/calendar-index.db`（`rebuild` 可全量重建、与直扫对账）；`--jsc` 走 #182 P4 旧目录 → JSCCalendar 账本迁移（dry-run/备份/幂等/rollback） | 仅标准库 |
 | `rtc_recovery.py` | 停摆恢复：陈旧心跳 + 账本滞后双证据识别、停摆期间错过的窗口归档、恢复提示文本 | 仅标准库 |
-| `rtc_wake.py` | 重启唤醒素材生成器（issue #104）：errors.md 待复盘 + 账本对账 + 未完成汇报，只读不调模型；同一停摆幂等一次 | 仅标准库 |
+| `rtc_wake.py` | due 触发入口（无参 cron 调用，原 `rtc_due.py` 并入）+ 重启唤醒素材生成器（issue #104）：errors.md 待复盘 + 账本对账 + 未完成汇报，只读不调模型；同一停摆幂等一次 | 仅标准库 |
 | `rtc_event_cmd.py` | L2 P5 事件级 CRUD：`create` / `edit` / `complete` / `cancel`（含当天 `--undo`）+ owner / deadline / reminderPolicy；`create --when` 接 NLU 短语（惰性 import `rtc_nlu`）；事件写命令层，不进 tick 热路径 | 仅标准库 |
 | `rtc_query.py` | L2 P6 只读查询：事件 + 旧窗口合并视图，日期/年份/区间与关键词/类型/归属筛选；`recurring` 交 `rtc_rrule` 按区间展开 occurrence 实例（带 `ocid`），`show` 按事件定义返回，`export --ics` 走 P2 序列化层；不写状态、不进 tick 热路径 | 仅标准库 |
 | `rtc_brief.py` | 行程简报（写回 `AGENTS.md`）与 `schedule` / `history` / `events` / `stats` / `status` 的展示 | 仅标准库 |
 | `rtc_rrule.py` | RFC 5545 RRULE 解析与 occurrence 展开引擎（纯确定性，不读写账本） | 仅标准库 |
 | `rtc_occurrence.py` | 事件账本 recurring 事件的当天实例化适配层：展开 occurrence、去重 `(uid, start)`，喂给既有 plan/due/ack 机器 | 仅标准库 |
 
-为什么 `rtc.py` 只有几十行：`import rtc` 拿到的是 `rtc_core` 这个模块对象（`sys.modules` 别名），所以 `rtc_due.py` / `rtc_plan.py` 调 `rtc.main()`、以及测试里替换 `rtc.atomic_write` 这类动作全部照旧有效。**不要**把它改回 `from rtc_core import *`——那样会变成两个命名空间，替换失效。
+为什么 `rtc.py` 只有几十行：`import rtc` 拿到的是 `rtc_core` 这个模块对象（`sys.modules` 别名），所以 `rtc_wake.py`（due 入口，原 rtc_due.py 并入）/ `rtc_plan.py` 调 `rtc.main()`、以及测试里替换 `rtc.atomic_write` 这类动作全部照旧有效。**不要**把它改回 `from rtc_core import *`——那样会变成两个命名空间，替换失效。
 
 ### .ics 整年覆盖写的 CAS（#125）
 

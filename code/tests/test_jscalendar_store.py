@@ -22,8 +22,8 @@ sys.path.insert(0, str(REPO / "code"))
 
 import rtc_events as ev  # noqa: E402
 import rtc_ics as ics  # noqa: E402
-import rtc_jscalendar_migrate as migrate  # noqa: E402
 import rtc_jscalendar_store as store  # noqa: E402
+import rtc_migrate as migrate  # noqa: E402
 
 UID = "550e8400-e29b-41d4-a716-446655440000@rtc-kit"
 
@@ -223,14 +223,14 @@ class MigrationCase(unittest.TestCase):
         return self.ws / "state" / "events.json"
 
     def test_dry_run_writes_nothing(self) -> None:
-        report = migrate.plan_migration(self.ws)
+        report = migrate.jsc_plan_migration(self.ws)
         self.assertTrue(report["dryRun"])
         self.assertEqual(report["legacyEvents"], 1)
         self.assertFalse(store.store_path(self.ws).exists())
         self.assertFalse(store.manifest_path(self.ws).exists())
 
     def test_apply_writes_ledger_and_archives_non_destructive(self) -> None:
-        report = migrate.apply_migration(self.ws, dry_run=False)
+        report = migrate.jsc_apply_migration(self.ws, dry_run=False)
         self.assertFalse(report["dryRun"])
         self.assertEqual(report["jscEvents"], 1)
         self.assertTrue(store.is_migrated(self.ws))
@@ -248,9 +248,9 @@ class MigrationCase(unittest.TestCase):
         self.assertTrue((self.ws / archived["state/events.json"]).exists())
 
     def test_idempotent_rerun_no_duplicate_archive(self) -> None:
-        first = migrate.apply_migration(self.ws, dry_run=False)
+        first = migrate.jsc_apply_migration(self.ws, dry_run=False)
         first_entries = {(e["source"], e["archived"]) for e in first["archived"]}
-        second = migrate.apply_migration(self.ws, dry_run=False)
+        second = migrate.jsc_apply_migration(self.ws, dry_run=False)
         second_entries = {(e["source"], e["archived"]) for e in second["archived"]}
         self.assertEqual(first_entries, second_entries, "归档条目不得重复")
 
@@ -259,7 +259,7 @@ class MigrationCase(unittest.TestCase):
         self.assertEqual(catalog[0]["uid"], UID)
 
     def test_rerun_preserves_post_migration_edits_and_new_events(self) -> None:
-        migrate.apply_migration(self.ws, dry_run=False)
+        migrate.jsc_apply_migration(self.ws, dry_run=False)
 
         env = store.load_store(self.ws)
         edited = store.get_event(env, UID)
@@ -272,15 +272,15 @@ class MigrationCase(unittest.TestCase):
         )
         store.save_store(self.ws, env)
 
-        self.assertEqual(migrate.plan_migration(self.ws)["legacyEvents"], 2)
-        migrate.apply_migration(self.ws, dry_run=False)
+        self.assertEqual(migrate.jsc_plan_migration(self.ws)["legacyEvents"], 2)
+        migrate.jsc_apply_migration(self.ws, dry_run=False)
         catalog = {e["uid"]: e for e in store.load_catalog(self.ws)}
         self.assertEqual(set(catalog), {UID, new_uid})
         self.assertEqual(catalog[UID]["title"], "迁移后新标题")
         self.assertEqual(catalog[new_uid]["title"], "迁移后新增")
 
     def test_after_migration_legacy_file_is_not_read(self) -> None:
-        migrate.apply_migration(self.ws, dry_run=False)
+        migrate.jsc_apply_migration(self.ws, dry_run=False)
         # 旧影子账本被改成另一条事件；迁移后的读取不得再反映它。
         self._legacy_events_path().write_text(
             json.dumps({"version": 1, "events": [_legacy_event(uid="other@rtc-kit")], "aliases": {}}),
@@ -290,7 +290,7 @@ class MigrationCase(unittest.TestCase):
         self.assertEqual([e["uid"] for e in catalog], [UID])
 
     def test_write_path_lands_in_store_legacy_not_rewritten(self) -> None:
-        migrate.apply_migration(self.ws, dry_run=False)
+        migrate.jsc_apply_migration(self.ws, dry_run=False)
         envelope = ev.load_events(self.ws)
         for event in ev.all_events(envelope):
             event["summary"] = "改后标题"
