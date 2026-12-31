@@ -41,6 +41,7 @@ import contextlib
 
 import rtc_core as core  # noqa: E402
 import rtc_history as hist  # noqa: E402
+import rtc_logcontract as logcontract  # noqa: E402
 
 WAKE_TIMEOUT_SEC = 45
 HERMES_TIMEOUT_SEC = 120
@@ -110,7 +111,7 @@ def _read_logs(workspace: Path) -> list[dict[str, Any]]:
         return []
     out: list[dict[str, Any]] = []
     try:
-        for line in path.read_text(encoding="utf-8").splitlines():
+        for line in logcontract.split_lines(path.read_text(encoding="utf-8")):
             try:
                 item = json.loads(line)
             except ValueError:

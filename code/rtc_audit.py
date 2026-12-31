@@ -198,7 +198,7 @@ def _append_line(payload: dict[str, Any]) -> None:
         finally:
             os.close(fd)
         # 同一把锁内同步落 rtc.db：轮转分片与统一库都保留完整事件流（#367）。
-        # rtc_db 无项目内依赖，不会引入循环导入；失败由 record() 统一兜底不阻断主操作。
+        # rtc_db 只依赖 rtc_logcontract（无环），不会引入循环导入；失败由 record() 统一兜底不阻断主操作。
         state_db.append_audit_event(core.WORKSPACE, payload)
 
 
@@ -268,8 +268,8 @@ def _read_lines(p: Path) -> list[str]:
         # 坏 gzip / 截断分片不拖垮整条回放流，留一行诊断。
         print(f"audit: 分片 {p.name} 读取失败（{type(e).__name__}: {e}），已跳过", file=sys.stderr)
         return []
-    # 只按 \n 分行：splitlines() 会切开合法 JSON 字符串里的 U+2028/U+2029。
-    return [line[:-1] if line.endswith("\r") else line for line in text.split("\n")]
+    # 只按 \n 分行：splitlines() 会切开合法 JSON 字符串里的 U+2028/U+2029（#381）。
+    return logcontract.split_lines(text)
 
 
 def read_events(path: Path | None = None) -> list[dict[str, Any]]:
