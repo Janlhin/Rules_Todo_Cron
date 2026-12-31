@@ -226,9 +226,11 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} status
 演练全程在隔离临时工作区，安装器脚本 / 技能 / 备份目标都指向临时目录，真实作息工作区零触碰。
 
 **运行环境**：Windows（`{{HOSTNAME}}`），仓库 `.venv` Python 3.13.15；演练根目录
-`%TEMP%\rtc-restore-drill-20261127`，跑完可整目录删除。原始 stdout / stderr 逐字留存于附录
-[`docs/archive/restore-evidence-2026-11-27/`](../archive/restore-evidence-2026-11-27/MANIFEST.txt)（每条命令一个
-`*.stdout.txt` / `*.stderr.txt`，`.meta.txt` 记退出码与耗时）；本节只贴关键原文。
+`%TEMP%\rtc-restore-drill-20261127`，跑完可整目录删除。原始 stdout / stderr 逐字留痕于 git
+历史（`docs/restore-evidence/2026-11-27/`，每条命令一个 `*.stdout.txt` / `*.stderr.txt`，
+`.meta.txt` 记退出码与耗时；该目录已于 docs 重组中移出工作树，取回方式：
+`git log --all --oneline -- docs/restore-evidence` 找到删除前提交后
+`git show <提交>:docs/restore-evidence/2026-11-27/<文件名>`）；本节只贴关键原文。
 
 **记号**：`<WS>` 临时工作区，`<TARGET>` 临时备份目录，`<RESTORE>` 临时解压目录，
 `<CODE_DIR>` 仓库 `code/`，`<ROOT>` 演练根目录。

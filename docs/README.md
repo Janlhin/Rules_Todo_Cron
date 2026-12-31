@@ -60,9 +60,7 @@
 | [attribution.md](meta/attribution.md) | 来源与许可边界：与上游项目的关系、许可结论 |
 | [l2-acceptance.md](meta/l2-acceptance.md) | L2 集成验收记录（P7）：七段 PR 叠栈验收矩阵、审计项定性与编号对照 |
 
-## archive/（一次性记录）
-
-| 文档 | 用途 |
-|---|---|
-| [verification-2026-11-16.md](archive/verification-2026-11-16.md) | 文档命令实测记录（2026-11-16）：文档中命令面的实测留痕 |
-| [restore-evidence-2026-11-27/](archive/restore-evidence-2026-11-27/README.md) | 2026-11-27 恢复演练证据存档：原始命令输出已从工作树移除（见该目录 README 的取回方式），保留 MANIFEST.txt（完整清单与结论）与可复现脚本 drill-driver.ps1、probe_zip.py |
+> 一次性记录（文档命令实测 `verification-2026-11-16.md`、恢复演练证据
+> `restore-evidence-2026-11-27/`）不保留工作树副本，需要时从 git 历史取回：
+> `git log --all --oneline -- docs/restore-evidence docs/verification-2026-11-16.md`
+> 找到删除前提交后 `git show <提交>:<路径>`。
