@@ -2431,7 +2431,7 @@ def escalation_notices(
     """持续未处理的异常 → 告警升级行（只读，status / brief 每轮持续提醒）。
 
     覆盖：今日已响未确认（``missed``）超过 30 分钟；今日整窗漏响（``never_fired``，
-    旧账本 ``missed`` + ``fires==0`` 同义兼容）超过 30 分钟；今日投递失败超过 30 分钟；
+    旧账本 ``missed`` 且 ``fireCount == 0`` 同义兼容）超过 30 分钟；今日投递失败超过 30 分钟；
     心跳停摆超过 ``HEARTBEAT_STALE_MIN``。异常消失后下一次输出自动恢复静默。
 
     措辞口径（issue #384 #6）：``missed`` = 响过了但没人确认（「已响未确认」）；
