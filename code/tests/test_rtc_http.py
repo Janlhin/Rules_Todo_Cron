@@ -399,7 +399,8 @@ class ContractTest(RtcHttpCase):
         self.assertEqual(rtc_http._normalize_params("create", {"planId": "p1", "title": "x"}), {"title": "x"})
         self.assertEqual(rtc_http._normalize_params("ack", {"note": "已处理"}), {"text": "已处理"})
         # 规范参数优先于别名
-        self.assertEqual(rtc_http._normalize_params("ack", {"windowId": "w1", "window": "w2"})["window"], "w2")
+        normalized = rtc_http._normalize_params("ack", {"windowId": "w1", "window": "w2"})
+        self.assertEqual(normalized["window"], "w2")
 
 
 if __name__ == "__main__":

@@ -578,7 +578,7 @@ def _exec_one(
     # plan 的预览模式走只读 simulate，避免为了「预览」去写账本。
     preview = command == "plan" and (params.get("dry_run") is True or params.get("preview") is True)
     if preview:
-        sim_params = {k: params[k] for k in ("for_date", "now") if k in params}
+        sim_params: dict[str, Any] = {k: params[k] for k in ("for_date", "now") if k in params}
         if "for_date" in sim_params:
             sim_params["date"] = sim_params.pop("for_date")
         rc, stdout, stderr = _core_call(ws, ["simulate", *_build_argv(COMMANDS["simulate"], sim_params)])
