@@ -27,7 +27,7 @@ sys.path.insert(0, str(CODE))
 import rtc_http  # noqa: E402
 
 GATEWAY_COMMANDS = (
-    "status", "schedule", "history", "due", "plan", "overview",
+    "status", "schedule", "history", "due", "plan",  # overview 由网关映射到 status
     "create", "add-window", "edit", "ack", "postpone", "cancel",
 )
 REQUIRED_SUCCESS_KEYS = ("contractVersion", "tzdbVersion", "code", "params", "rev", "seq")
@@ -186,7 +186,7 @@ class ContractTest(RtcHttpCase):
             self.assertIn(cmd, rtc_http.COMMAND_CODES, f"缺少事件码 {cmd}")
         # 与 gateway/i18n.py 目录键对齐，保证网关能渲染结构化事件而非兜底文案。
         expected = {
-            "status": "STATUS", "overview": "OVERVIEW", "create": "CREATED",
+            "status": "STATUS", "create": "CREATED",
             "add-window": "WINDOW_ADDED", "ack": "ACKED", "postpone": "POSTPONED",
             "cancel": "CANCELLED",
         }

@@ -234,7 +234,6 @@ COMMANDS: dict[str, CommandSpec] = {
         },
         write=True,
     ),
-    "overview": CommandSpec("overview", {"date": _p("", "positional")}, json=True),
     "checkup": CommandSpec("checkup", {"now": _p("--now"), "json": _p("--json", "bool")}, json=True),
     "now": CommandSpec(
         "now", {"now": _p("--now"), "caller": _p("--caller"), "json": _p("--json", "bool")}, json=True
@@ -357,7 +356,7 @@ _COMMAND_PARAM_ALIASES: dict[str, dict[str, str]] = {
 }
 # 网关自身的 planId 不是核的 --uid（核要求 UUIDv4@rtc-kit）；这类网关侧
 # 元数据不转发给核，也不参与判定。
-_GATEWAY_METADATA_KEYS = frozenset({"plan_id"})
+_GATEWAY_METADATA_KEYS = frozenset({"plan_id", "idempotency_key", "contract_version", "workspace", "command"})
 
 # 审计事件里不回传的字段：reason 可能是用户标题/窗口名或自然语言说明，
 # 缝 B 只回传结构化事件字段，避免任何成品句子漏过缝。
@@ -410,7 +409,7 @@ def _normalize_params(command: str, params: Mapping[str, Any]) -> dict[str, Any]
     canonical = {k for k in source if k in spec.params}
     out: dict[str, Any] = {}
     for key, value in source.items():
-        if key in _GATEWAY_METADATA_KEYS and command in ("create", "edit"):
+        if key in _GATEWAY_METADATA_KEYS:
             continue
         if key in spec.params:
             out.setdefault(key, value)
@@ -570,11 +569,48 @@ def _response(
     }
 
 
+
+def _ensure_workspace(ws: Path) -> None:
+    """新工作区首次经缝 B 访问时建最小合法骨架，不覆盖用户已有文件。
+
+    RTC 核的 status/plan 等命令要求 rules/routines.json 存在；网关不应了解
+    RTC 内部文件布局，因此由缝 B 适配层负责初始化空时刻表（无告警窗口）。
+    """
+    routine = ws / "rules" / "routines.json"
+    if routine.exists():
+        return
+    routine.parent.mkdir(parents=True, exist_ok=True)
+    skeleton = {
+        "version": 1,
+        "timezone": "Asia/Shanghai",
+        "tzOffset": "+08:00",
+        "timezoneSource": "default",
+        "dateTypes": {"workday": [1, 2, 3, 4, 5], "weekend": [0, 6], "holidayOverrides": []},
+        "alarmWindows": [],
+        "rollcalls": [],
+        "phases": [
+            {"name": "active", "start": "08:00", "end": "23:00", "proactiveAllowed": True},
+            {"name": "quiet", "start": "23:00", "end": "08:00", "proactiveAllowed": False},
+        ],
+    }
+    payload = (json.dumps(skeleton, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    core.atomic_write_bytes(routine, payload)
+
 def _exec_one(
     ws: Path, command: str, params: Mapping[str, Any], idempotency_key: str | None
 ) -> dict[str, Any]:
     """执行单个核心命令并返回结构化响应。"""
+    _ensure_workspace(ws)
     params = _normalize_params(command, params)
+    # 只有截止日（YYYY-MM-DD）而无具体时刻时，由 RTC 侧按当天 09:00–09:04
+    # 本地时刻补全结构化区间；网关不自行算时间，时间语义仍归核。
+    if command == "create" and "deadline" in params and not any(
+        k in params for k in ("when", "start", "end")
+    ):
+        deadline = str(params["deadline"])
+        offset = getattr(core, "DEFAULT_OFFSET", "+08:00")
+        params["start"] = f"{deadline}T09:00:00{offset}"
+        params["end"] = f"{deadline}T09:04:00{offset}"
     # plan 的预览模式走只读 simulate，避免为了「预览」去写账本。
     preview = command == "plan" and (params.get("dry_run") is True or params.get("preview") is True)
     if preview:
@@ -641,6 +677,15 @@ def _exec_one(
     events = _structured_events(_audit_snapshot(ws)[len(before) :])
     rev, seq = _rev_seq(ws)
     out_params: dict[str, Any] = {"events": events}
+    for ev in events:
+        new = ev.get("new")
+        if isinstance(new, dict):
+            event_raw = new.get("event")
+            event = event_raw if isinstance(event_raw, dict) else new
+            title = event.get("title") or event.get("label")
+            if isinstance(title, str) and title:
+                out_params["title"] = title
+                break
 
     if spec.json:
         data = _parse_json_stdout(stdout)
