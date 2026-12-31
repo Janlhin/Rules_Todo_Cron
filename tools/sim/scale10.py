@@ -8,8 +8,8 @@
      - history.db：把 2026-12-22..2031-02 的 daily/events/checklist 行日期 +5 年克隆进未来；
      - tasks.db：把 id/due_date/时间戳里的日期 +5 年克隆成新行（行数≈第 10 年预期）；
      - audit.jsonl：追加一份自身副本（体积≈10 年线性外推）。
-  2) 实测：原版全量 metrics_sync（O(N²) 的真正代价）、带增量旁路跑 7 个模拟日、十年期查询与收尾校验，
-     结果写 scale10/<world>/scale10.json。
+  2) 实测：真实 metrics_sync（PR #258 起引擎原生按快照指纹增量同步）、跑 7 个模拟日
+     （metrics_dump 每周节流）、十年期查询与收尾校验，结果写 scale10/<world>/scale10.json。
 
 用法:
   python scale10.py --world base-life --profile baseline --src-ws <5年级 ws 路径>
@@ -283,7 +283,7 @@ def main() -> int:
     result["full_metrics_sync"] = {"ms": round((time.perf_counter() - t0) * 1000, 1), "rows": nrows, "ok": ok}
     print("full metrics_sync:", result["full_metrics_sync"], flush=True)
 
-    # 2) 用增量旁路（首次会全扫一遍建 memo）跑 2036-12-15..2036-12-21 共 7 天
+    # 2) 用引擎原生增量 metrics_sync（PR #258 起按快照指纹；harness 仅计时并每周节流 metrics_dump）跑 2036-12-15..2036-12-21 共 7 天
     days_out = []
     for d in DAYS7:
         w.cur_day = d

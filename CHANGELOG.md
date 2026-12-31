@@ -8,6 +8,7 @@
 
 ### Added
 
+- 2026-12-31：只读导出缓存边界回归与长期模拟扩展（#388/#269）：`rtc_tasks.py` `_write_export_view` 失败时恢复 `state/export/tasks.md` 只读位并补 6 例边界回归（`test_tasks_db.py`）；新增 `test_sim_horizon.py`，`tools/sim/rtc10y.py` 长期模拟支持 `--years` 10/30/50/100 年与动态里程碑抽样（`--milestone-limit`，new-year / leap-day / DST gap / DST fall-back），`--no-fast-metrics` help 与 `scale10.py` 注释按 `metrics_sync` 原生增量现状改写（旁路已删，统一走 `metrics_sync` + 每周 dump 节流）。
 - 2026-12-31：新增缝 B 版本化 HTTP/JSON 适配层 `code/rtc_http.py`（仅标准库 `http.server`）：`POST /rpc` 命令表覆盖网关受控工具面常用命令（只读 status/schedule/history/due/plan 与写路径 create/add-window/edit/ack/postpone/cancel/complete/check 等），结构化响应（`contractVersion` / `code` / `rev` / `seq` / `params`）、审计账本派生结构化事件、`rev` 乐观锁与幂等键持久化去重、写路径禁伪造时刻、workspace 越界与路径穿越拒绝、异常脱敏；`AGENTS.md` 与 `scripts/verify.ps1` 的 vulture 豁免名单同步扩至 7 个（`D-010` 留演进注）；新增测试 25 例（#387）。
 - 2026-12-29：方案 E（#296/#297）一次性提醒准点投递：新增宿主无关薄适配层 `code/rtc_oneshot_host.py`，`rtc_once.py` 登记成功后按显式开关（`RTC_ONESHOT=1` 或 `rules/host.json` 的 `oneshot.enabled: true`，默认关闭）只读查重并创建宿主原生 one-shot 定点任务；主 `*/5` cron 与常驻进程均不变，宿主失败一律 fail-open 并给准确 H 口径文案（见 `docs/host-oneshot.md`）。
 - 2026-12-21：三条只追加流（`state/audit.jsonl` / `state/time-read.jsonl` / `state/delivery.log`）统一 v1 信封：`schemaVersion` / `id` / RFC 3339/9557 时间戳 / OTel 风格 `severityText`·`severityNumber` / `body` / `component` / `attributes`；新增 `contract/log.schema.json` 与 `docs/logging-contract.md`；`rtc.py logs verify` 结构校验入口；读取侧兼容旧格式与坏行 / 半行，旧行不重写不删除（#203）。
