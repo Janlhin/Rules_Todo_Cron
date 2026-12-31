@@ -8,8 +8,9 @@
 
 边界（P5，不越界到其它 phase）：
 
-- 落事件账本：已迁移工作区真相是 ``state/jscalendar.json``（JSCalendar 对象，
-  #182 P4），未迁移回退 ``state/events.json`` 影子视图；写后刷新派生日历索引。
+- 落事件账本：已迁移工作区的事件定义真相是 JSCalendar 对象账本（#182 P4；现统一收
+  ``state/rtc.db``，``state/jscalendar.json`` 为兼容镜像），未迁移回退 ``state/events.json``
+  影子视图；写后刷新派生日历索引。
   ``calendar/*.ics`` 只是按需再生成的导出出口，运行时不双写。occurrence 展开
   仍归 P3。NLU 短语经 ``--when`` 交 ``rtc_nlu`` 确定性解析（零模型、零第三方），
   解析器模块按函数内惰性 import 加载，不进 tick 链路依赖图。

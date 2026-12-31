@@ -395,7 +395,8 @@ def cmd_history(args: argparse.Namespace) -> int:
 def _cmd_history(args: argparse.Namespace) -> int:
     """查某天（或某月）每个提醒的实际结果。
 
-    先读 `state/history.db`（唯一真相源）；库里没有这一天时才退回旧快照——
+    先读 `state/rtc.db` 的 history 表（真相；`state/history.db` 为兼容镜像，由
+    `rtc_db` 适配层随写刷新）；库里没有这一天时才退回旧快照——
     删掉整个 `state/schedule/` 目录，只要库在，历史照样查得到。
     """
     kind_err = _validate_kind(getattr(args, "kind", None))

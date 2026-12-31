@@ -255,7 +255,7 @@
 ## D-017 L2 P1 事件模型先落派生影子账本，旧 JSON 真相源不动
 
 - **日期**：2026-11-28
-- **决策**：L2 行程本第一段（P1）先建 Event 一等公民契约与离线投影，影子账本 `state/events.json` 由旧 `routines.json` / `alarms.json` 投影生成；旧 schema 与旧命令面原样保留，P2 起 `.ics` 才成为源真相，本 JSON 转只读缓存。
+- **决策**：L2 行程本第一段（P1）先建 Event 一等公民契约与离线投影，影子账本 `state/events.json` 由旧 `routines.json` / `alarms.json` 投影生成；旧 schema 与旧命令面原样保留，P2 起 `.ics` 才成为源真相，本 JSON 转只读缓存。（演进注：本条为 P1 时点口径，后续被 #182 P4 与 2026-12-21 并库取代——事件定义真相现为 JSCalendar 对象、统一收 `state/rtc.db`，见 `docs/state-rtc-db.md`。）
 - **背景**：L2 要把一次性 / 周期 / 倒计时 / DDL 统一成带稳定 `uid`、`kind`、RRULE、`owner`、`deadline`、`status` 的事件一等公民。但旧 `routine` / `alarm-state` schema 被 373 条回归（2026-11-28 快照，`bfb90d7b` 树上实测；该日合入投影用例后为 410）与旧命令逐字节口径钉死，直接改旧 schema 会把行为改动与模型迁移混在一起。
 - **被采纳**：① 新 `contract/event.schema.json` 与旧两份 schema 并存，旧 schema 一字不动；② `rtc_events.py` 纯标准库做影子账本读写、旧窗口 → Event 投影、旧 id ↔ uid 双向别名；`rtc_migrate.py` 是离线迁移骨架，默认 dry-run、写前自动备份、幂等跳过、`--rollback` 可恢复；③ 默认口径：`owner` 默认 `self`、替别人记 `other:<name>`；`uid` = UUIDv4 + `@rtc-kit`，旧 id / ocid 进 `aliases`；`rrule` 直接存 RFC 5545 标准字符串，不造自研 DSL；④ 事件栈不进 `plan` / `due` / `ack` tick 热路径，静态断言测试守住。
 - **被否决**：① 直接改旧 `alarm-state` / `routine` schema 承载事件字段——旧命令面与既有测试会被波及，违背「一条不改全绿」；② P1 就写 `.ics` 真相源——日历序列化是 P2 的事，提前做会把两套真相源缝在一起；③ 事件模块被 `due` / `plan` 直接 import——tick 路径变重，违反确定性与零第三方依赖边界。
@@ -283,7 +283,7 @@
 ## D-020 L2 事件台账以 `.ics` 为源真相，SQLite 仅作可重建只读索引（P2）
 
 - **日期**：2026-11-28
-- **决策**：L2 行程本的事件台账以 RFC 5545 `calendar/<YYYY>.ics` 为唯一真相；`state/calendar-index.db` 只是可删可重建的只读查询索引；旧 `routines.json` / `alarms.json` 迁移后留在原地作只读历史。
+- **决策**：L2 行程本的事件台账以 RFC 5545 `calendar/<YYYY>.ics` 为唯一真相；`state/calendar-index.db` 只是可删可重建的只读查询索引；旧 `routines.json` / `alarms.json` 迁移后留在原地作只读历史。（演进注：本条为 P2 时点口径，后被 #182 P4 推翻——ICS 降为导出/交换出口，事件定义真相为 JSCalendar 对象并统一收 `state/rtc.db`。）
 - **背景**：NFR-2.5 跨代可读（30–40 年）是决定性约束——30 年后软件可能全死，数据必须仍是开放标准纯文本。SQLite 与私有 JSON 库不可人类直读、会被 schema 演进绑架，不能作真相。P1 的 `state/events.json` 只是过渡期派生影子副本，P2 起 `.ics` 为准。
 - **被采纳**：① 一年一个 `.ics`，按 `DTSTART` 年份归文件；跨年事件在相邻年份文件各留一段 `X-RTC-CROSS-YEAR` 交叉引用；② 索引 `rebuild` 从零扫描全部 `.ics` 灌入，查询结果与直扫 `.ics` 逐条对账；③ 冲突以 `.ics` 为准，索引陈旧只告警剔除、不反写真相；④ 迁移默认 dry-run，`--apply` 前自动备份（含 manifest 哈希），重跑幂等（别名命中保留原 UID），`--rollback` 按 manifest 恢复；⑤ RRULE 直接存 RFC 5545 标准字符串；owner / deadline / reminderPolicy / aliases / rev 等 RTC 专有字段走 `X-RTC-*` 扩展，未知属性原样保留带回；⑥ `--to-ics --apply` 写完 `.ics`、重建索引后，从 `.ics` 逐条重建 `state/events.json` 派生影子视图（幂等、只背契约字段、随备份回滚），让过渡期旧读路径（P3 适配器）读到的核心字段与真相一致。
 - **被否决**：① SQLite 作事件真相——跨代不可读，NFR-2.5 直接否决；② 单一大 `.ics` 文件——多年后单文件过大、折行与合并冲突难处理，按年份拆分；③ 索引不一致时自动重建并覆盖——历史教训（三套修复器互相重建清空数据，见 `docs/architecture.md` §5 规则 3），读取路径只告警不修复；④ 迁移后不重建影子视图、仅在读路径加「`.ics` 比 `events.json` 新」的告警守卫——双写期适配器仍会读到陈旧数据，告警只暴露问题不消除问题，故否，选上面的方案 ⑥。
@@ -353,7 +353,7 @@
 ## D-027 锁协议已收敛为持久 sidecar + 操作系统持锁，T-012 以双进程实机验收收口
 
 - **日期**：2026-12-29
-- **决策**：确认外部审计发现 ① 的锁实现（`25e507b`，随 `631f2dc` 修两平台锁成员取值）已合入 main 并成为唯一写协议；旧「按 mtime 判陈旧、接管锁」的 `_LOCK_STALE_S` / `_try_acquire_lock` 全仓零命中，两套协议不存在重叠期，无需再停旧写手或改生产代码。T-012 以实机证据 + 回归用例收口为 done。
+- **决策**：确认外部审计发现 ① 的锁实现（`25e507b`，随 `631f2dc` 修两平台锁成员取值）已合入 main 并成为唯一写协议；旧「按 mtime 判陈旧、接管锁」的 `_LOCK_STALE_S` / `_try_acquire_lock` 在 `rtc_core` 内零命中（`rtc_due_wake.py:164` 另有同名 `_try_acquire_lock`，是复用核心层 sidecar 锁的唤醒互斥，不属于旧接管协议），两套协议不存在重叠期，无需再停旧写手或改生产代码。T-012 以实机证据 + 回归用例收口为 done。
 - **背景**：`docs/attribution.md` 记录迁移前提是「先停掉所有旧写入者，两套锁协议不能同时跑」；T-012 一直挂 todo 等待合并与实机验证。
 - **被采纳**：① 维持 `_exclusive_file_lock` 的持久 sidecar + `msvcrt.locking` / `fcntl.flock` 内核持锁，CAS（`expected_rev` / `expected_digest`）作为不遵守协议的写者兜底；② 在隔离临时工作区用真实 `plan` 生成 `state/alarms.json`，再起两个进程持同一 `rev` 基线并发调用 `atomic_write`，实测一成一败（退出 0 / 退出 2 `CONFLICT`）、终态仅一方的完整写入、sidecar 常驻；③ 将该场景固化为 `code/tests/test_rtc.py` 的 `TestLockOwnership.test_dual_process_concurrent_write_same_alarms_json`。
 - **被否决**：① 为 T-012 重构生产写协议——现有实现已满足判据，改动只会引入风险；② 让等待方静默重试覆盖——会掩盖并发冲突；③ 合并内核锁与 CAS 两条独立防线——按 AGENTS.md「校验冗余保留」，二者拦截的是不同层级的并发风险。

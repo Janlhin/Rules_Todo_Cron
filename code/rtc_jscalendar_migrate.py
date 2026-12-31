@@ -4,7 +4,9 @@
 迁移口径（``docs/time-model.md``）：
 
 - **对象是唯一真相**：把旧影子账本 ``state/events.json`` 与旧导出层 ``calendar/*.ics``
-  里的事件定义投影成 JSCalendar Event 对象，落进 ``state/jscalendar.json``；
+  里的事件定义投影成 JSCalendar Event 对象，落进 JSCalendar 对象账本（迁移时点为
+  ``state/jscalendar.json``；2026-12-21 并库后统一收 ``state/rtc.db``，
+  ``state/jscalendar.json`` 为兼容镜像，见 ``docs/state-rtc-db.md``）；
 - **旧文件归档不删**：归档到 ``state/legacy/``，保留相对目录布局，manifest 留哈希；
   迁移后运行时不再读、不再双写这些旧真相文件；
 - **执行态不进对象**：``state/alarms.json`` 当天窗口与 ack/missed 属运行账本 / 审计，

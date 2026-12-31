@@ -76,7 +76,7 @@ grep -rniE 'token|secret|password|api[_-]?key|C:\\Users|/home/' .
 
 ## 建议的贡献顺序
 
-0. **改 `code/` 或契约前先跑 `python code/tests/test_rtc.py`**，新增行为配一条用例
+0. **改 `code/` 或契约前先跑 `python -m unittest discover -s code/tests -p "test_*.py"`**（只想快验主链路时最小可跑 `python code/tests/test_rtc.py`），新增行为配一条用例
 1. 补 `contract/` 的校验与更多示例
 2. 补 `platform/` 下其他运行时的适配示例
 3. 改进 `rules/` 的措辞，让模型不容易误读
@@ -102,11 +102,11 @@ pwsh -NoLogo -NoProfile -File scripts/verify.ps1
 
 `scripts/install-hooks.ps1` 会把 `core.hooksPath` 指到 `.husky`，之后每次 `git commit` 自动跑 `-Fast`（不跑测试与覆盖率，保证提交不被拖慢）。
 
-**解释器要对**：`ruff` / `mypy` / `coverage` 不在标准库里。`verify.ps1` 优先用 `$env:PYTHON`，其次仓库内 `.venv`，最后才是 PATH 上的 `python`。看到 `No module named ruff` 说明选错了解释器，不是门禁本身坏了：
+**解释器要对**：`ruff` / `mypy` / `coverage` / `vulture` / `pylint` 不在标准库里，`verify.ps1` 的静态段五个都要用。`verify.ps1` 优先用 `$env:PYTHON`，其次仓库内 `.venv`，最后才是 PATH 上的 `python`。看到 `No module named ruff` 说明选错了解释器，不是门禁本身坏了；装依赖建议直接用带哈希锁文件（与 CI 同一来源）：
 
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install ruff mypy coverage jsonschema
+.\.venv\Scripts\python.exe -m pip install --require-hashes -r code\requirements-dev.lock
 ```
 
 ## 许可

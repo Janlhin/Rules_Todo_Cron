@@ -7,7 +7,7 @@
 
 `intents.json` 记下「用户已经表过态」这件事，供 `due` 核对：**意图在、账本没落地**
 → 这一窗本次不响，攒一条人工确认告警，不静默放过。它是旁路对账记录，不是真相源；
-真相仍是 `state/alarms.json`。
+运行账本真相统一收在 `state/rtc.db`（`state/alarms.json` 为兼容镜像，见 `docs/state-rtc-db.md`）。
 
 ## 文件位置与结构
 

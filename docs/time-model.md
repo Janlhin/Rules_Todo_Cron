@@ -166,7 +166,7 @@ RFC 5545 ICS 导出保持同一身份与 `SEQUENCE` 口径（#198），RFC 9557 
 | 项 | 状态 |
 |---|---|
 | `to_ics` / `from_ics` 双向转换 | **已做（P3）**，薄层在 `code/rtc_jscalendar_ics.py`；现有 ICS 导出契约不动（`code/rtc_ics.py`） |
-| L2 事件定义账本迁移（`events.json` / `calendar/*.ics` → JSC 对象） | **已做（P4）**：`state/jscalendar.json` 为对象真相，旧文件归档 `state/legacy/`，幂等 / dry-run / 非破坏；执行态账本 `alarms.json` 不在事件定义迁移范围（§9） |
+| L2 事件定义账本迁移（`events.json` / `calendar/*.ics` → JSC 对象） | **已做（P4）**：JSCalendar 对象为事件定义真相（2026-12-21 并库后统一收 `state/rtc.db`，`state/jscalendar.json` 为兼容镜像，见 `docs/state-rtc-db.md`），旧文件归档 `state/legacy/`，幂等 / dry-run / 非破坏；执行态账本不在事件定义迁移范围（§9） |
 | 运行时接入（读写路径改走 JSC 账本） | **已做（P4）**：读路径 `rtc_ics_sync.load_view` / `rtc_events`，写路径经 `rtc_events.save_events` 落 JSC 账本，迁移后不再双写旧真相文件 |
 | 9557 字符串反向解析 | **永不做**（§3） |
 | 新旧格式双写 | 不做；P4 一次性切换，旧文件归档 `state/legacy/` 作回滚点 |

@@ -13,6 +13,8 @@
 | 意图旁路账本 | intents.json 结构、幂等键、TTL、告警节流与人工确认路径 | [intent-ledger.md](intent-ledger.md) |
 | 时区模型 | IANA 时区、旧固定偏移回退、DST 与双时区换算口径 | [timezone.md](timezone.md) |
 | 时间模型（JSCalendar） | JSCalendar 对象 / RFC 9557 字符串 / ICS 出口三层分工、单向生成、冲突与 DST 策略、默认值不写回 | [time-model.md](time-model.md) |
+| 外部 NTP 时钟（唯一时间源） | `rtc_clock` 的 DoH + 源地址绑定采样、quorum 口径、健康退避与失败关闭；本机墙钟不可信 | [ntp-clock.md](ntp-clock.md) |
+| 统一状态库 `state/rtc.db` | 唯一真相与兼容镜像的分工、镜像收编与只读路径口径、只追加流 | [state-rtc-db.md](state-rtc-db.md) |
 | 类型契约 | JSON Schema 是唯一契约，TypeScript 类型由 schema 生成、只做编译期镜像 | [type-contract.md](type-contract.md) |
 | ICS 交换契约 | RFC 5546 安全子集：PUBLISH / UID / DTSTAMP / SEQUENCE，不做 iTIP 调度 | [ics-contract.md](ics-contract.md) |
 | NLU L0/L1 | 确定性中文时间解析：支持范围、不支持清单、歧义口径与依赖纪律 | [nlu-l0-l1.md](nlu-l0-l1.md) |
@@ -34,6 +36,7 @@
 | 远端私有仓库同步 | GitHub / GitLab / HuggingFace 私有库的第三层备份：配置、token、dry-run、恢复 | [remote-sync.md](remote-sync.md) |
 | 重启唤醒 | 开机/登录钩子生成、wake 素材口径、零系统设置 rtc-due 唤醒 + 费用护栏、NTP 故障不误报/静默（issue #94/#104） | [boot-wake.md](boot-wake.md) |
 | Hermes 宿主 shell hooks 注入探测 | `pre_llm_call` / `on_session_prompt` 实测结论、注入时机与只读探针环境（issue #183） | [host-hermes-hooks.md](host-hermes-hooks.md) |
+| 一次性提醒宿主 one-shot（方案 E） | `rtc_once.py` 登记后按显式开关创建宿主原生定点任务、配置项与宿主失败口径（#296 / #297） | [host-oneshot.md](host-oneshot.md) |
 
 ## 记录与实测
 

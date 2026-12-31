@@ -2,7 +2,7 @@
 
 **适配 agent 宿主的「提醒 + 任务 + 判断」确定性规则包**：`install.py` 负责接地，`code/rtc.py` 承担时间判定与状态读写（41 个顶层子命令，含 `logs verify` 共 42 个命令入口），宿主只负责周期唤醒与消息投递。
 
-> **1.0.0 发布口径**：范围 A —— 以当前 Python 规则包（`rtc.py` 命令面 + JSCalendar 模型）为稳定版，沿用 `Rules_Todo_Cron` / `rtc` 现名发布；改名作为 2.0 破坏性迁移。版本与变更记录见 [`pyproject.toml`](pyproject.toml)、[`CHANGELOG.md`](CHANGELOG.md)。GitHub 仓库：[`Janlhin/Rules_Todo_Cron`](https://github.com/Janlhin/Rules_Todo_Cron)。
+> **1.0.0 发布口径**：范围 A —— 以当前 Python 规则包（`rtc.py` 命令面 + JSCalendar 模型）为稳定版，沿用 `Rules_Todo_Cron` / `rtc` 现名发布；改名作为 2.0 破坏性迁移。版本与变更记录见 [`pyproject.toml`](pyproject.toml)（当前为开发版本 `0.1.0`，`1.0.0` 是本口径的发布目标）、[`CHANGELOG.md`](CHANGELOG.md)。GitHub 仓库：[`Janlhin/Rules_Todo_Cron`](https://github.com/Janlhin/Rules_Todo_Cron)。
 
 - **适用**：能执行本地命令、能配置周期调度（无模型参与）、能把 `stdout` 投递给用户的 agent 宿主。参考接入见 [`platform/hermes.md`](platform/hermes.md) 与 [`platform/openclaw.md`](platform/openclaw.md)。
 - **不适用**：只能聊天、不能跑本地命令或不能定时唤醒的纯对话窗口；也不能把它当常驻服务或独立 App（仓库不监听端口、不管理账号）。
@@ -115,7 +115,7 @@ python code/rtc.py --workspace {{WORKSPACE_DIR}} create --title "看牙" --when 
 - **规则唯一载体**：[`AGENTS.md`](AGENTS.md) —— 强制入口、禁止清单与协作约定只在此处维护，本文件不复制；改仓库先从它进入。
 - **文档索引**：[`docs/README.md`](docs/README.md)（架构、时间模型、NLU、日志、故障处置、审计回应 [`docs/audit/2026-11-09-response.md`](docs/audit/2026-11-09-response.md) 等）。
 - **运行时适配**：[`platform/README.md`](platform/README.md) 给出接入新宿主的七个问题与影子模式验收顺序；已有 [`platform/hermes.md`](platform/hermes.md)、[`platform/openclaw.md`](platform/openclaw.md) 与 [`platform/jobs.example.json`](platform/jobs.example.json)。
-- **技能与代码**：`skills/` 下 5 份 `SKILL.md`（`alarm-clock` / `daily-routine` / `daily-task-manager` / `daily-task-prep` / `deletion-gate`）；`code/` 下 38 个 Python 模块，入口与职责见 [`code/README.md`](code/README.md)。
+- **技能与代码**：`skills/` 下 5 份 `SKILL.md`（`alarm-clock` / `daily-routine` / `daily-task-manager` / `daily-task-prep` / `deletion-gate`）；`code/` 下 39 个 Python 模块，入口与职责见 [`code/README.md`](code/README.md)。
 - **治理与追溯**：[`DECISIONS.md`](DECISIONS.md)（决策日志）、[`TASKS.md`](TASKS.md)（任务队列与待裁决台账）、[`MANIFEST.md`](MANIFEST.md)（第三方登记）、[`CHANGELOG.md`](CHANGELOG.md)（变更与发布记录）。
 
 ## 包路径 → 运行时工作区路径

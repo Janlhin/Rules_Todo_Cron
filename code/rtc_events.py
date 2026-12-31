@@ -2,10 +2,11 @@
 """rtc_events.py — L2 行程本事件模型：存储、旧窗口投影、双向别名表（P1）。
 
 定位：本模块是事件字典形状与既有读写路径的适配层。**#182 P4 起**，已迁移
-工作区的事件定义真相是 ``state/jscalendar.json``（JSCalendar 对象，见
-``rtc_jscalendar_store.py``）；本模块在迁移后把读写委派到该账本，旧
-``state/events.json`` 影子文件归档到 ``state/legacy/``，不再读、不再双写。
-执行态真相仍是 ``rules/routines.json`` + ``state/alarms.json``。
+工作区的事件定义真相是 JSCalendar 对象账本（见 ``rtc_jscalendar_store.py``；
+2026-12-21 并库后统一收 ``state/rtc.db``，``state/jscalendar.json`` 为兼容镜像，
+见 ``rtc_db.py`` 与 ``docs/state-rtc-db.md``）；本模块在迁移后把读写委派到该账本，
+旧 ``state/events.json`` 影子文件归档到 ``state/legacy/``，不再读、不再双写。
+执行态账本同样统一收 ``state/rtc.db``（``state/alarms.json`` 为兼容镜像）。
 
 边界：
 

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://example.invalid/rtc/event.schema.json",
   "title": "RTC Event Ledger（L2 行程本）",
-  "description": "事件一等公民契约。P1 落地载体为 state/events.json（由旧 routine/ledger 投影出的派生影子副本，旧真相源仍是 routines.json + alarms.json）；P2 起 .ics 为源真相，本文件对应的 JSON 转为只读缓存视图。旧 routine.schema.json / alarm-state.schema.json 原样保留，本契约不替代它们。",
+  "description": "事件一等公民契约。历史演进：P1 落地载体为 state/events.json（影子副本，旧真相 routines.json + alarms.json）；P2 曾以 .ics 为源真相；#182 P4 起事件定义真相为 JSCalendar 对象账本（2026-12-21 并库后统一收 state/rtc.db，state/jscalendar.json 为兼容镜像），.ics 仅为导出/交换出口。旧 routine.schema.json / alarm-state.schema.json 原样保留，本契约不替代它们。",
   "type": "object",
   "additionalProperties": false,
   "required": ["version", "events"],
