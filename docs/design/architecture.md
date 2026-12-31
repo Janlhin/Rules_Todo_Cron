@@ -231,7 +231,6 @@ cron（no-agent）
 | 技能（说明书）          | `skills/*/SKILL.md`              | ✅       | 半（要宿主会按需加载技能）         |
 | 安装器              | `install.py`                     | ✅       | 半（要按宿主目录布局写）          |
 | 回归测试             | `code/tests/*`                   | ✅       | 否                     |
-| 实机自检脚本           | `tools/rtc-labtest.py`           | ✅       | 否（实机层用例才是宿主相关）        |
 | 外部心跳看门狗         | `tools/check-heartbeat.ps1`     | ✅       | 否（只读检查；调度载体由部署方接）  |
 | `AGENTS.md` 自动区块 | 运行时工作区                           | ❌ 本地接线  | 是（要宿主每次会话读 AGENTS.md） |
 | `rtc_brief` 插件工具 | `%LOCALAPPDATA%\hermes\plugins\` | ❌ 本地接线  | 是（宿主插件格式）             |

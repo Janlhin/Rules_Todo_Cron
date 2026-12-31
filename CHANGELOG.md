@@ -32,6 +32,7 @@
 
 ### Removed
 
+- 2027-01-01：清理两个游离于 CI 之外的一次性脚本：`tools/rtc-labtest.py`（862 行手工实机自检脚本，含 11 处 xfail 与写死的 2026-11-xx 沙箱日期，回归场景已固化进 `code/tests/`）、`scripts/check_golden_fixtures.ps1`（15 行 M1-1 包装脚本，0 个调用者；`test_golden_fixtures.py` 已由 CI 的 unittest discover 直接执行）。`docs/design/architecture.md` 组件表同步删除对应行；两文件均可在 git 历史本次删除提交之前取回。
 - 2026-12-31（按仓库所有者「最大化删除、留 git 历史」指令执行）：一次性记录与零引用调研稿整体移出工作树，不保留归档副本——`docs/restore-evidence/2026-11-27/` 全部 45 个文件、`docs/verification-2026-11-16.md`（文档命令实测留痕）、`docs/l2-acceptance.md`（L2 集成验收记录）、`docs/design/audit-response-2026-11-09.md`（外部审计逐条处置，545 行）、`docs/design/architecture-flow.md`（架构流程，与 architecture.md 重叠且零引用）、`docs/design/proactive-report-design.md`（早晚报方案调研，未落地）、`docs/contracts/repeat-windows.md`（组提醒用法，零引用，语义由 behavior-contract 覆盖）、`docs/contracts/type-contract.md`（零引用，类型契约由 `contract/*.schema.json` + `types/jscalendar.ts` + CI 漂移门禁承载）。均可在 git 历史中本次删除提交之前的版本取回（`git log --all --oneline -- <原路径>` + `git show <提交>:<路径>`，原路径下历史不变）；`docs/runbooks/RESTORE.md` §6.1 与验收项引用、`TASKS.md` T-006/T-024、`docs/README.md` 目录地图、根 `README.md`、`AGENTS.md` 删除授权边界与强制入口、`code/tests/test_sec_skills.py` 脱敏清单（改由全 docs/ 递归扫描测试承接）已同步改述。
 
 ### Fixed
