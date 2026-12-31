@@ -133,3 +133,11 @@
 - **被否决**：① 为 T-012 重构生产写协议——现有实现已满足判据，改动只会引入风险；② 让等待方静默重试覆盖——会掩盖并发冲突；③ 合并内核锁与 CAS 两条独立防线——按 AGENTS.md「校验冗余保留」，二者拦截的是不同层级的并发风险。
 - **影响**：`TASKS.md` T-012、`DECISIONS.md` D-027、`code/tests/test_rtc.py`（新增 1 条回归用例）。生产代码零改动。
 - **复审条件**：引入不遵守本协议的外部写者、或把状态迁到网络文件系统时，重验 `flock` / `msvcrt.locking` 语义与 CAS 兜底。
+
+## D-029 code/ 受限模块归并（修订 D-008）
+
+- **背景**：D-008 要求核心按职责拆分、`rtc.py` 保留单命名空间薄壳。实际运行一个月后发现三组同域小模块过碎：`rtc_due.py`（91 行薄壳）与 `rtc_wake.py` 同属「due tick 判定 + 停摆唤醒」域；`rtc_calindex.py` 与 `rtc_jscalendar_migrate.py` 与 `rtc_migrate.py` 同属离线迁移/派生索引域，均不在 plan/due 热路径。
+- **被采纳**：① `rtc_due.py` 并入 `rtc_wake.py`，入口以「无参或 `--due` = due tick、`--workspace` = 只读唤醒素材」消歧，部署面（`install.py`、`platform/jobs.example.json`、`platform/hermes.md`、`rtc_oneshot_host.py` 默认 script）同步改指 `rtc_wake.py`；② `rtc_calindex.py`、`rtc_jscalendar_migrate.py` 并入 `rtc_migrate.py`，公开 JSC 入口冠以 `jsc_` 前缀、新增 `--jsc` CLI；③ 保留 `rtc_plan.py` 薄壳（并入 `rtc.py` 违反薄壳原则，并入 `rtc_core.py` 属热路径禁区）。
+- **被否决**：① 归并 `rtc_core.py` 等热路径大模块——开放 PR 正在改、且拆分本身仍是正确边界；② 为归并引入兼容 shim 再导出——vulture 死代码门禁会命中，直接更新 importer 更干净。
+- **影响**：`code/` 模块数 39 → 36；`code/README.md` 模块表、相关测试导入与 `docs/runbooks/RESTORE.md` 命令同步；Hermes `rtc-due` / one-shot script 重装后生效。
+- **复审条件**：热路径禁区模块的开放 PR 全部合入后，若 `rtc_core.py` 仍持续膨胀，再评估按域二次拆分。
