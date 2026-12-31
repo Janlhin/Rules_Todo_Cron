@@ -46,6 +46,17 @@ class SplitLinesCase(unittest.TestCase):
     def test_split_lines_strips_crlf(self):
         self.assertEqual(contract.split_lines('{"a": 1}\r\n'), ['{"a": 1}', ""])
 
+    def test_split_lines_keeps_vertical_tab_and_form_feed_inline(self):
+        # \x0b（VT）与 \x0c（FF）也是 str.splitlines() 的分行点，
+        # split_lines 只认 \n：含这两个字符的记录必须保持一整行。
+        line = '{"a": "前\x0b中\x0c后"}'
+        self.assertEqual(contract.split_lines(line + "\n"), [line, ""])
+
+    def test_split_lines_rejects_non_string_input(self):
+        for bad in (b'{"a": 1}\n', 123, None):
+            with self.assertRaises(TypeError):
+                contract.split_lines(bad)
+
 
 class AuditJsonlCase(unittest.TestCase):
     def setUp(self):
@@ -70,6 +81,15 @@ class AuditJsonlCase(unittest.TestCase):
         report = contract.verify_stream(audit.audit_path(), contract.COMPONENT_AUDIT)
         self.assertTrue(report.ok, [d.message for d in report.defects])
         self.assertEqual(report.records, 1)
+
+    def test_verify_stream_blank_lines_do_not_produce_entries(self):
+        audit.record("ack", "wake", actor="user", source="ack", reason="ok", strict=True)
+        path = audit.audit_path()
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write("\n\n\n")
+        report = contract.verify_stream(path, contract.COMPONENT_AUDIT)
+        self.assertTrue(report.ok, [d.message for d in report.defects])
+        self.assertEqual(report.records, 1, "连续空行不能算成空记录")
 
     def test_cli_logs_verify_accepts_record_with_line_separators(self):
         audit.record("ack", "wake", actor="user", source="ack", reason=SEPS_TEXT, strict=True)

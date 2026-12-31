@@ -247,6 +247,8 @@ def split_lines(text: str) -> list[str]:
     U+0085 也当换行，一条记录被切成两段：读取端 ``json.loads`` 失败后静默丢行，
     ``verify_stream`` 还会报出两条虚假半行（issue #381）。
     """
+    if not isinstance(text, str):
+        raise TypeError(f"split_lines 需要 str，收到 {type(text).__name__}")
     return [line[:-1] if line.endswith("\r") else line for line in text.split("\n")]
 
 
