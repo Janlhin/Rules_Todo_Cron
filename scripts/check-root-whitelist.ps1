@@ -3,7 +3,7 @@
 .SYNOPSIS
     根目录白名单：只允许登记过的文件与目录。
 .NOTES
-    install.py 是安装入口，属于豁免项，理由写在 DECISIONS.md D-006。
+    install.py 是安装入口，属于豁免项，理由写在 docs/decisions/governance.md D-006。
     新增根目录文件/目录必须先提案，再改这里的白名单。
 #>
 Set-StrictMode -Version Latest
@@ -56,7 +56,7 @@ try {
     if ($offenders.Count -gt 0) {
         [Console]::Error.WriteLine('根目录出现白名单之外的条目：')
         $offenders | ForEach-Object { [Console]::Error.WriteLine("  $_") }
-        [Console]::Error.WriteLine('处理方式：移入子目录，或在 DECISIONS.md 登记豁免后加进本脚本白名单。')
+        [Console]::Error.WriteLine('处理方式：移入子目录，或在 docs/decisions/ 登记豁免后加进本脚本白名单。')
         exit 1
     }
 
