@@ -752,7 +752,7 @@ class TestHotPathImportGuard(unittest.TestCase):
         "rtc.py",
         "rtc_core.py",
         "rtc_plan.py",
-        "rtc_due.py",
+        "rtc_wake.py",
         "rtc_once.py",
         "rtc_brief.py",
         "rtc_report.py",

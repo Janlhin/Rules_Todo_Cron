@@ -5,7 +5,7 @@
 
 1. `delivery` 不带 `--date` 时取的是**工作区时区**的今天，不是硬编码 +08:00；
 2. `delivery-record --at` 不带偏移时按工作区时区解释（DST 跟随），带了就原样保留；
-3. `RTC_NOW` 在 rtc_plan / rtc_due / rtc_report 三入口行为一致：正常值同日期，非法值退 3；
+3. `RTC_NOW` 在 rtc_plan / rtc_wake（due 入口）/ rtc_report 三入口行为一致：正常值同日期，非法值退 3；
 4. 东八区（旧口径）下输出逐字节不变。
 
 运行：
@@ -204,8 +204,11 @@ class RtcNowCase(_Workspace):
 
     def _run(self, script: str, *args: str, now: str) -> tuple[int, str, str]:
         env = dict(ENV, RTC_WORKSPACE=str(self.ws), RTC_NOW=now)
+        # rtc_wake.py 现在是 due 入口 + 唤醒素材双入口（原 rtc_due.py 并入）：
+        # due tick 用显式 --due（必须放 argv 首位），唤醒素材才用 --workspace。
+        prefix = ["--due"] if script == "rtc_wake.py" else ["--workspace", str(self.ws)]
         p = subprocess.run(
-            [sys.executable, str(REPO / "code" / script), "--workspace", str(self.ws), *args],
+            [sys.executable, str(REPO / "code" / script), *prefix, *args],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -219,7 +222,7 @@ class RtcNowCase(_Workspace):
         state = json.loads((self.ws / "state" / "alarms.json").read_text(encoding="utf-8"))
         self.assertEqual(state["planDate"], "2026-12-05", "plan 按 RTC_NOW 的日期排")
 
-        rc, out, err = self._run("rtc_due.py", now="2026-12-05T23:31:00-05:00")
+        rc, out, err = self._run("rtc_wake.py", now="2026-12-05T23:31:00-05:00")
         self.assertEqual(rc, 0, err)
         self.assertIn("晚点提醒", out, "due 用同一口径判到期")
 
@@ -234,7 +237,7 @@ class RtcNowCase(_Workspace):
         self.assertIn("# 早报素材（2026-12-01 生成", out)
 
     def test_invalid_rtc_now_exits_3_on_all_entries(self):
-        for script in ("rtc_plan.py", "rtc_due.py", "rtc_report.py"):
+        for script in ("rtc_plan.py", "rtc_wake.py", "rtc_report.py"):
             for bad in ("abc", "2026-13-99T99:99", "2026-12-05T09:00:00+99:00"):
                 with self.subTest(script=script, bad=bad):
                     rc, out, err = self._run(script, now=bad)

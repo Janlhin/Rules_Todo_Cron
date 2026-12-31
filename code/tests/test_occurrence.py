@@ -139,7 +139,7 @@ class TestCalendarRecurrence(OccurrenceCase):
         self.write_routine(base_routine(timezone="America/New_York", tzOffset=None))
 
     def test_migrate_plain_ics_leap_day(self):
-        import rtc_jscalendar_migrate as migrate
+        import rtc_migrate as migrate
 
         calendar = self.ws / "calendar"
         calendar.mkdir()
@@ -152,17 +152,17 @@ class TestCalendarRecurrence(OccurrenceCase):
             encoding="utf-8",
             newline="\r\n",
         )
-        migrate.apply_migration(self.ws, dry_run=False)
+        migrate.jsc_apply_migration(self.ws, dry_run=False)
         for year in (2028, 2032, 2036, 2040):
             with self.subTest(year=year):
                 self.plan(f"{year}-02-29T06:00:00-05:00")
                 self.assertEqual(len(self.event_windows()), int(year != 2040))
 
     def test_native_monthly_rule_without_extensions(self):
-        import rtc_jscalendar_migrate as migrate
         import rtc_jscalendar_store as store
+        import rtc_migrate as migrate
 
-        migrate.apply_migration(self.ws, dry_run=False)
+        migrate.jsc_apply_migration(self.ws, dry_run=False)
         env = store.load_store(self.ws)
         store.upsert_event(
             env,
@@ -218,9 +218,9 @@ class TestSeriesZone(OccurrenceCase):
         self.check_weekly()
 
     def test_migrated_weekly(self):
-        import rtc_jscalendar_migrate as migrate
+        import rtc_migrate as migrate
 
-        migrate.apply_migration(self.ws, dry_run=False)
+        migrate.jsc_apply_migration(self.ws, dry_run=False)
         self.check_weekly()
 
 

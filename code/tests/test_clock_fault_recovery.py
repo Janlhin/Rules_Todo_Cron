@@ -37,9 +37,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import rtc_clock  # noqa: E402
 import rtc_core as core  # noqa: E402
-import rtc_due  # noqa: E402
 import rtc_due_wake as due_wake  # noqa: E402
 import rtc_recovery as recovery  # noqa: E402
+import rtc_wake  # noqa: E402
 from test_rtc import RtcCase, base_routine  # noqa: E402
 
 os.environ.setdefault("RTC_TEST", "1")
@@ -58,7 +58,7 @@ def _run_core(argv: list[str]) -> tuple[int, str, str]:
 def _run_due_entry() -> tuple[int, str, str]:
     out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        rc = rtc_due.main()
+        rc = rtc_wake.due_main()
     return rc, out.getvalue(), err.getvalue()
 
 

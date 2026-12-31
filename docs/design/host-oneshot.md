@@ -14,13 +14,13 @@ rtc_once.py HH:MM "文案" --date YYYY-MM-DD
   └─ 4. 显式开关打开时 → rtc_oneshot_host.schedule(...)
           ├─ 只读 `hermes cron list` 查同名 job（幂等）
           └─ `hermes cron create "<date>T<HH:MM>:00" --name "rtc-once-<wid>"
-                 --no-agent --script rtc_due.py --deliver <deliver>
+                 --no-agent --script rtc_wake.py --deliver <deliver>
                  --catch-up off --timezone <IANA>`
 ```
 
 宿主 one-shot 按绝对 ISO 时刻执行，默认 `repeat=once`、执行完自动标记完成并自灭；
 Hermes 源码口径为「Never early; one-shots and manual runs are exact」，不受 jitter 影响。
-脚本仍是 `rtc_due.py`、`--no-agent`、不调模型：stdout 非空才投递，空则静默。
+脚本仍是 `rtc_wake.py`（due 入口，原 rtc_due.py 已并入）、`--no-agent`、不调模型：stdout 非空才投递，空则静默。
 
 ## 开关与配置
 
@@ -35,7 +35,7 @@ Hermes 源码口径为「Never early; one-shots and manual runs are exact」，�
 |---|---|---|
 | `cli` | `hermes` | 宿主机命令行名或绝对路径 |
 | `deliver` | `weixin` | 投递目标，与主 `rtc-due` 任务一致 |
-| `script` | `rtc_due.py` | 触发脚本名 |
+| `script` | `rtc_wake.py` | 触发脚本名 |
 
 时区只取 `routines.json` 的 IANA `timezone`（如 `Asia/Shanghai`）。若时刻表只有固定偏移
 `tzOffset` 而无 IANA 名，则跳过 one-shot 并在 stderr 说明原因——不伪造时区。
@@ -86,7 +86,7 @@ Hermes 源码口径为「Never early; one-shots and manual runs are exact」，�
   无 IANA 时区降级、默认关闭零调用；`test_once_entry.py` 全绿。
 - 隔离实机 PoC（临时 `HERMES_HOME` / `RTC_WORKSPACE`，`deliver=local`，未碰真实宿主）：
   目标 `2026-12-29T20:07:00+08:00` 的 one-shot 由 `hermes cron tick` 于
-  `20:07:02.29+08:00` 拉起 `rtc_due.py`，`20:07:03.99` 完成；`jobs.json` 中该 job
+  `20:07:02.29+08:00` 拉起 `rtc_wake.py`（due 入口），`20:07:03.99` 完成；`jobs.json` 中该 job
   变为 `[completed]`、`Repeat 1/1`、`Next run: None`（燃完自灭）；工作区窗口
   `fireCount=1` / `state=delivered`。为避免触达真实微信，PoC 用 `deliver=local`，
   故真实微信投递未在该隔离 PoC 中验证。

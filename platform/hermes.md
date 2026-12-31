@@ -84,7 +84,7 @@ hooks_auto_accept: true
 hermes cron create "0 6 * * *"  --name rtc-plan --no-agent --script rtc_plan.py \
       --deliver <target> --failure-deliver <target> --catch-up on  --timezone <TZ>
 
-hermes cron create "*/5 * * * *" --name rtc-due  --no-agent --script rtc_due.py \
+hermes cron create "*/5 * * * *" --name rtc-due  --no-agent --script rtc_wake.py \
       --deliver <target> --failure-deliver <target> --catch-up off --timezone <TZ>
 
 hermes cron create "0 9 * * *"  --name rtc-report --script rtc_report.py \
@@ -188,9 +188,9 @@ python rtc.py --workspace <dir> due --bootstrap
 
 宿主不注册 `schtasks`、不加启动项/注册表、不新增常驻进程或 Hermes cron、不安装
 #159 登录任务；`rtc-due`（job `45b761d48ba6`，`*/5 * * * *`，`no_agent`，脚本
-`rtc_due.py`）仍是唯一入口。本次只扩展 RTC 自己的脚本：
+`rtc_wake.py`，原 rtc_due.py 的 due 入口已并入）仍是唯一入口。本次只扩展 RTC 自己的脚本：
 
-- `rtc_due.py` 在 due 前后只读数 `history.db` 的 `recovery` 事件；只有本次**新产生**
+- `rtc_wake.py`（due 入口）在 due 前后只读数 `history.db` 的 `recovery` 事件；只有本次**新产生**
   recovery 事件才调用 `rtc_due_wake.maybe_wake()`。健康 tick（心跳新鲜、账本当天）
   不产生 recovery 事件 → 0 次模型调用、连 `rtc_wake.py` 都不跑。
 - `maybe_wake()` 先拿 `state/.due-wake.lock`（持久 sidecar + 操作系统字节锁，不按 mtime 判陈旧、不删除锁文件；其他进程持锁时记 `skipped_locked` 跳过本次唤醒，进程退出由内核释放锁），再隐藏执行只读
@@ -229,7 +229,7 @@ heartbeat 超 10 分钟 + 旧 planDate 被误判 `host_outage` 并输出「刚�
 
 **入口静默（不改 `failure_deliver`）**：真实 `jobs.json` 里 `rtc-due` 的 `deliver`
 和 `failure_deliver` 都是 `weixin`，直接退 3 会把「拒绝使用本机时间：外部 NTP 不可用」
-当失败通知推到微信。`rtc_due.py` 现在捕获输出，只在 `rc==3` 且 stderr 精确含
+当失败通知推到微信。`rtc_wake.py`（due 入口）现在捕获输出，只在 `rc==3` 且 stderr 精确含
 `拒绝使用本机时间：外部 NTP 不可用` 时本地写 stderr 并以 **0 退出且 stdout 为空**——
 Hermes 按 silent/ok 记录，不触发 `failure_deliver`；`clock-failures.json` 证据保留，
 下一成功 tick 仍按时钟故障处理、不误报停摆、不误唤醒。其他真实脚本错误（例如账本

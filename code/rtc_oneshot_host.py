@@ -12,7 +12,7 @@
 ``host.json`` 可选字段（均在 ``oneshot`` 下，仓库内不写死个人路径 / 账号 / 凭据）：
   - ``cli``：宿主机命令行，默认 ``hermes``；
   - ``deliver``：投递目标，默认 ``weixin``（与主 ``rtc-due`` 任务一致）；
-  - ``script``：宿主脚本名，默认 ``rtc_due.py``。
+  - ``script``：宿主脚本名，默认 ``rtc_wake.py``（原 rtc_due.py 的 due 入口，已并入）。
 
 时区只认 ``routines.json`` 的 IANA 名（如 ``Asia/Shanghai``）；只有固定偏移
 ``tzOffset`` 时明确跳过，不伪造时区。所有宿主调用失败均 fail-open，返回
@@ -130,7 +130,7 @@ def schedule(
     cfg = oneshot if isinstance(oneshot, dict) else {}
     cli = str(cfg.get("cli") or "hermes").strip() or "hermes"
     deliver = str(cfg.get("deliver") or "weixin").strip() or "weixin"
-    script = str(cfg.get("script") or "rtc_due.py").strip() or "rtc_due.py"
+    script = str(cfg.get("script") or "rtc_wake.py").strip() or "rtc_wake.py"
     tz_name = str(routine.get("timezone")).strip()
     job_name = f"rtc-once-{wid}"
     invoke = runner or _run

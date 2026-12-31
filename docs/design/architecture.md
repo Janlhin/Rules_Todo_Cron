@@ -181,7 +181,7 @@ cron（no-agent）
 | 变更追溯/回放   | `state/audit.jsonl`              | 各写操作成功后追加一条          | **只追加事件流，不是真相源** |
 | 给模型看的今日行程 | `AGENTS.md` 的受控区块                | `plan` / `due` / `ack` 自动刷新 | **派生视图，可随时删**  |
 | ICS 导出（出口） | `calendar/<YYYY>.ics`            | `export` 按需从 JSC 账本经 P3 转换器生成 | **导出/交换格式（RFC 5545）**，不是内部真相；运行时不再双写 |
-| 事件 SQL 索引（旧层） | `state/calendar-index.db`      | `rtc_calindex.rebuild` 从 JSC 账本 / `.ics` 灌入 | **派生索引，可删可重建**；归属同上 |
+| 事件 SQL 索引（旧层） | `state/calendar-index.db`      | `rtc_migrate.rebuild`（日历索引，原 rtc_calindex）从 JSC 账本 / `.ics` 灌入 | **派生索引，可删可重建**；归属同上 |
 
 > 上表是**数据层设计**。安装器默认会把三层都打开：本地多盘 zip 冷备（默认每 7 天一份）、
 > 本地 Git 主账本（有第二块盘时，根目录每天 commit 真实变化）、`calendar/*.ics` 迁移；
@@ -211,7 +211,7 @@ cron（no-agent）
 - **已合入（#182 P1/P2，PR #193 及后续 #200/#201/#202/#214/#216/#217）**：对象契约与 schema 校验、默认值不写回、读→写→读幂等、9557 单向渲染、偏移与时区名冲突显式报错、DST 空档/重复拒绝。
 - **已合入（#182 P3，PR #229）**：`rtc_jscalendar_ics.py` 提供 `to_ics` / `from_ics` JSCalendar↔ICS 双向转换，复用既有折行 / 转义 / VTIMEZONE 原语。
 - **已合入（#182 P4，本 PR）**：L2 事件定义账本切到 `state/jscalendar.json`（JSCalendar 对象真相）；迁移工具把旧 `events.json` / `calendar/*.ics` 投影成 JSC 对象并归档到 `state/legacy/`（dry-run、幂等、非破坏），运行时停止双写旧真相文件。执行态（ack / missed / fireCount / 当天窗口）仍属运行账本与审计，留在 `state/alarms.json` / history.db / audit.jsonl（time-model §9），不进事件定义对象。
-- 现存的 `calendar/<YYYY>.ics`、`state/calendar-index.db`、`state/events.json` 与 `rtc_ics` / `rtc_calindex` / `rtc_events` / `rtc_query` / `rtc_occurrence` / `rtc_rrule` / `rtc_nlu` 周期分支，属 #116 旧 `.ics` 设计层（PR #117–#124 已落 main）；#182 P3/P4 与 2026-12-21 并库后，运行时真相已统一收在 `state/rtc.db`（事件定义为 JSCalendar 对象，见 `docs/state-rtc-db.md`），这些模块的旧真相假设按各模块 docstring 的演进注收编。
+- 现存的 `calendar/<YYYY>.ics`、`state/calendar-index.db`、`state/events.json` 与 `rtc_ics` / `rtc_migrate`（日历索引 + 迁移，原 rtc_calindex 已并入） / `rtc_events` / `rtc_query` / `rtc_occurrence` / `rtc_rrule` / `rtc_nlu` 周期分支，属 #116 旧 `.ics` 设计层（PR #117–#124 已落 main）；#182 P3/P4 与 2026-12-21 并库后，运行时真相已统一收在 `state/rtc.db`（事件定义为 JSCalendar 对象，见 `docs/state-rtc-db.md`），这些模块的旧真相假设按各模块 docstring 的演进注收编。
 - 旧迁移工具（`rtc_migrate.py --to-ics`）按备份 manifest 可回滚；迁移期旧 `routines.json` / `alarms.json` 只读，不删不改。
 
 

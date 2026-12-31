@@ -26,9 +26,9 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "code"))
-import rtc_calindex as calindex  # noqa: E402
 import rtc_events as events  # noqa: E402
 import rtc_ics as ics  # noqa: E402
+import rtc_migrate as calindex  # noqa: E402
 import rtc_migrate as migrate  # noqa: E402
 
 RTC = REPO / "code" / "rtc.py"

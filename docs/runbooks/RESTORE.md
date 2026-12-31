@@ -447,11 +447,11 @@ equal=True
 
 ### 8.1 迁移前预演
 
-`rtc_jscalendar_migrate.py` 默认是 dry-run（只打印将迁移 / 归档什么，不写盘）。真跑加 `--apply`：
+`rtc_migrate.py --jsc`（原 rtc_jscalendar_migrate.py，已并入）默认是 dry-run（只打印将迁移 / 归档什么，不写盘）。真跑加 `--apply`：
 
 ```powershell
-python code/rtc_jscalendar_migrate.py --workspace <临时工作区>            # dry-run
-python code/rtc_jscalendar_migrate.py --workspace <临时工作区> --apply     # 真跑
+python code/rtc_migrate.py --workspace <临时工作区> --jsc            # dry-run
+python code/rtc_migrate.py --workspace <临时工作区> --jsc --apply     # 真跑
 ```
 
 - 迁移把旧影子账本 / `.ics` 里的事件定义投影成 JSCalendar 对象落进 `state/jscalendar.json`，逐条过契约校验。

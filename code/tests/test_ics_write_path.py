@@ -39,13 +39,13 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "code"))
 
-import rtc_calindex as calindex  # noqa: E402
 import rtc_core as core  # noqa: E402
 import rtc_events as events  # noqa: E402
 import rtc_ics as ics  # noqa: E402
 import rtc_ics_sync as sync  # noqa: E402
-import rtc_jscalendar_migrate as jsc_migrate  # noqa: E402
 import rtc_jscalendar_store as store  # noqa: E402
+import rtc_migrate as calindex  # noqa: E402
+import rtc_migrate as jsc_migrate  # noqa: E402
 import rtc_migrate as migrate  # noqa: E402
 
 RTC = REPO / "code" / "rtc.py"
@@ -542,7 +542,7 @@ class TestMigratedWindowWrites(_WorkspaceCase):
         self.write_routine()
         migrate.apply_migration_to_ics(self.ws, self.ws / "_bak")
         old_uid = self.ics_events()[0]["uid"]
-        jsc_migrate.apply_migration(self.ws)
+        jsc_migrate.jsc_apply_migration(self.ws)
         rc, _, err = self.cli("set-time", "--window", "wake", "--start", "08:05", "--end", "08:30")
         self.assertEqual(rc, 0, err)
         calendar = self.ws / "calendar"
@@ -589,7 +589,7 @@ class TestMigratedWindowWrites(_WorkspaceCase):
 
     def test_window_update_without_legacy_files_keeps_uid(self):
         self.write_routine()
-        jsc_migrate.apply_migration(self.ws)
+        jsc_migrate.jsc_apply_migration(self.ws)
         rc, _, err, uid = self.create_once()
         self.assertEqual(rc, 0, err)
         wake_uids = []
@@ -608,7 +608,7 @@ class TestMigratedWindowWrites(_WorkspaceCase):
 
     def test_invalid_calendar_cannot_be_replaced_by_partial_view(self):
         self.write_routine()
-        jsc_migrate.apply_migration(self.ws)
+        jsc_migrate.jsc_apply_migration(self.ws)
         path = store.store_path(self.ws)
         path.write_bytes(b'{"events":[{"uid":"missing-start"}]}')
         before = path.read_bytes()
@@ -618,7 +618,7 @@ class TestMigratedWindowWrites(_WorkspaceCase):
 
     def test_failed_projection_keeps_previous_event(self):
         self.write_routine()
-        jsc_migrate.apply_migration(self.ws)
+        jsc_migrate.jsc_apply_migration(self.ws)
         sync.sync_routine_windows_to_ics(self.ws)
         before = store.load_store(self.ws)
         routine = _fixture_routine()
@@ -636,7 +636,7 @@ class TestMigratedWindowWrites(_WorkspaceCase):
 
     def test_concurrent_event_write_between_read_and_save_raises_conflict(self):
         self.write_routine()
-        jsc_migrate.apply_migration(self.ws)
+        jsc_migrate.jsc_apply_migration(self.ws)
         rc, _, err, uid = self.create_once()
         self.assertEqual(rc, 0, err)
         env = store.load_store(self.ws)
@@ -679,7 +679,7 @@ class TestMigratedWindowWrites(_WorkspaceCase):
 
     def test_routine_sync_holds_exclusive_lock_across_read_and_save(self):
         self.write_routine()
-        jsc_migrate.apply_migration(self.ws)
+        jsc_migrate.jsc_apply_migration(self.ws)
         calls: list[str] = []
         real_lock = core._exclusive_file_lock
         real_read = sync._read_json

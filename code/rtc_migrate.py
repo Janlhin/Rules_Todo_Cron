@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""rtc_migrate.py — L2 P1 迁移骨架：旧窗口 → 事件影子账本。
+"""rtc_migrate.py — 离线迁移与日历索引（原 ``rtc_calindex.py`` / ``rtc_jscalendar_migrate.py`` 已并入）。
+
+本模块收拢全部离线迁移 / 派生索引职责，**不在** ``plan`` / ``due`` 热路径上；纯标准库。
+四个子职责：
+
+1. **P1 迁移骨架**（默认入口）：旧窗口 → 事件影子账本。
 
 定位：**只做投影落盘，不改旧真相源**。``rules/routines.json`` 与
 ``state/alarms.json`` 全程只读；产出物是派生影子副本 ``state/events.json``
@@ -13,14 +18,52 @@
 - **可回滚**：``--rollback <备份目录>`` 按 manifest 恢复影子账本；迁移前没有影子
   账本的，回滚时删除本次产物。
 
-本脚本是离线迁移工具，**不在** ``plan`` / ``due`` 热路径上；纯标准库。
-
 用法：
 
     python rtc_migrate.py --workspace <dir>                      # dry-run
     python rtc_migrate.py --workspace <dir> --backup-dir <dir> --apply
     python rtc_migrate.py --workspace <dir> --rollback <备份目录>
     python rtc_migrate.py --workspace <dir> --as-of 2026-11-28  # 模板投影参考日
+
+2. **P2 旧数据 → .ics 源真相**（``--to-ics``；.ics + SQLite 索引；旧文件留在原地作只读历史）。
+
+3. **日历索引**（原 ``rtc_calindex.py``）：L2 P2 日历索引——统一库派生缓存，可删可从
+   ``.ics`` 全量重建。分工（与 ``docs/architecture.md`` §5 同一口径）：
+
+   - **源真相**：``<workspace>/calendar/<YYYY>.ics``（RFC 5545 纯文本，跨代可读）。
+   - **本索引**：派生索引数据收进统一库 ``<workspace>/state/rtc.db`` 的
+     ``calendar_events`` / ``calendar_aliases`` 表；``<workspace>/state/calendar-index.db``
+     只是留给旧测试 / 外部脚本只读的**兼容镜像**。删掉整个索引，``rebuild()`` 能从
+     全部 ``.ics`` 零成本重建（先落统一库，再同步镜像）。
+   - **冲突口径**：索引与 ``.ics`` 不一致时**以 ``.ics`` 为准**；查询路径发现索引
+     里有、``.ics`` 里没有的陈旧记录，只剔除并往 stderr 留一行可读告警，不反向
+     改写 ``.ics``（沿用「派生永不反向写入真相」硬规则）。
+
+4. **JSCalendar 迁移**（``--jsc``，即原 ``rtc_jscalendar_migrate.py``，#182 P4：旧目录真相 →
+   JSCalendar 对象账本 一次性迁移）。
+
+迁移口径（``docs/time-model.md``）：
+
+- **对象是唯一真相**：把旧影子账本 ``state/events.json`` 与旧导出层 ``calendar/*.ics``
+  里的事件定义投影成 JSCalendar Event 对象，落进 JSCalendar 对象账本（迁移时点为
+  ``state/jscalendar.json``；2026-12-21 并库后统一收 ``state/rtc.db``，
+  ``state/jscalendar.json`` 为兼容镜像，见 ``docs/state-rtc-db.md``）；
+- **旧文件归档不删**：归档到 ``state/legacy/``，保留相对目录布局，manifest 留哈希；
+  迁移后运行时不再读、不再双写这些旧真相文件；
+- **执行态不进对象**：``state/alarms.json`` 当天窗口与 ack/missed 属运行账本 / 审计，
+  不在本次迁移范围（time-model §9）；``rules/routines.json`` 仍是时刻表运行真相，原样保留。
+
+四条硬性质（沿用既有迁移工具口径）：
+
+- **默认 dry-run**：不带 ``--apply`` 只报告将迁移 / 归档什么，一字节不写；
+- **幂等可重跑**：已归档的来源不重复拷贝，JSC 账本重跑产物稳定；
+- **归档非破坏**：只复制不删除，旧文件原样留在原位供回滚核对；
+- **失败留痕**：manifest 记录每条来源的哈希与归档位置，便于对账 / 回滚。
+
+用法：
+
+    python rtc_migrate.py --workspace <dir> --jsc              # dry-run
+    python rtc_migrate.py --workspace <dir> --jsc --apply      # 真跑
 """
 
 from __future__ import annotations
@@ -30,18 +73,19 @@ import hashlib
 import json
 import os
 import shutil
+import sqlite3
 import sys
 import tempfile
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import rtc_calindex as calindex  # noqa: E402
 import rtc_clock  # noqa: E402
 import rtc_db as state_db  # noqa: E402
 import rtc_events as events  # noqa: E402
 import rtc_ics as ics  # noqa: E402
+import rtc_jscalendar_store as store  # noqa: E402
 
 __all__ = [
     "plan_migration",
@@ -51,6 +95,18 @@ __all__ = [
     "apply_migration_to_ics",
     "rollback_ics",
     "rebuild_shadow_from_ics",
+    "INDEX_NAME",
+    "index_path",
+    "rebuild",
+    "all_events",
+    "get_event",
+    "events_for_year",
+    "find_uid",
+    "diff_with_source",
+    "warn_stale",
+    "jsc_plan_migration",
+    "jsc_apply_migration",
+    "jsc_main",
     "main",
 ]
 
@@ -406,7 +462,7 @@ def _backup_ics(workspace: Path, backup_dir: Path) -> Path:
     else:
         manifest["dirs"]["calendar"] = False
 
-    idx = calindex.index_path(workspace)
+    idx = index_path(workspace)
     if idx.exists():
         shutil.copyfile(idx, dest / "calendar-index.db.bak")
         manifest["files"]["calendar-index.db"] = _sha256(idx)
@@ -506,7 +562,7 @@ def apply_migration_to_ics(workspace: Path, backup_dir: Path, *, as_of: date | N
         by_uid[str(ev["uid"])] = ev
 
     written = ics.write_events(workspace, list(by_uid.values()), expected_snapshot=snapshot)
-    indexed = calindex.rebuild(workspace)
+    indexed = rebuild(workspace)
     shadow = rebuild_shadow_from_ics(workspace)
 
     plan["dry_run"] = False
@@ -645,7 +701,7 @@ def rollback_ics(workspace: Path, backup_dir: Path) -> dict[str, Any]:
     # 回滚先清统一库索引并删兼容镜像；备份里曾有旧索引的再按备份还原镜像。
     state_db.clear_calendar_index(workspace)
 
-    idx = calindex.index_path(workspace)
+    idx = index_path(workspace)
     idx_bak = backup_dir / "calendar-index.db.bak"
     if idx_bak.exists():
         _replace_from_backup(idx_bak, idx)
@@ -670,6 +726,359 @@ def rollback_ics(workspace: Path, backup_dir: Path) -> dict[str, Any]:
     return {"restored": True, "calendar_existed": calendar_existed, "backup_dir": str(backup_dir)}
 
 
+# ---------------------------------------------------------------------------
+# 日历索引（原 rtc_calindex.py 并入）：统一库派生缓存，可删可从 .ics 全量重建
+# ---------------------------------------------------------------------------
+
+INDEX_NAME = "calendar-index.db"
+
+# 索引与直扫逐条比对时逐字段对齐的键；raw_json 另作整包对账。
+_COMPARE_KEYS = (
+    "uid",
+    "kind",
+    "start",
+    "end",
+    "rrule",
+    "owner",
+    "deadline",
+    "status",
+    "summary",
+    "categories",
+    "aliases",
+    "tzid",
+)
+
+
+def index_path(workspace: Path) -> Path:
+    """兼容镜像路径：``<workspace>/state/calendar-index.db``。"""
+    return workspace / "state" / INDEX_NAME
+
+
+def _year_of(iso: str) -> int:
+    return datetime.fromisoformat(iso).year
+
+
+def _source_events(workspace: Path) -> list[dict[str, Any]]:
+    """索引灌入/对账的事件来源：已迁移读 JSC 账本，未迁移直扫 ``.ics``。"""
+    import rtc_jscalendar_store as store
+
+    if store.is_migrated(workspace):
+        return store.load_catalog(workspace)
+    return ics.load_all_events(workspace)
+
+
+def rebuild(workspace: Path) -> int:
+    """从零扫描全部事件定义重建索引，返回灌入的事件条数。
+
+    先在一个事务里清空统一库旧表再灌入；提交后把统一库同步到兼容镜像。
+    旧索引损坏 / 删除都不影响真相层。
+    """
+    events_list = _source_events(workspace)
+    con = state_db.calendar_write_connection(workspace)
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        con.execute("DELETE FROM calendar_events")
+        con.execute("DELETE FROM calendar_aliases")
+        for ev in events_list:
+            uid = str(ev["uid"])
+            con.execute(
+                """INSERT INTO calendar_events
+                   (uid, kind, start, end, rrule, owner, deadline, status, summary,
+                    categories, aliases, tzid, dtstamp, rev, cross_year, raw_json, source_year)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    uid,
+                    ev.get("kind"),
+                    str(ev["start"]),
+                    str(ev.get("end") or ""),
+                    ev.get("rrule"),
+                    ev.get("owner"),
+                    ev.get("deadline"),
+                    ev.get("status"),
+                    ev.get("summary"),
+                    json.dumps(ev.get("categories") or [], ensure_ascii=False),
+                    json.dumps(ev.get("aliases") or [], ensure_ascii=False),
+                    ev.get("tzid"),
+                    ev.get("dtstamp"),
+                    str(ev.get("rev")) if ev.get("rev") is not None else None,
+                    str(ev.get("crossYear")) if ev.get("crossYear") else None,
+                    json.dumps(ev, ensure_ascii=False),
+                    _year_of(str(ev["start"])),
+                ),
+            )
+            for alias in ev.get("aliases") or []:
+                con.execute(
+                    "INSERT OR IGNORE INTO calendar_aliases (alias, uid) VALUES (?,?)",
+                    (str(alias), uid),
+                )
+        con.execute("COMMIT")
+    except BaseException:
+        con.rollback()
+        raise
+    finally:
+        con.close()
+    state_db.mirror_calendar_index(workspace)
+    return len(events_list)
+
+
+def _row_to_event(row: sqlite3.Row) -> dict[str, Any]:
+    return cast("dict[str, Any]", json.loads(row["raw_json"]))
+
+
+def _read_session(workspace: Path) -> tuple[sqlite3.Connection | None, bool]:
+    """打开索引读连接：返回 (连接, 是否统一库)；都没有时连接为 None。"""
+    return state_db.calendar_read_connection(workspace)
+
+
+def all_events(workspace: Path) -> list[dict[str, Any]]:
+    """从索引读全部事件；索引缺失 / 损坏时返回空列表（不抛栈）。"""
+    con, unified = _read_session(workspace)
+    if con is None:
+        return []
+    try:
+        table = state_db.calendar_table(unified, "events")
+        rows = con.execute(f"SELECT raw_json FROM {table} ORDER BY start, uid").fetchall()
+        return [_row_to_event(r) for r in rows]
+    except (sqlite3.Error, ValueError, TypeError, KeyError):
+        return []
+    finally:
+        con.close()
+
+
+def get_event(workspace: Path, uid: str) -> dict[str, Any] | None:
+    con, unified = _read_session(workspace)
+    if con is None:
+        return None
+    try:
+        table = state_db.calendar_table(unified, "events")
+        row = con.execute(f"SELECT raw_json FROM {table} WHERE uid = ?", (uid,)).fetchone()
+        return _row_to_event(row) if row else None
+    except (sqlite3.Error, ValueError, TypeError, KeyError):
+        return None
+    finally:
+        con.close()
+
+
+def events_for_year(workspace: Path, year: int) -> list[dict[str, Any]]:
+    con, unified = _read_session(workspace)
+    if con is None:
+        return []
+    try:
+        table = state_db.calendar_table(unified, "events")
+        rows = con.execute(
+            f"SELECT raw_json FROM {table} WHERE source_year = ? ORDER BY start, uid",
+            (year,),
+        ).fetchall()
+        return [_row_to_event(r) for r in rows]
+    except (sqlite3.Error, ValueError, TypeError, KeyError):
+        return []
+    finally:
+        con.close()
+
+
+def find_uid(workspace: Path, alias: str) -> str | None:
+    con, unified = _read_session(workspace)
+    if con is None:
+        return None
+    try:
+        table = state_db.calendar_table(unified, "aliases")
+        row = con.execute(f"SELECT uid FROM {table} WHERE alias = ?", (alias,)).fetchone()
+        return str(row[0]) if row else None
+    except (sqlite3.Error, ValueError, TypeError, KeyError):
+        return None
+    finally:
+        con.close()
+
+
+def diff_with_source(workspace: Path) -> list[str]:
+    """比对索引与直扫 ``.ics``，返回不一致描述列表；空列表 = 逐条一致。"""
+    source = {str(ev["uid"]): ev for ev in _source_events(workspace)}
+    indexed = {str(ev["uid"]): ev for ev in all_events(workspace)}
+    problems: list[str] = []
+
+    for uid in sorted(set(indexed) - set(source)):
+        problems.append(f"索引存在但 .ics 缺失（陈旧记录，以 .ics 为准）：{uid}")
+    for uid in sorted(set(source) - set(indexed)):
+        problems.append(f".ics 存在但索引缺失（需 rebuild）：{uid}")
+    for uid in sorted(set(source) & set(indexed)):
+        s, i = source[uid], indexed[uid]
+        for key in _COMPARE_KEYS:
+            if s.get(key) != i.get(key):
+                problems.append(f"{uid} 字段 {key} 不一致：索引={i.get(key)!r}，.ics={s.get(key)!r}")
+    return problems
+
+
+def warn_stale(workspace: Path) -> None:
+    """发现索引与 ``.ics`` 不一致时往 stderr 留一行可读告警；不修复、不反写真相。"""
+    problems = diff_with_source(workspace)
+    for problem in problems:
+        print(f"calindex: 索引与 .ics 不一致，以 .ics 为准 —— {problem}", file=sys.stderr)
+
+
+# ---------------------------------------------------------------------------
+# JSCalendar 迁移（原 rtc_jscalendar_migrate.py 并入，#182 P4）：旧目录真相 → JSC 对象账本
+# ---------------------------------------------------------------------------
+
+EVENTS_REL = Path("state") / "events.json"
+CAL_DIR_REL = Path("calendar")
+
+
+def _jsc_read_json(path: Path) -> dict[str, Any] | None:
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _legacy_sources(workspace: Path) -> list[Path]:
+    """需要归档的旧真相文件：影子账本 + 整年 .ics 导出层。"""
+    sources: list[Path] = []
+    events_path = workspace / EVENTS_REL
+    if events_path.exists():
+        sources.append(events_path)
+    cal_dir = workspace / CAL_DIR_REL
+    if cal_dir.exists():
+        sources.extend(sorted(p for p in cal_dir.glob("*.ics") if p.is_file()))
+    return sources
+
+
+def _catalog_legacy(workspace: Path) -> list[dict[str, Any]]:
+    """读待迁移事件：已迁移工作区读当前 JSCalendar 账本，不回头读归档旧层。
+
+    未迁移时沿用旧口径：优先 .ics 真相层，缺省回退影子账本。
+    """
+    if store.is_migrated(workspace):
+        return store.load_catalog(workspace)
+    if ics.calendar_dir(workspace).exists():
+        return ics.load_all_events(workspace)
+    return events.all_events(events.load_events(workspace))
+
+
+def _routine_timezone(workspace: Path) -> str:
+    routine = _jsc_read_json(workspace / Path("rules") / "routines.json") or {}
+    tz = str(routine.get("timezone") or "").strip()
+    return tz or "Asia/Shanghai"
+
+
+def _rel_posix(path: Path, workspace: Path) -> str:
+    """workspace 内相对路径，统一用 POSIX 斜杠（跨平台一致）。"""
+    return path.relative_to(workspace).as_posix()
+
+
+def jsc_plan_migration(workspace: Path) -> dict[str, Any]:
+    """只读计划：算出将迁移的事件与将归档的旧文件，不写盘。"""
+    legacy = _catalog_legacy(workspace)
+    sources = _legacy_sources(workspace)
+    archived = [
+        {"source": _rel_posix(p, workspace), "sha256": _sha256(p), "exists": p.exists()} for p in sources
+    ]
+    return {
+        "dryRun": True,
+        "legacyEvents": len(legacy),
+        "jscEvents": len(legacy),
+        "archived": archived,
+        "migrated": store.is_migrated(workspace),
+    }
+
+
+def _load_manifest(workspace: Path) -> dict[str, Any]:
+    path = store.manifest_path(workspace)
+    data = _jsc_read_json(path)
+    return data if isinstance(data, dict) else {"entries": []}
+
+
+def _save_manifest(workspace: Path, manifest: dict[str, Any]) -> None:
+    path = store.manifest_path(workspace)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"
+    path.write_text(payload, encoding="utf-8", newline="\n")
+
+
+def jsc_apply_migration(workspace: Path, *, dry_run: bool = False) -> dict[str, Any]:
+    """投影旧目录事件到 JSC 账本，并归档旧真相文件。
+
+    ``dry_run=True`` 只返回计划，不写任何文件。已迁移工作区重跑不改写账本，
+    仅补拷缺失的归档来源并刷新归档清单，保留迁移后的编辑与新增事件。
+    """
+    plan = jsc_plan_migration(workspace)
+    if dry_run:
+        return plan
+
+    already_migrated = store.is_migrated(workspace)
+    legacy = _catalog_legacy(workspace)
+    time_zone = _routine_timezone(workspace)
+
+    if already_migrated:
+        # 已迁移：当前 JSCalendar 账本才是真相，重跑只补归档，绝不拿旧 .ics / 旧影子
+        # 重建覆盖迁移后的编辑。
+        converted = len(legacy)
+    else:
+        envelope = store.empty_envelope()
+        converted = 0
+        for old in legacy:
+            try:
+                jsc_event = store.legacy_to_jsc(old, time_zone=time_zone)
+            except Exception:
+                # 单条投影失败不阻断整批；坏对象不进真相层，留痕到审计由调用方补。
+                continue
+            store.upsert_event(envelope, jsc_event)
+            converted += 1
+        store.save_store(workspace, envelope)
+
+    # 归档：复制不删除；已在 manifest 里的来源跳过，保证幂等。
+    manifest = _load_manifest(workspace)
+    entries: list[dict[str, Any]] = list(manifest.get("entries") or [])
+    seen = {e["source"] for e in entries}
+    legacy_root = store.legacy_dir(workspace)
+
+    for source in _legacy_sources(workspace):
+        rel = _rel_posix(source, workspace)
+        if rel in seen:
+            continue
+        target = legacy_root / source.relative_to(workspace)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+        entries.append(
+            {
+                "source": rel,
+                "sha256": _sha256(source),
+                "archived": target.relative_to(workspace).as_posix(),
+                "archivedAt": rtc_clock.now().astimezone().isoformat(),
+            }
+        )
+        seen.add(rel)
+
+    manifest["entries"] = entries
+    manifest["migratedAt"] = rtc_clock.now().astimezone().isoformat()
+    manifest["version"] = 1
+    _save_manifest(workspace, manifest)
+
+    return {
+        "dryRun": False,
+        "legacyEvents": len(legacy),
+        "jscEvents": converted,
+        "archived": [
+            {"source": e["source"], "archived": e["archived"], "sha256": e["sha256"]} for e in entries
+        ],
+        "migrated": True,
+    }
+
+
+def jsc_main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Migrate legacy catalog to JSCalendar ledger (#182 P4)")
+    parser.add_argument("--workspace", required=True, help="工作区目录")
+    parser.add_argument("--apply", action="store_true", help="真跑；缺省为 dry-run")
+    args = parser.parse_args(argv)
+
+    workspace = Path(args.workspace).resolve()
+    report = jsc_apply_migration(workspace, dry_run=not args.apply)
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="rtc_migrate", description="L2 P1 迁移骨架：旧窗口投影到事件影子账本")
     ap.add_argument("--workspace", required=True)
@@ -681,13 +1090,21 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="P2：迁移到 .ics 源真相 + 索引（默认仍投影 events.json 影子账本）",
     )
+    ap.add_argument(
+        "--jsc",
+        action="store_true",
+        help="#182 P4：旧目录真相 → JSCalendar 对象账本迁移（原 rtc_jscalendar_migrate.py 入口）",
+    )
     ap.add_argument("--as-of", help="模板级投影参考日 YYYY-MM-DD（默认今天）")
     args = ap.parse_args(argv)
 
     workspace = Path(args.workspace)
     try:
         as_of = date.fromisoformat(args.as_of) if args.as_of else None
-        if args.to_ics:
+        if args.jsc:
+            # --jsc：原 rtc_jscalendar_migrate.py 入口；--apply 真跑，缺省 dry-run。
+            result = jsc_apply_migration(workspace.resolve(), dry_run=not args.apply)
+        elif args.to_ics:
             backup_dir = Path(args.backup_dir) if args.backup_dir else workspace / "state" / "migrate-backup"
             if args.rollback:
                 result = rollback_ics(workspace, Path(args.rollback))
