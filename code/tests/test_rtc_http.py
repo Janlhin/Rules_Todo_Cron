@@ -26,6 +26,7 @@ from unittest import mock
 CODE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(CODE))
 
+import rtc_clock  # noqa: E402
 import rtc_http  # noqa: E402
 
 GATEWAY_COMMANDS = (
@@ -186,6 +187,34 @@ class RtcHttpCase(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         rc, _, err = self._core_cli(ws, "due", "--now", f"{day}T07:01:00+08:00")
         self.assertEqual(rc, 0, err)
+
+
+class NowContractTest(RtcHttpCase):
+    """缝 B `now` 响应契约：params.data.clock.calibrated 必含（OpenPrism#266 /api/tzinfo 消费）。
+
+    --json 类命令统一把核的 JSON 读数包在 params.data（rtc_http.py 信封）；
+    clock.calibrated 是强制字段（bool，不缺省），false = 降级本机墙钟（docs/ntp-clock.md §6）。
+    """
+
+    def test_now_params_data_carries_calibrated_flag(self) -> None:
+        status, body = self._rpc("now", {})
+        self.assertEqual(status, 200)
+        self._assert_success_shape(body)
+        self.assertEqual(body["code"], "NOW_OK")
+        data = body["params"]["data"]
+        self.assertIsInstance(data.get("date"), str)
+        clock = data["clock"]
+        self.assertIsInstance(clock, dict)
+        self.assertIsInstance(clock.get("calibrated"), bool)
+
+    def test_now_degrades_with_calibrated_false_when_clock_unavailable(self) -> None:
+        with mock.patch.object(rtc_clock, "now", side_effect=rtc_clock.ClockUnavailable("no source")):
+            status, body = self._rpc("now", {})
+        self.assertEqual(status, 200)
+        self._assert_success_shape(body)
+        clock = body["params"]["data"]["clock"]
+        self.assertIs(clock["calibrated"], False)
+        self.assertEqual(clock["source"], "local-clock")
 
 
 class ContractTest(RtcHttpCase):
