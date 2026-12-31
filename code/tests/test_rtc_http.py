@@ -177,7 +177,11 @@ class RtcHttpCase(unittest.TestCase):
         self.assertEqual(body["code"], code)
         self.assertIsInstance(body.get("message"), str)
 
-    def _prepare_ringing(self, ws: Path, day: str = "2026-12-31") -> None:
+    def _prepare_ringing(self, ws: Path, day: str | None = None) -> None:
+        # 默认锚定真实今天（上海时区）：写死日期会在跨日/跨年后与 ack 的真实时钟错位
+        # （2026-12-31 锚定在 2027-01-01 起被核以「计划日期与结束窗口不符」拒绝）。
+        if day is None:
+            day = datetime.now(SHANGHAI).date().isoformat()
         rc, _, err = self._core_cli(ws, "plan", "--now", f"{day}T06:00:00+08:00")
         self.assertEqual(rc, 0, err)
         rc, _, err = self._core_cli(ws, "due", "--now", f"{day}T07:01:00+08:00")
