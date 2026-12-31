@@ -1,8 +1,8 @@
 # code — 确定性脚本
 
-这一层只放**不依赖模型**的代码。`rtc.py` 是入口，实现按职责分成多个模块 + 一个 Node 旁路（下表只列主链路，**非穷举**；完整清单以 `code/` 目录下实际文件为准）。
+这一层只放**不依赖模型**的代码。`rtc.py` 是入口，实现按职责分成多个模块（下表只列主链路，**非穷举**；完整清单以 `code/` 目录下实际文件为准）。
 
-> 状态口径：下列 L2 模块（events / ics / calindex / migrate / event_cmd / query / occurrence / rrule / nlu 周期分支）属 #116 旧 `.ics` 设计层，已随 #117–#124 落 main。#182 已改方向：JSCalendar（RFC 8984）对象为模型真相，ICS（RFC 5545）仅作导出/交换出口；#182 P3（JSCalendar↔ICS 转换，#229）与 P4（账本全量替换，#230）已合入并接线，`rtc_jscalendar*.py` 已进入读写 / 迁移 / 导出链路（#325 两处缺陷由 PR #326 / #327 跟踪，未合并）。
+> 状态口径：下列 L2 模块（events / ics / calindex / migrate / event_cmd / query / occurrence / rrule / nlu 周期分支）属 #116 旧 `.ics` 设计层，已随 #117–#124 落 main。#182 已改方向：JSCalendar（RFC 8984）对象为模型真相，ICS（RFC 5545）仅作导出/交换出口；#182 P3（JSCalendar↔ICS 转换，#229）与 P4（账本全量替换，#230）已合入并接线，`rtc_jscalendar*.py` 已进入读写 / 迁移 / 导出链路（#325 两处缺陷已由 PR #326 / #327 修复并合入）。
 
 | 文件 | 角色 | 依赖 |
 |---|---|---|
@@ -300,7 +300,7 @@ python code/tests/test_rtc.py                          # 直接跑
 python -m unittest discover -s code/tests -v           # 或用 discover
 ```
 
-零外部依赖，只用标准库。契约相关的用例（按测试模块计 3 个：`test_rtc.py`、`test_events_p1.py`、`test_migrate_ics.py`）需要 `jsonschema`，没装就自动跳过。
+零外部依赖，只用标准库。契约相关的用例（按测试模块计 6 个：`test_events_p1.py`、`test_jscalendar.py`、`test_log_contract.py`、`test_migrate_ics.py`、`test_month_rule.py`、`test_rtc.py`）需要 `jsonschema`，没装就自动跳过。
 
 改了 `rtc.py` 或契约之后先跑这个；**新增行为必须配一条用例**。
 

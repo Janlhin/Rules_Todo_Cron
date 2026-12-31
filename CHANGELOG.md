@@ -23,6 +23,7 @@
 
 ### Fixed
 
+- 2026-12-31：清理过时文档引用与文档索引：`AGENTS.md` 强制入口的死代码检查命令补上与 `scripts/verify.ps1` 一致的 `--ignore-names row_factory,now_context,ics_escape`（原命令在当前 main 上命中 2 项并退出 3）；`code/README.md` 去掉已删除的 `metrics.mjs`（Node 旁路）说明、`#325` 两处缺陷更正为已由 PR #326 / #327 修复并合入、`jsonschema` 测试模块数改为实际的 6 个；默认 `AGENTS.md` 模板的命令白名单移除 `metrics.mjs`，`docs/attribution.md` 标注该模块已删除；`docs/README.md` 补登 `host-oneshot.md` / `ntp-clock.md` / `state-rtc-db.md` 三个条目；README 的 `code/` 模块数由 38 改为 39。
 - 2026-12-07：事件与时刻表的写路径接通 `calendar/<YYYY>.ics`：`create` / `edit` / `complete` / `cancel`（含 undo）与 `set-time` / `add-window --update` / `disable` / `enable` / `postpone` / `cancel` / `complete` 落账后立即双写，沿用原 `UID` / 别名；此前只有迁移与 export 会碰 `.ics`，新建事件导不出（实测 3 条只出 2 条）（issue #160）。
 - 2026-12-07：`.ics` 导出三处修正：`SUMMARY` 取 `title` 而不是落成 `UID`；`DTSTART` / `DTEND` 带 `TZID` 或换算正确的 UTC `Z`，不再写「墙钟 + Z」（导入手机日历整体偏 8 小时）；周期事件的 VEVENT 只表达定义，不再把当日 `STATUS` / `X-RTC-STATUS` 写进日程（issue #160）。
 - 2026-12-07：`export` 与影子账本逐条对账，漂移时退出 `3` 并逐条列出缺 / 旧条目，不再静默少导；12-05 之前没有 `title` 的 legacy 影子事件由 `rebuild-ics` 从 `.ics` 的 `SUMMARY` 回填，标题为空不再被误判成漂移（issue #160）。
