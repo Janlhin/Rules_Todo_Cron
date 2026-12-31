@@ -268,8 +268,8 @@ def _read_lines(p: Path) -> list[str]:
         # 坏 gzip / 截断分片不拖垮整条回放流，留一行诊断。
         print(f"audit: 分片 {p.name} 读取失败（{type(e).__name__}: {e}），已跳过", file=sys.stderr)
         return []
-    # 只按 \n 分行：splitlines() 会切开合法 JSON 字符串里的 U+2028/U+2029。
-    return [line[:-1] if line.endswith("\r") else line for line in text.split("\n")]
+    # 只按 \n 分行：splitlines() 会切开合法 JSON 字符串里的 U+2028/U+2029（#381）。
+    return logcontract.split_lines(text)
 
 
 def read_events(path: Path | None = None) -> list[dict[str, Any]]:

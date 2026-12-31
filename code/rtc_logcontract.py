@@ -240,6 +240,17 @@ def normalize(raw: Any, component: str | None = None) -> dict[str, Any] | None:
     return legacy_record
 
 
+def split_lines(text: str) -> list[str]:
+    """JSONL 唯一分行口径：只认 ``\\n`` 换行，并去掉行尾 ``\\r``。
+
+    不能用 ``str.splitlines()``：它会把 JSON 字符串里合法的 U+2028 / U+2029 /
+    U+0085 / ``\\x0b`` / ``\\x0c`` 也当换行，一条完整记录被腰斩成两段——读取端
+    ``json.loads`` 失败后静默丢行，``verify_stream`` 还报出两条虚假 ``half-line``
+    且行号错位（issue #381）。
+    """
+    return [line[:-1] if line.endswith("\r") else line for line in text.split("\n")]
+
+
 def _attach_timestamp_alias(component: str, record: dict[str, Any]) -> None:
     """旧时间键别名：audit 用 ``ts``，time-read / delivery 用 ``at``。"""
     alias = "ts" if component == COMPONENT_AUDIT else "at"
@@ -299,7 +310,7 @@ def verify_stream(path: Path, stream: str) -> VerifyReport:
         prefix = f"[{label}] " if label else ""
         if content.startswith("\ufeff"):
             report.defects.append(Defect(1, "bom", f"{prefix}日志文件带 UTF-8 BOM（契约要求无 BOM）"))
-        for lineno, raw in enumerate(content.splitlines(), start=1):
+        for lineno, raw in enumerate(split_lines(content), start=1):
             if not raw.strip():
                 continue
             try:
