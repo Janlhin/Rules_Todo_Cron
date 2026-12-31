@@ -7,7 +7,7 @@ description: 每日 {{CUTOVER_TIME}} 日切。归档昨天完成项、把到期�
 
 每天 {{CUTOVER_TIME}} 跑一次（`isolated` 会话）。**必须早于 {{WAKE_TIME}} 第一次响铃。**
 
-任务清单以 `state/tasks.db` 为唯一真相；只读导出视图是 `state/export/tasks.md`（#384：不在工作区根），**不要手改**。
+任务清单以 `state/rtc.db` 的 `tasks` 表为唯一真相（`state/tasks.db` 为兼容镜像）；只读导出视图是 `state/export/tasks.md`（#384：不在工作区根），**不要手改**。
 
 ## §0 幂等
 
@@ -30,7 +30,7 @@ description: 每日 {{CUTOVER_TIME}} 日切。归档昨天完成项、把到期�
 
 | 文件 | 写什么 |
 |---|---|
-| `state/tasks.db` | 任务唯一真相；增删改、完成/撤销、每日实例化都走 `rtc tasks` 命令 |
+| `state/tasks.db` | 任务库兼容镜像（唯一真相在 `state/rtc.db` 的 `tasks` 表）；增删改、完成/撤销、每日实例化都走 `rtc tasks` 命令 |
 | `state/export/tasks.md` | 只读导出视图（缓存），由命令每次写库后重新生成并置只读；**不要手改**，手改不会回写库；工作区根不再放 `tasks.md` |
 | `state/alarms.json` | 整份重写（你是唯一有这个权限的角色） |
 

@@ -443,7 +443,7 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 
 `list` 的筛选语义与 #112（`history` / `schedule` / `stats` 的 `--q` / `--kind`）对齐：关键词大小写不敏感子串、多条件 AND；两边实现待 #112 收敛后合并到同一匹配函数。P6 事件侧 `--kind` 取值为事件枚举 `once` / `recurring`；旧窗口行由 `type` 映射（`oneoff` / `appointment` → `once`，其余 → `recurring`）。
 
-## 5h. 任务清单：`state/rtc.db` / `state/tasks.db` 为唯一真相，`state/export/tasks.md` 为只读导出视图（#146 / #384）
+## 5h. 任务清单：`state/rtc.db` 的 `tasks` 表为唯一真相（`state/tasks.db` 为兼容镜像），`state/export/tasks.md` 为只读导出视图（#146 / #384）
 
 - **真相在库**：任务身份、标题、日期、时刻、分类、状态、完成时间全部落在 SQLite 表 `tasks`（沿用宿主既有字段与约束）；
 - **只读导出缓存（#384）**：导出视图由代码每次写库后从库重新生成到 `state/export/tasks.md`（**不再放工作区根**），写完置只读（下次覆盖前临时去只读位、写完恢复）；安装器不再在工作区根生成 `tasks.md`。人可读、**不要手改**——手改不回写库，下次导出即被覆盖。

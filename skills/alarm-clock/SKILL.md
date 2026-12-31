@@ -518,7 +518,7 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} metrics report
 | 用户说 | 落到哪 | 怎么落 |
 |---|---|---|
 | 「今天下午去医院」这类**当天情况** | `{{STATE_DIR}}/notes/<今天>.md` | 追加一行（`- 下午去医院`），一天一个文件，不覆盖已有内容 |
-| 「明天要交周报」这类**未来的事** | 任务库 `state/tasks.db` 的 Today（只读导出视图 `state/export/tasks.md`） | 走 `daily-task-manager` 技能，别另建清单 |
+| 「明天要交周报」这类**未来的事** | 任务库（唯一真相在 `state/rtc.db` 的 `tasks` 表）的 Today（只读导出视图 `state/export/tasks.md`） | 走 `daily-task-manager` 技能，别另建清单 |
 | 「这条别提醒了」 | `rules/routines.json` | 走 `cancel` / `disable` 命令，**不是** notes |
 
 - `notes/` 是**只追加**的流水，不是待办清单；别把它当第二个 `state/export/tasks.md`

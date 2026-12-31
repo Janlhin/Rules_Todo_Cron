@@ -49,7 +49,7 @@ python install.py --workspace {{WORKSPACE_DIR}} --yes
 {{WORKSPACE_DIR}}/
   rules/routines.json     时刻表（唯一「何时响」真相源，安装器生成；rules/routines.example.md 是填写说明）
   state/rtc.db            运行唯一真相（账本 / 任务 / 事件 / 历史 / 审计 / 回执，详见 docs/state-rtc-db.md）
-  state/export/tasks.md   任务导出视图（只读缓存；真相在 state/rtc.db 的 tasks 表，增删走 rtc tasks）
+  state/export/tasks.md   任务导出视图（只读缓存，首次 rtc tasks export 后生成；真相在 state/rtc.db 的 tasks 表，增删走 rtc tasks）
   calendar/<YYYY>.ics     RFC 5545 导出出口（不是内部真相）
 ```
 

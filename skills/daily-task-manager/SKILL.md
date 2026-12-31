@@ -1,11 +1,11 @@
 ---
 name: daily-task-manager
-description: 任务增删改。把用户口述的事项落进 state/tasks.db 唯一真相库，同轮更新状态，不建 cron、不另起清单。
+description: 任务增删改。把用户口述的事项落进 state/rtc.db 的 tasks 表唯一真相（state/tasks.db 为兼容镜像），同轮更新状态，不建 cron、不另起清单。
 ---
 
 # Daily Task Manager
 
-唯一真相源：`{{WORKSPACE_DIR}}/state/tasks.db`（统一库 `state/rtc.db` 的 tasks 表）。导出视图在只读缓存 `{{WORKSPACE_DIR}}/state/export/tasks.md`（#384：不再放工作区根，文件只读），**不要手改**——手改不会回写库，下次导出就被覆盖。
+唯一真相源：`{{WORKSPACE_DIR}}/state/rtc.db` 的 `tasks` 表（`state/tasks.db` 为兼容镜像）。导出视图在只读缓存 `{{WORKSPACE_DIR}}/state/export/tasks.md`（#384：不再放工作区根，文件只读），**不要手改**——手改不会回写库，下次导出就被覆盖。
 
 ## §0 系统已经装好，你不是调度器（先读这段）
 
@@ -14,7 +14,7 @@ RTC 分成两层：**判断与写入**由代码做，**定时触发**由宿主�
 - 执行脚本：`{{CODE_DIR}}/rtc.py`；一次性提醒入口 `{{CODE_DIR}}/rtc_once.py`
 - 运行时配置：`{{WORKSPACE_DIR}}/rules/routines.json`（**只读**；改时刻走 `alarm-clock` 的 `set-time`）
 - 定时任务：宿主侧 `rtc-plan` / `rtc-due` 两条 no-agent 脚本，**不调模型**
-- 本技能的地盘只有：`{{WORKSPACE_DIR}}/state/tasks.db`（经 `rtc tasks` 命令读写）
+- 本技能的地盘只有：`{{WORKSPACE_DIR}}/state/rtc.db` 的 `tasks` 表（`state/tasks.db` 为兼容镜像，经 `rtc tasks` 命令读写）
 
 硬规矩：
 

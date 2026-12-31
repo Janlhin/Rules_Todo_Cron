@@ -92,7 +92,7 @@
 │   state/jscalendar.json L2 事件定义账本（JSCalendar 对象真相；#182 P4）│
 │   state/events.json     旧影子账本（迁移后归档 state/legacy/，不再双写）│
 │   state/intents.json    意图旁路（取消/确认 vs 账本核对）│
-│   state/tasks.db        任务清单 SQLite（唯一真相源）      │
+│   state/tasks.db        任务清单 SQLite（兼容镜像，真相在 rtc.db 的 tasks 表）│
 │   state/export/tasks.md 任务导出视图（只读缓存，由库生成；#384）│
 │   errors.md             人的东西                             │
 └─────────────────────────────────────────────────────────┘
