@@ -1,8 +1,9 @@
-# tasks.example.md — 要做什么
+# tasks.example.md — 导出视图参考模板
 
-> **本文件是从 `state/tasks.db` 导出的视图**；任务唯一真相在任务库，增删改走 `rtc tasks` 命令，
-> 手改本文件不会回写库。机器可读契约见 `contract/task.schema.json`。
-> 最后更新：`{{DATE}}`
+> 参考模板，**不再部署到工作区根**（#384）：导出视图由 `rtc tasks export` 生成到只读缓存
+> `state/export/tasks.md`（写完置只读），不再放工作区根。
+> 任务唯一真相在任务库（`state/rtc.db` 的 `tasks` 表 / `state/tasks.db` 兼容镜像），
+> 增删改走 `rtc tasks` 命令，手改导出视图不会回写库。机器可读契约见 `contract/task.schema.json`。
 
 ---
 
@@ -70,4 +71,4 @@
 
 **谁能改**：主会话、`daily-task-manager`、日切。提醒与播报技能**只读**。
 
-**归档**：完成 / 跳过的条目保留在 `state/tasks.db`（`done` / `skipped`），不进 `tasks.md` 导出视图；不要手工搬行或另写 `tasks-completed.md`。
+**归档**：完成 / 跳过的条目保留在 `state/tasks.db`（`done` / `skipped`），不进导出视图（`state/export/tasks.md`）；不要手工搬行或另写 `tasks-completed.md`。

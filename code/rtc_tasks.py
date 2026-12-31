@@ -3,8 +3,9 @@
 分工口径（与 ``docs/behavior-contract.md`` 同一份契约的代码侧渲染）：
 
 - **真相在库**：任务的身份、标题、日期、时刻、分类、状态、完成时间全部落在
-  统一账本 SQLite 表 ``tasks``；``tasks.md`` 由代码每次写库后从库重新生成，人可以读、
-  **不要手改**——手改不会回写库，下次导出就被覆盖。
+  统一账本 SQLite 表 ``tasks``；导出视图由代码每次写库后从库重新生成，落在
+  **只读缓存目录** ``state/export/tasks.md``（#384：不再放工作区根，写完置只读），
+  人可以读、**不要手改**——手改不会回写库，下次导出就被覆盖。
 - **状态枚举**：``open`` / ``done`` / ``skipped``。``done`` 写 ``done_ts``；
   ``undo`` 恢复 ``open`` 并清空 ``done_ts``。
 - **写入原子**：一次写操作一个 ``BEGIN IMMEDIATE`` 事务，失败整体回滚；
@@ -20,13 +21,18 @@
 旧测试 / 外部脚本仍能直接只读它；旧库被外部直接改动时本次读旧库，下一次写再收编。
 表结构沿用宿主既有字段与约束（id/title/due_date/start_time/end_time/
 category/status/done_ts/source/created_ts/updated_ts）。
+
+旧工作区根的 ``tasks.md``（#384 之前的工作区）：只作为 ``migrate`` 的导入来源；
+迁移完成后归档到 ``state/legacy/``，工作区根不再留可手写的清单。
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import re
+import shutil
 import sqlite3
 import sys
 import uuid
@@ -40,6 +46,10 @@ import rtc_core as core
 import rtc_db as state_db
 
 TASKS_MD_NAME = "tasks.md"
+# 只读缓存目录（相对工作区）：导出视图不再放工作区根（#384）。
+EXPORT_DIR_PARTS = ("state", "export")
+EXPORT_MODE = 0o444
+WRITABLE_MODE = 0o644
 
 STATUS_OPEN = "open"
 STATUS_DONE = "done"
@@ -65,13 +75,19 @@ _SECTION_DAILY = "## 每日固定"
 _EXPORT_HEADER = (
     "# tasks\n"
     "\n"
-    "> 本文件由 `rtc tasks export` 从 `state/tasks.db` 生成；手工修改不会回写。\n"
-    "> 打勾请用 `rtc tasks done <id>`（会写库并进审计），不要直接改这里。\n"
+    "> 本文件由 `rtc tasks export` 从 `state/rtc.db` 的任务库生成，并置为只读（缓存视图）；\n"
+    "> 手工修改不会回写，下次导出即被覆盖。打勾请用 `rtc tasks done <id>`（会写库并进审计）。\n"
     "\n"
 )
 
 
 def tasks_md() -> Path:
+    """导出视图路径：只读缓存目录 `state/export/tasks.md`（#384，不再放工作区根）。"""
+    return core.WORKSPACE.joinpath(*EXPORT_DIR_PARTS, TASKS_MD_NAME)
+
+
+def legacy_tasks_md() -> Path:
+    """旧版工作区根的 `tasks.md`：只作 `migrate` 的导入来源与归档提示，不再是导出视图。"""
     return core.WORKSPACE / TASKS_MD_NAME
 
 
@@ -734,16 +750,37 @@ def _parse_legacy_markdown(text: str) -> list[dict[str, Any]]:
     return candidates
 
 
+def _archive_legacy_md(src: Path) -> Path:
+    """把旧工作区根的 tasks.md 移进 state/legacy/（不删内容，只换位置，幂等）。
+
+    目标已存在（之前归档过）时用带时间戳的名字，不覆盖旧档案；移动失败返回前抛 OSError。
+    """
+    legacy_dir = core.WORKSPACE / "state" / "legacy"
+    legacy_dir.mkdir(parents=True, exist_ok=True)
+    target = legacy_dir / TASKS_MD_NAME
+    if target.exists():
+        stamp = rtc_clock.now().astimezone().strftime("%Y%m%d-%H%M%S")
+        target = legacy_dir / f"tasks.{stamp}.md"
+        n = 2
+        while target.exists():
+            target = legacy_dir / f"tasks.{stamp}-{n}.md"
+            n += 1
+    shutil.move(str(src), str(target))
+    return target
+
+
 def migrate(*, dry_run: bool = False) -> dict[str, Any]:
-    """把旧 tasks.md 里缺失的任务幂等导入 DB；不删除任何既有行。
+    """把旧工作区根 tasks.md 里缺失的任务幂等导入 DB；不删除任何既有行。
 
     - 库已有同 id：跳过，保留 DB 行（尤其 3 条 done 不被覆盖）；
     - 重复执行：第二次不再插入；
-    - dry-run：只汇报将导入哪些，不建库不写库。
+    - dry-run：只汇报将导入哪些，不建库不写库，也不动旧文件；
+    - 非 dry-run 导入成功后，旧工作区根 tasks.md 归档到 ``state/legacy/``（#384：
+      工作区根不再留可手写的清单；导出视图改在只读缓存 ``state/export/tasks.md``）。
     """
-    md = tasks_md()
+    md = legacy_tasks_md()
     if not md.is_file():
-        return {"existing": 0, "inserted": [], "skipped": [], "dry_run": dry_run}
+        return {"existing": 0, "inserted": [], "skipped": [], "dry_run": dry_run, "archived": None}
     candidates = _parse_legacy_markdown(md.read_text(encoding="utf-8"))
 
     existing: dict[str, dict[str, Any]] = {}
@@ -800,7 +837,20 @@ def migrate(*, dry_run: bool = False) -> dict[str, Any]:
 
     if inserted and not dry_run:
         _audit("tasks-migrate", "-", None, {"inserted": inserted, "skipped": skipped})
-    return {"existing": len(existing), "inserted": inserted, "skipped": skipped, "dry_run": dry_run}
+
+    archived: str | None = None
+    if not dry_run and md.is_file():
+        try:
+            archived = _archive_legacy_md(md).relative_to(core.WORKSPACE).as_posix()
+        except OSError:
+            archived = None  # 归档失败不丢数据：旧文件原样留着，导出时会给出提示
+    return {
+        "existing": len(existing),
+        "inserted": inserted,
+        "skipped": skipped,
+        "dry_run": dry_run,
+        "archived": archived,
+    }
 
 
 # ----------------------------------------------------------------- 导出视图
@@ -870,22 +920,36 @@ def render_markdown(rows: list[dict[str, Any]] | None = None, *, today: date | N
 
 
 def _write_export_view(md: Path, content: str) -> None:
-    """原子替换 tasks.md 视图；每次写用独立临时文件，失败时清理。"""
+    """原子替换只读导出视图；每次写用独立临时文件，失败时清理。
+
+    写完置只读（#384）：导出缓存人可读、不可顺手改。下次要覆盖时先临时去掉
+    只读位（Windows 不允许替换只读目标文件），替换成功后重新置只读。
+    """
     tmp = md.with_name(f".{md.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
     try:
         tmp.write_text(content, encoding="utf-8")
+        if md.exists():
+            with contextlib.suppress(OSError):
+                os.chmod(md, WRITABLE_MODE)
         os.replace(tmp, md)
+        os.chmod(md, EXPORT_MODE)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
 
 
 def export_markdown() -> Path:
-    """把 DB 重新生成到 tasks.md；写失败抛错由命令层兜底。"""
+    """把 DB 重新生成到只读缓存 `state/export/tasks.md`；写失败抛错由命令层兜底。"""
     md = tasks_md()
     md.parent.mkdir(parents=True, exist_ok=True)
     with core._exclusive_file_lock(md):
         _write_export_view(md, render_markdown())
+    if legacy_tasks_md().is_file():
+        print(
+            "tasks: 注意工作区根还有旧的 tasks.md（已不再使用，导出视图在 state/export/tasks.md）；"
+            "请运行 rtc tasks migrate 导入并归档，或确认无用后手动删除",
+            file=sys.stderr,
+        )
     return md
 
 
@@ -1019,7 +1083,10 @@ def run(args: argparse.Namespace) -> int:
                         stream.write(text)
                 return 0
             export_markdown()
-            print("tasks: tasks.md 已从 state/tasks.db 重新生成", file=sys.stderr)
+            print(
+                "tasks: 导出视图已更新：state/export/tasks.md（只读缓存，来自 state/rtc.db 任务库）",
+                file=sys.stderr,
+            )
             return 0
 
         if action == "show":
@@ -1161,6 +1228,12 @@ def run(args: argparse.Namespace) -> int:
                     print(f"  + {tid}")
                 return 0
             export_markdown()
+            if mig.get("archived"):
+                print(
+                    f"tasks: 旧工作区根 tasks.md 已归档到 {mig['archived']}；"
+                    "导出视图在 state/export/tasks.md（只读）",
+                    file=sys.stderr,
+                )
             print(
                 f"tasks: 迁移完成：导入 {len(mig['inserted'])} 条，"
                 f"保留既有 {mig['existing']} 条（跳过 {len(mig['skipped'])} 条）",
@@ -1185,7 +1258,7 @@ def run(args: argparse.Namespace) -> int:
 
 def register(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     """在 rtc_core 的子命令表里注册 ``tasks`` 命令面。"""
-    st = sub.add_parser("tasks", help="任务清单：DB 为唯一真相，tasks.md 为导出视图")
+    st = sub.add_parser("tasks", help="任务清单：DB 为唯一真相，导出视图 state/export/tasks.md（只读缓存）")
     st.add_argument(
         "tasks_action",
         choices=[

@@ -11,7 +11,7 @@
 
 | 用户在问 / 要做 | 读这个 |
 |---|---|
-| 今天要做什么、还剩什么 | `tasks.md` |
+| 今天要做什么、还剩什么 | `state/export/tasks.md`（只读导出视图） |
 | 响了吗、现在什么情况、刚才那条确认了没 | **本文件「今天的行程」区块**（自动生成，别问用户） |
 | 起了 / 好了 / 别响了 | `state/alarms.json` + `alarm-clock` 技能 |
 | 加 / 删 / 改任务 | `daily-task-manager` 技能 |
@@ -44,7 +44,7 @@
 | 要查什么 | 唯一位置 | 谁能写 |
 |---|---|---|
 | 什么时候响 | `rules/routines.*` | 只有人 |
-| 今天要做什么 | `state/tasks.db`（导出视图 `tasks.md`） | 主会话 / `daily-task-manager` / `daily-task-prep` |
+| 今天要做什么 | `state/tasks.db`（只读导出视图 `state/export/tasks.md`） | 主会话 / `daily-task-manager` / `daily-task-prep` |
 | 今天确认了没 | `state/alarms.json` | 日切（整份）/ 状态代码（字段级）/ 主会话（ack） |
 | 出过什么错 | `errors.md` | 任何会话，只追加 |
 | 已完成的历史 | `state/tasks.db`（`status` 为 `done` / `skipped`） | 日切 / 任务技能 |

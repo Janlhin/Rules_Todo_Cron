@@ -403,10 +403,14 @@ class TestScaffoldWorkspace(unittest.TestCase):
         for t in cfg["targets"]:
             self.assertNotEqual(Path(t).drive.upper(), src, f"{t} 落在源盘上，不算多盘备份")
 
-        for rel in ("AGENTS.md", "tasks.md", "errors.md"):
+        for rel in ("AGENTS.md", "errors.md"):
             path = ws / rel
             self.assertTrue(path.is_file(), f"工作区缺 {rel}")
             self.assertTrue(path.read_text(encoding="utf-8").strip(), f"{rel} 是空的")
+        self.assertFalse(
+            (ws / "tasks.md").exists(),
+            "安装器不得在工作区根生成 tasks.md（#384：导出视图在只读缓存 state/export/tasks.md）",
+        )
         agents = (ws / "AGENTS.md").read_text(encoding="utf-8")
         self.assertEqual(install.remaining_placeholders(agents), [], "AGENTS.md 里的路径占位符应当被填死")
 
@@ -475,8 +479,8 @@ class TestScaffoldWorkspace(unittest.TestCase):
         mine = json.loads(routine.read_text(encoding="utf-8"))
         mine["alarmWindows"][0]["start"] = "07:30"
         routine.write_text(json.dumps(mine, ensure_ascii=False), encoding="utf-8")
-        tasks = ws / "tasks.md"
-        tasks.write_text(tasks.read_text(encoding="utf-8") + "\n- [ ] 我的任务\n", encoding="utf-8")
+        errors = ws / "errors.md"
+        errors.write_text(errors.read_text(encoding="utf-8") + "\n我的错误记录\n", encoding="utf-8")
 
         out = self._run(Namespace(**vars(args)))
         self.assertIn("已存在，跳过", out)
@@ -485,7 +489,7 @@ class TestScaffoldWorkspace(unittest.TestCase):
             "07:30",
             "重装把用户改过的时刻表覆盖了",
         )
-        self.assertIn("我的任务", tasks.read_text(encoding="utf-8"), "重装把用户的任务清掉了")
+        self.assertIn("我的错误记录", errors.read_text(encoding="utf-8"), "重装把用户的文件清掉了")
 
     def test_force_overwrites_on_purpose(self):
         args = self._base()

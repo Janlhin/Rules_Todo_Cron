@@ -6,6 +6,7 @@
 
 1. 昨日执行结果（`state/alarms.json` 的 history 里 `date == 昨天`）
 2. 今日待办（任务库 `state/tasks.db` 的 Today 段未完成项；`tasks.md` 为导出视图）
+   # TODO(#388 后续): 待黄金基线更新后指向 state/export/tasks.md
 3. 用户口述（`state/notes/<昨天>.md`，模型据此写「备注」段）
 
 输出是一段紧凑的 Key-Value 素材；模型拿它 + `rules/formats.md` 的「汇报」版式
@@ -87,6 +88,7 @@ def build_material(workspace: Path, day: date) -> list[str]:
         lines.append("  （昨日没有任何执行记录）")
 
     lines.append("")
+    # TODO(#388 后续): 待黄金基线更新后指向 state/export/tasks.md
     lines.append("## Today 待办（tasks.md 的 Today 段，未完成）")
     tasks = brief._tasks_today(day)
     if tasks:

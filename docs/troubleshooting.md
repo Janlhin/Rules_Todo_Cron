@@ -316,7 +316,7 @@ hermes gateway restart   # 配置生效
 **里面装了什么**：`rules/routines.json`、`state/alarms.json`、`state/routine-seal.json`、
 全部 `state/schedule/*.json`、`state/backups/` 下程序自己写的三类 routines 底稿与
 `tasks.*.md` 底稿、**`state/metrics.db` 与它的文本导出 `state/metrics.sql`**、`state/tasks.db`（任务清单一致性快照）、
-`AGENTS.md`、`tasks.md`，以及 L2 的事件与追溯数据：
+`AGENTS.md`、旧工作区根的 `tasks.md`（若还在），以及 L2 的事件与追溯数据：
 
 - `calendar/<YYYY>.ics`：事件台账的 ICS 导出（旧层；#182 下 ICS 仅作出口，不是内部真相，有 `.ics` 才收）。
 - `state/history.db`：执行历史的 SQLite **一致性快照**；WAL 里已提交但还没 checkpoint 的
@@ -424,7 +424,7 @@ zip 只防「盘坏」，不防「机器没了 / 换电脑」。Git 主账本把
 }
 ```
 
-`dir` 是本地仓库（根目录放 `rules/`、`state/`、`calendar/`、`AGENTS.md`、`tasks.md`，
+`dir` 是本地仓库（根目录放 `rules/`、`state/`、`calendar/`、`AGENTS.md`（旧工作区根的 `tasks.md` 若还在也一并管），
 每天 commit；`archive/<日期>/` 只保留旧版历史，不再新增）。
 `remotes` 可以写多个，一次推多处；写远端名字（如 `origin`）就用仓库里已配好的 URL，
 也可以直接写 URL。
@@ -533,17 +533,19 @@ python code/rtc.py --workspace <工作区> status
 
 ---
 
-## 10. 任务清单（tasks.db / tasks.md）出问题了
+## 10. 任务清单（state/rtc.db / state/export/tasks.md）出问题了
 
-任务真相在 `state/tasks.db`；`tasks.md` 只是从库导出的视图，每次写库后由代码重新生成。
+任务真相在 `state/rtc.db` 的 `tasks` 表（`state/tasks.db` 是兼容镜像）；导出视图在**只读缓存** `state/export/tasks.md`（#384：不再放工作区根），每次写库后由代码重新生成并置只读。
 
-**tasks.md 看着乱 / 被手改坏**：不用回退 md，直接从库重新导出：
+**导出视图看着乱 / 被手改坏**：不用回退 md，直接从库重新导出：
 
 ```bash
 python code/rtc.py --workspace <工作区> tasks export
 ```
 
 手工改的 md 不会回写库，下次导出就被覆盖——增删改一律走 `rtc tasks` 命令。
+
+**旧工作区根的 `tasks.md` 怎么办（#384 升级）**：升级后导出视图改在 `state/export/tasks.md`，工作区根的旧 `tasks.md` 已不再使用。跑一次 `rtc tasks migrate` 会把旧文件里库里没有的条目导入库，并把旧文件归档到 `state/legacy/tasks.md`（重名加时间戳）；确认不需要旧内容也可以直接手动删除旧文件。旧文件还在时每次导出会在 stderr 提示去处（导出本身不搬动它）。
 
 **tasks.db 损坏 / 丢了**：库在每日 zip 与 git 归档里以 SQLite WAL 一致性快照收录（不只收主文件）。从最近一份备份恢复 `state/tasks.db` 即可；旧 `tasks.md` 底稿（`state/backups/tasks.*.md`）是切换到 DB 真相前的历史留痕，`touch-tasks` 兼容入口仍可留底稿，但不再是防丢主防线。
 

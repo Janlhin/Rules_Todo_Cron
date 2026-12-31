@@ -1662,7 +1662,7 @@ def _cmd_brief(args: argparse.Namespace) -> int:
 
 
 def _tasks_today(day: date) -> list[str]:
-    """按调用方已确定的日期读 DB 里未完成的条目（tasks.md 只是导出视图）。
+    """按调用方已确定的日期读 DB 里未完成的条目（导出视图在只读缓存 state/export/tasks.md）。
 
     库缺失 / 损坏 = 空列表，不算错误。
     """
@@ -1800,7 +1800,7 @@ def _static_report(routine: dict[str, Any], state: dict[str, Any], now: datetime
     if notes:
         lines.extend(f"- {x}" for x in notes[:5])
     elif tasks:
-        lines.append(f"tasks.md 今天还剩 {len(tasks)} 条待办")
+        lines.append(f"任务清单今天还剩 {len(tasks)} 条待办")
     else:
         lines.append("（无）")
     lines.append("💬 遗留建议：")
@@ -1847,7 +1847,7 @@ def build_digest(
     if hit["format"] == "follow":
         lines = [f"🔔 {_label_plain(hit, '🔔')} — {now.date().isoformat()} {stamp}"]
         lines.append("📋 今日待办：")
-        lines.extend(_bullets(tasks, "（tasks.md 里今天没有待办）"))
+        lines.extend(_bullets(tasks, "（任务清单里今天没有待办）"))
         lines.append("📈 进展：")
         lines.extend(
             _bullets([f"{_span_text(w)} 已确认" for w in tally["acked"]], "（还没有确认过任何一条）")
@@ -1872,9 +1872,9 @@ def build_digest(
         )
         lines.append("📝 备注：")
         if tasks:
-            lines.append(f"tasks.md 今天还剩 {len(tasks)} 条待办")
+            lines.append(f"任务清单今天还剩 {len(tasks)} 条待办")
         else:
-            lines.append("tasks.md 今天没有待办")
+            lines.append("任务清单今天没有待办")
         lines.append(f"📅 明日预告：{_tomorrow_line(routine, now.date())}")
         # 晚报时基自检行：正文之后、「今日闹钟」自检行之前（issue #208）。
         # 代码链路的 now 来自权威时钟，记为本次已回读；违规形态由 timeread 排版函数覆盖。
