@@ -11,7 +11,7 @@
 | 静态检查 | `python -m ruff check code install.py` | 退出码 0 |
 | 格式检查 | `python -m ruff format --check code install.py` | 退出码 0 |
 | 类型检查 | `python -m mypy code install.py` | 退出码 0 |
-| 死代码检查 | `python -m vulture code install.py --min-confidence 60 --ignore-names row_factory,now_context,ics_escape --exclude code/tests` | 退出码 0 |
+| 死代码检查 | `python -m vulture code install.py --min-confidence 60 --ignore-names row_factory,now_context,ics_escape,protocol_version,log_message,do_GET,do_POST --exclude code/tests` | 退出码 0 |
 | 重复代码检查 | `pwsh -NoLogo -NoProfile -File scripts/check-duplication.ps1` | 退出码 0（重复率 < 3%） |
 | 安装器冒烟 | `python install.py --workspace ./_smoke-ws --dry-run` | 退出码 0 |
 | 文档命令门禁 | `pwsh -NoLogo -NoProfile -File scripts/verify-docs.ps1` | 退出码 0 |
