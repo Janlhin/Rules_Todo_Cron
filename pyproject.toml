@@ -10,7 +10,7 @@ license = { text = "AGPL-3.0-only" }
 dev = [
     "jsonschema==4.26.0",
     "ruff==0.17.5",
-    "mypy==2.4.1",
+    "mypy==2.5.0",
     "coverage==7.17.3",
     "vulture==2.16",
     "pylint==4.2.1",
