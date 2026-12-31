@@ -4,7 +4,7 @@
     脚本基线门禁：仓库内不得出现 .cmd / .bat，也不得用 cmd 专有调用。
 .NOTES
     只扫「项目自写的东西」：CI、hooks、脚本、文档。第三方工具的启动层
-    （例如 npm 在 Windows 上经 cmd.exe 起脚本）属于豁免，需在 DECISIONS 登记。
+    （例如 npm 在 Windows 上经 cmd.exe 起脚本）属于豁免，需在 docs/decisions/ 登记。
 #>
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
