@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""RTC 十年模拟人生 — 十年级确定性模拟驱动（在副本上跑，不碰真实工作区）。
+"""RTC 长期模拟人生 — 可参数化 10/30/50/100 年级确定性驱动（在副本上跑，不碰真实工作区）。
 
 用法:
     python rtc10y.py --world baseline --profile baseline --seed 20261221
+    python rtc10y.py --world ny --profile dst_ny --seed 7 --years 30 --src-ws <ws>
     python rtc10y.py --world ny --profile dst_ny --seed 7 --start 2026-12-22 --end 2036-12-21
 
 做法:
@@ -19,6 +20,7 @@
 from __future__ import annotations
 
 import argparse
+import calendar
 import contextlib
 import io
 import json
@@ -43,6 +45,69 @@ def _nth_sunday(year: int, month: int, n: int) -> date:
     d = date(year, month, 1)
     offset = (6 - d.weekday()) % 7  # 6 = Sunday
     return d + timedelta(days=offset + (n - 1) * 7)
+
+
+def sim_years_end(start: date, years: int) -> date:
+    """按年数推导模拟结束日：start + years 年 - 1 天（2/29 起点在非闰年退到 2/28）。"""
+    if years < 1:
+        raise ValueError("years 必须 ≥ 1")
+    try:
+        anniversary = start.replace(year=start.year + years)
+    except ValueError:
+        anniversary = date(start.year + years, 2, 28)
+    return anniversary - timedelta(days=1)
+
+
+def sim_years_for_end(start: date, end: date) -> int:
+    """由 ``--end`` 反推模拟年数：取满足 ``sim_years_end(start, n) >= end`` 的最小 n（≥1）。
+
+    按日历年跨度（含 2/29 起点在非闰年退到 2/28 的规则）反推，避免 ``days // 365``
+    在多闰年或跨年边界上少算一年；要求 ``end >= start``。
+    """
+    if end < start:
+        raise ValueError(f"--end ({end.isoformat()}) 不能早于 --start ({start.isoformat()})")
+    years = max(1, end.year - start.year)
+    while sim_years_end(start, years) < end:
+        years += 1
+    return years
+
+
+def _sample_dates(dates: list[date], limit: int) -> list[date]:
+    """均匀抽样里程碑日期；``limit>=2`` 始终保留首尾，``limit==1`` 只保留首项；``limit<=0`` 全量。"""
+    if limit <= 0 or len(dates) <= limit:
+        return dates
+    if limit == 1:
+        return [dates[0]]
+    step = (len(dates) - 1) / (limit - 1)
+    return sorted({dates[round(i * step)] for i in range(limit)})
+
+
+def milestone_dates(
+    start: date, end: date, *, dst_ny: bool = False, limit_per_kind: int = 24
+) -> dict[str, list[str]]:
+    """生成跨年 / 闰日 / 多年 DST 切换里程碑日期（ISO 字符串，落在 [start, end] 内）。
+
+    - ``new_year``：每个 1 月 1 日（跨年边界）。
+    - ``leap_day``：每个 2 月 29 日（自动跳过 2100 这类非闰世纪年）。
+    - ``dst_gap`` / ``dst_dup``：美国规则下 3 月第 2 个周日（春跳空档）与 11 月第 1 个周日（秋回拨）。
+    长周期（30/50/100 年）按 ``limit_per_kind`` 均匀抽样，避免收尾检查随年数线性膨胀。
+    """
+    def within(d: date) -> bool:
+        return start <= d <= end
+
+    years = range(start.year, end.year + 1)
+    new_years = [date(y, 1, 1) for y in years if within(date(y, 1, 1))]
+    leap_days = [date(y, 2, 29) for y in years if calendar.isleap(y) and within(date(y, 2, 29))]
+    out = {
+        "new_year": [d.isoformat() for d in _sample_dates(new_years, limit_per_kind)],
+        "leap_day": [d.isoformat() for d in _sample_dates(leap_days, limit_per_kind)],
+    }
+    if dst_ny:
+        gaps = [d for d in (_nth_sunday(y, 3, 2) for y in years) if within(d)]
+        dups = [d for d in (_nth_sunday(y, 11, 1) for y in years) if within(d)]
+        out["dst_gap"] = [d.isoformat() for d in _sample_dates(gaps, limit_per_kind)]
+        out["dst_dup"] = [d.isoformat() for d in _sample_dates(dups, limit_per_kind)]
+    return out
 
 
 def _parse_minutes(raw: object) -> int | None:
@@ -109,13 +174,11 @@ class World:
         self.keep_fsync = bool(getattr(args, "keep_fsync", False))
         # ---- 续跑 / 提速（阶段二） ----
         self.resume = bool(getattr(args, "resume", False))
-        self.fast_metrics = not bool(getattr(args, "no_fast_metrics", False))
+        # --no-fast-metrics 已退化为空操作兼容开关：引擎原生增量同步始终生效。
+        self.fast_metrics = True
         self.cur_day: date | None = None
-        self.msync_memo_path = self.out / "metrics_sync_memo.json"
-        self.msync_memo: dict = {"files": {}}
         self.msync_fast_ms = 0.0
         self.msync_full_ms = 0.0
-        self._force_full_msync = False
         self._accel_done = False
         self.resume_info: dict = {}
         self.prev_stats: dict = {}
@@ -193,8 +256,11 @@ class World:
 
     # ------------------------------------------------------------------ 增量 metrics_sync 旁路
     def _install_metrics_bypass(self) -> None:
-        """把 rtc_metrics.metrics_sync 换成「只重扫变了的快照文件」的增量等价版，
-        metrics_dump 改成每周一次。两者只影响耗时，不改工作区数据（结果与全量版一致）。"""
+        """统计真实 metrics_sync 耗时；metrics_dump 改成每周一次以省旁路 I/O。
+
+        PR #258 起 rtc_metrics.metrics_sync 已原生按快照 (mtime_ns, size) 指纹增量同步
+        （指纹落统一库 meta 表），不再需要旧版进程内旁路；这里只做计时与每周 dump 节流。
+        """
         metrics = self.core.metrics
         self._orig_metrics_sync = metrics.metrics_sync
         self._orig_metrics_dump = metrics.metrics_dump
@@ -202,17 +268,8 @@ class World:
 
         def fast_sync(state):  # type: ignore[no-untyped-def]
             t0 = time.perf_counter()
-            if world.fast_metrics:
-                n = world._fast_metrics_sync(state)
-            else:
-                n = world._orig_metrics_sync(state)
+            n = world._orig_metrics_sync(state)
             world.msync_fast_ms = (time.perf_counter() - t0) * 1000.0
-            if world.fast_metrics:
-                try:
-                    world.msync_memo_path.write_text(
-                        json.dumps(world.msync_memo, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-                except OSError:
-                    pass
             return n
 
         def fast_dump():  # type: ignore[no-untyped-def]
@@ -223,101 +280,6 @@ class World:
 
         metrics.metrics_sync = fast_sync
         metrics.metrics_dump = fast_dump
-
-    def _fast_metrics_sync(self, state: dict) -> int:
-        """与 rtc_metrics.metrics_sync 同语义、同落库结果：
-        - daily 表：照原样 upsert 当天 state["windows"] 与 state["history"]（量小）；
-        - schedule 表：按快照文件的 (mtime_ns, size) 记忆，只重扫新文件或被改过的文件
-          （次日 plan 会把前一天结果回填进旧快照，mtime 会变 → 自动重扫）。
-        原版每天全量重扫所有快照 → O(天数²)；这里每天只扫 1 个新文件。
-        """
-        core = self.core
-        if self._force_full_msync:
-            self._force_full_msync = False
-            t0 = time.perf_counter()
-            n = self._orig_metrics_sync(state)
-            self.msync_full_ms = (time.perf_counter() - t0) * 1000.0
-            self.msync_memo = {"files": {}}  # 全量扫过了；次日增量重建记忆
-            return n
-        con = sqlite3.connect(core.DB)
-        try:
-            core.metrics._metrics_tables(con)
-            for w in state["windows"]:
-                con.execute(
-                    """INSERT INTO daily (date, window, label, expect, fired, acked_at, missed)
-                       VALUES (?,?,?,?,?,?,?)
-                       ON CONFLICT(date, window) DO UPDATE SET
-                         label=excluded.label, expect=excluded.expect, fired=excluded.fired,
-                         acked_at=excluded.acked_at, missed=excluded.missed""",
-                    (state["planDate"], w["id"], w["label"], w["expectFires"], w["fireCount"],
-                     w.get("ackedAt"), w.get("missedReason")),
-                )
-            for h in state.get("history", []):
-                con.execute(
-                    """INSERT INTO daily (date, window, label, expect, fired, acked_at, missed)
-                       VALUES (?,?,?,?,?,?,?)
-                       ON CONFLICT(date, window) DO UPDATE SET
-                         label=excluded.label, expect=excluded.expect,
-                         fired=excluded.fired, acked_at=excluded.acked_at, missed=excluded.missed""",
-                    (h["date"], h["id"], h.get("label") or h["id"], int(h.get("expect", 0)),
-                     h.get("fires", 0), h.get("ackedAt"), h.get("missedReason")),
-                )
-            files = self.msync_memo.setdefault("files", {})
-            snap_count = 0
-            if core.SCHEDULE_DIR.exists():
-                # 用 os.scandir：Windows 上目录项自带 size/mtime，避免对 1000+ 个文件逐个 stat 走路径解析
-                with os.scandir(core.SCHEDULE_DIR) as it:
-                    entries = sorted((e for e in it if e.name.endswith(".json")), key=lambda e: e.name)
-                for e in entries:
-                    f = Path(e.path)
-                    try:
-                        stt = e.stat(follow_symlinks=False)
-                    except OSError:
-                        continue
-                    sig = (stt.st_mtime_ns, stt.st_size)
-                    old = files.get(f.name)
-                    if old and old[0] == sig[0] and old[1] == sig[1]:
-                        snap_count += int(old[2])
-                        continue
-                    try:
-                        s = json.loads(f.read_text(encoding="utf-8"))
-                    except (OSError, ValueError):
-                        continue
-                    cnt = 0
-                    for w in s.get("windows", []):
-                        con.execute(
-                            """INSERT INTO schedule (date, window, label, start, end, expect,
-                                                    one_off, valid_from, valid_until)
-                               VALUES (?,?,?,?,?,?,?,?,?)
-                               ON CONFLICT(date, window) DO UPDATE SET
-                                 label=excluded.label, start=excluded.start, end=excluded.end,
-                                 expect=excluded.expect, one_off=excluded.one_off,
-                                 valid_from=excluded.valid_from, valid_until=excluded.valid_until""",
-                            (s.get("date"), w["id"], w.get("label"), w.get("start"), w.get("end"),
-                             int(w.get("expectFires", 0)), 1 if w.get("oneOff") else 0,
-                             w.get("validFrom"), w.get("validUntil")),
-                        )
-                        cnt += 1
-                    planned = {w["id"] for w in s.get("windows", [])}
-                    for wid, r in (s.get("results") or {}).items():
-                        if wid in planned:
-                            continue
-                        con.execute(
-                            """INSERT INTO schedule (date, window, label, start, end, expect,
-                                                    one_off, valid_from, valid_until)
-                               VALUES (?,?,?,?,?,?,?,?,?)
-                               ON CONFLICT(date, window) DO UPDATE SET
-                                 label=excluded.label, start=NULL, end=NULL""",
-                            (s.get("date"), wid, r.get("label") or wid, None, None,
-                             int(r.get("expect") or 0), 0, None, None),
-                        )
-                        cnt += 1
-                    files[f.name] = [sig[0], sig[1], cnt]
-                    snap_count += cnt
-            con.commit()
-            return snap_count
-        finally:
-            con.close()
 
     def attach(self) -> None:
         """断点续跑：不删目录，接上中断时留下的 ws / backup 目录。"""
@@ -342,13 +304,6 @@ class World:
                 self.prev_stats = json.loads(sp.read_text(encoding="utf-8"))
             except ValueError:
                 self.prev_stats = {}
-        if self.msync_memo_path.exists():
-            try:
-                memo = json.loads(self.msync_memo_path.read_text(encoding="utf-8"))
-                if isinstance(memo, dict) and isinstance(memo.get("files"), dict):
-                    self.msync_memo = memo
-            except ValueError:
-                pass
         self._read_templates()
         try:
             con = sqlite3.connect(f"{(self.ws / 'state' / 'tasks.db').as_posix()}?mode=ro", uri=True)
@@ -458,7 +413,9 @@ class World:
                    "at": datetime.fromtimestamp(now_ts, self.tz).isoformat(timespec="seconds")}
         (self.ws / "state" / "routine-seal.json").write_text(json.dumps(payload, ensure_ascii=False) + "\n",
                                                              encoding="utf-8")
-        shutil.copyfile(rfile, self.ws / "state" / "backups" / "routines.program-last.json")
+        backup_dir = self.ws / "state" / "backups"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(rfile, backup_dir / "routines.program-last.json")
 
     def _normalize_jsc_unknown(self) -> int:
         """真实工作区 jscalendar.json 里 x-rtc:unknown 是 []，与 event.schema.json 冲突
@@ -554,6 +511,9 @@ class World:
         绝对时刻，_drop_duplicate_event_windows 按「同一绝对时刻」去重会全部漏掉，
         导致每个窗口每天双响（起床/早报/... 各多一条）。这里先统计并报告，再像用户
         发现后那样用 cancel --uid 清掉这些影子事件，让十年模拟继续跑。"""
+        jpath = self.ws / "state" / "jscalendar.json"
+        if not jpath.is_file():
+            return
         j = self.load_json("state/jscalendar.json")
         routine = self.load_json("rules/routines.json")
         win_ids = {str(w.get("id")) for w in routine.get("alarmWindows") or []}
@@ -917,9 +877,6 @@ class World:
         self.cur_day = day
         self.msync_fast_ms = 0.0
         self.msync_full_ms = 0.0
-        # 每 180 天让 metrics_sync 走一次「原版全量」——既是校验，也留下真实的 O(N) 代价实测点
-        if self.fast_metrics and (day - self.start).days % 180 == 0:
-            self._force_full_msync = True
         day_start = self.local_ts(day, 0, 0, 0)
         day_end = datetime.combine(day + timedelta(days=1), dtime(0, 0), tzinfo=self.tz).timestamp()
         m = {"date": d_iso, "dow": day.weekday(), "outage": False, "paused": False,
@@ -1090,6 +1047,7 @@ class World:
         m["jsc_bytes"] = fsize("state/jscalendar.json")
         m["agents_bytes"] = fsize("AGENTS.md")
         m["tasks_md_bytes"] = fsize("tasks.md")
+        m["export_tasks_md_bytes"] = fsize("state/export/tasks.md")
         sched = ws / "state" / "schedule"
         try:
             if sched.is_dir():
@@ -1193,7 +1151,6 @@ class World:
             pass
 
     def run(self) -> None:
-        total_days = (self.end - self.start).days + 1
         if self.resume:
             self.attach()
             last = self._last_complete_day()
@@ -1203,7 +1160,7 @@ class World:
             self.resume_info = {"resumed": True, "last_complete_day": last.isoformat(),
                                 "interrupted_day": (last + timedelta(days=1)).isoformat(),
                                 "note": "中断日（interrupted_day）按断电处理：当天未完成的窗口在次日 rollover 里结账；"
-                                        "其逐日指标行缺失。续跑使用增量 metrics_sync 旁路（见 summary.fast_metrics）。"}
+                                        "其逐日指标行缺失；续跑使用引擎原生增量 metrics_sync。"}
             with (self.out / "run.log").open("a", encoding="utf-8") as fp:
                 fp.write(f"resume at {datetime.now().isoformat(timespec='seconds')} last_complete={last.isoformat()} "
                          f"next={d.isoformat()} fast_metrics={self.fast_metrics}\n")
@@ -1214,10 +1171,11 @@ class World:
                 f"start={self.start} end={self.end} tz={self.tz_name}\n", encoding="utf-8"
             )
             d = self.start
-        if self.args.max_days > 0:
+        if self.args.max_days > 0 and not self.resume:
             end = min(self.end, d + timedelta(days=self.args.max_days - 1))
         else:
             end = self.end
+        total_days = (end - d).days + 1
         self.day_count = 0
         yearly: dict[str, dict] = {}
         while d <= end:
@@ -1247,11 +1205,11 @@ class World:
                 self._save_stats()
             d += timedelta(days=1)
         self._save_stats()
-        self.verify_and_summarize(self._yearly_from_metrics(), total_days)
+        self.verify_and_summarize(self._yearly_from_metrics(), total_days, end)
 
     # ------------------------------------------------------------------ 收尾
-    def verify_and_summarize(self, yearly: dict, total_days: int) -> None:
-        end = self.end
+    def verify_and_summarize(self, yearly: dict, total_days: int, last_day: date | None = None) -> None:
+        end = last_day or self.end
         ts = self.local_ts(end, 23, 58, 0)
         checks = []
 
@@ -1275,13 +1233,25 @@ class World:
         check("tasks_list", ["tasks", "list", "--json"])
         check("tasks_export", ["tasks", "export"])
         check("export_ics", ["export", "--ics", str(self.out / "ics-exports" / "final")])
-        if self.profile == "dst_ny":
-            for d in ("2027-03-14", "2027-11-07", "2028-02-29", "2032-02-29", "2036-02-29", "2027-01-01"):
-                check("list_" + d, ["list", "--date", d])
-                check("sim_" + d, ["simulate", "--date", d, "--now", self.iso(ts)])
-        else:
-            for d in ("2028-02-29", "2032-02-29", "2036-02-29"):
-                check("sim_" + d, ["simulate", "--date", d, "--now", self.iso(ts)])
+        # 按计划跨度动态生成跨年 / 闰日 / 多年 DST 里程碑（长周期按上限抽样）
+        milestones = milestone_dates(
+            self.start,
+            self.end,
+            dst_ny=self.profile == "dst_ny",
+            limit_per_kind=getattr(self.args, "milestone_limit", 24),
+        )
+        for kind, dates in milestones.items():
+            for d in dates:
+                check(f"{kind}_list_{d}", ["list", "--date", d])
+                check(f"{kind}_sim_{d}", ["simulate", "--date", d, "--now", self.iso(ts)])
+        # --max-days 冒烟时只实际模拟了前 N 天，里程碑检查仅验证不崩溃，不是长期行为证明。
+        smoke_truncated = bool(self.args.max_days > 0 and self.end > end)
+        milestone_checks_note = (
+            "里程碑检查按计划跨度（horizon_end）生成，冒烟模式下多数日期未被逐日模拟；"
+            "这些检查只验证命令不崩溃，不构成长期行为证明。"
+            if smoke_truncated
+            else "里程碑检查按计划跨度生成，检查覆盖已逐日模拟日期（仅验证不崩溃，不等于行为正确性证明）。"
+        )
 
         # 数据量清单
         inv = {}
@@ -1331,13 +1301,18 @@ class World:
 
         summary = {
             "world": self.name, "profile": self.profile, "seed": self.seed,
-            "start": self.start.isoformat(), "end": self.end.isoformat(), "days": total_days,
+            "start": self.start.isoformat(), "end": end.isoformat(), "days": total_days,
+            "horizon_end": self.end.isoformat(),
+            "horizon_years": getattr(self.args, "years", None),
+            "milestones": milestones,
+            "smoke_truncated": smoke_truncated,
+            "milestone_checks_note": milestone_checks_note,
             "tz": self.tz_name, "elapsed_s": round(time.perf_counter() - self.sim_t0, 1),
             "resume": self.resume_info,
             "fast_metrics": self.fast_metrics,
-            "fast_metrics_note": ("阶段二续跑：rtc_metrics.metrics_sync 换成按快照文件 (mtime,size) 记忆的增量等价版；"
-                                  "metrics_dump 由每天改为每周一；其余引擎行为未改。"
-                                  "每 180 天强制走一次原版全量 metrics_sync 并记入 metrics.jsonl 的 msync_full_ms / plan_full_equiv_ms。"),
+            "fast_metrics_note": ("引擎原生 metrics_sync 已按快照 (mtime_ns,size) 指纹增量同步（PR #258）；"
+                                  "harness 仅计时并把 metrics_dump 由每天改为每周一，其余引擎行为未改。"
+                                  "--no-fast-metrics 现为空操作兼容开关，不再切换同步路径。"),
             "setup": getattr(self, "setup_log", {}),
             "templates": self.templates, "extra_templates": self.extra_templates,
             "stats": self._merged_stats(), "yearly": yearly,
@@ -1351,9 +1326,13 @@ class World:
         }
         (self.out / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
         # 人读小报
+        years = getattr(self.args, "years", None) or self.end.year - self.start.year
         lines = [
-            f"# {self.name}（{self.profile}）十年模拟结果",
-            f"- 区间：{self.start} → {self.end}（{total_days} 天），时区 {self.tz_name}，耗时 {summary['elapsed_s']}s",
+            f"# {self.name}（{self.profile}）{years} 年模拟结果",
+            f"- 区间：{self.start} → {end}（{total_days} 天；计划跨度至 {self.end}），"
+            f"时区 {self.tz_name}，耗时 {summary['elapsed_s']}s",
+            f"- 里程碑检查：{ {k: len(v) for k, v in milestones.items()} }"
+            + ("（冒烟模式下未逐日模拟的日期仅验证不崩溃，不构成行为证明）" if smoke_truncated else ""),
             f"- 异常条数：{len(self.anomalies)}（{summary['anomalies_by_kind']}）",
             f"- 目录体积：{json.dumps(dir_stats, ensure_ascii=False)}",
             f"- 最大文件：{top_files[:8]}",
@@ -1379,7 +1358,11 @@ def main() -> int:
     ap.add_argument("--profile", choices=["baseline", "dst_ny", "tasks_events", "chaos"], required=True)
     ap.add_argument("--seed", type=int, default=20261221)
     ap.add_argument("--start", default="2026-12-22")
-    ap.add_argument("--end", default="2036-12-21")
+    ap.add_argument("--end", default=None, help="结束日期（默认按 --years 推算 10 年；与 --years 互斥）")
+    ap.add_argument("--years", type=int, default=None,
+                    help="模拟年数（推荐 10/30/50/100；默认 10 年，避免常规 CI 超时；与 --end 互斥）")
+    ap.add_argument("--milestone-limit", type=int, default=24,
+                    help="每类里程碑（跨年/闰日/DST）收尾检查的最大抽样数，0=全量")
     ap.add_argument("--max-days", type=int, default=0, help=">0 时只跑 N 天（冒烟用）")
     ap.add_argument("--out", type=Path, default=DEFAULT_OUT)
     ap.add_argument("--code", type=Path, default=DEFAULT_CODE)
@@ -1390,11 +1373,28 @@ def main() -> int:
     ap.add_argument("--resume", action="store_true",
                     help="断点续跑：不删目录，接着 metrics.jsonl 最后一个完整日的次日继续（中断日按断电处理）")
     ap.add_argument("--no-fast-metrics", action="store_true",
-                    help="不做 metrics_sync 增量旁路（原始 O(N²) 全量重扫，极慢，仅用于对照）")
+                    help="空操作兼容开关：引擎自 PR #258 起原生按快照指纹增量同步 metrics_sync，"
+                         "不再有 harness 旁路，此开关不改变同步路径")
     args = ap.parse_args()
-    if args.max_days > 0 and not args.resume:
+    if args.end and args.years is not None:
+        ap.error("--end 与 --years 互斥，请二选一")
+    try:
         s = date.fromisoformat(args.start)
-        args.end = (s + timedelta(days=args.max_days - 1)).isoformat()
+        e = date.fromisoformat(args.end) if args.end else None
+    except ValueError as exc:
+        ap.error(f"日期须为 YYYY-MM-DD：{exc}")
+    if e is not None and e < s:
+        ap.error(f"--end ({e.isoformat()}) 不能早于 --start ({s.isoformat()})")
+    if args.years is not None:
+        if args.years < 1:
+            ap.error("--years 必须 ≥ 1")
+        args.end = sim_years_end(s, args.years).isoformat()
+    elif e is None:
+        args.years = 10
+        args.end = sim_years_end(s, args.years).isoformat()
+    else:
+        args.years = sim_years_for_end(s, e)
+        args.end = e.isoformat()
     w = World(args)
     w.run()
     print(f"[{w.name}] done in {time.perf_counter() - w.sim_t0:.1f}s -> {w.out / 'summary.json'}")

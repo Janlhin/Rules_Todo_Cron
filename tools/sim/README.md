@@ -47,15 +47,48 @@ Profiles:
 
 Useful options:
 
-- `--max-days N` — short smoke run (e.g. `--max-days 2`).
+- `--years N` — simulate N years from `--start` (recommended `10` / `30` / `50` / `100`;
+  defaults to **10 years** so regular CI cannot time out). Mutually exclusive with `--end`.
+- `--max-days N` — short smoke run (e.g. `--max-days 2`). Combine with `--years` to
+  exercise long-horizon setup and milestone verification cheaply.
+- `--milestone-limit N` — cap sampled verification dates per milestone kind
+  (new-year / leap-day / DST gap / DST fall-back); default 24, `0` = all.
 - `--resume` — continue from the day after the last complete `metrics.jsonl` entry.
 - `--keep-fsync` — keep real `fsync`/SQLite synchronous behavior (slower, closer to disk latency).
-- `--no-fast-metrics` — disable the incremental `metrics_sync` bypass to measure the original O(N²) path.
+- `--no-fast-metrics` — no-op compatibility flag (the engine's `metrics_sync` has been natively
+  incremental by snapshot fingerprint since PR #258; only `metrics_dump` throttling is harness-side,
+  so this flag no longer switches the sync path).
 - `--backup-root DIR` — sandbox root for per-world backup zips; default `<tools/sim>/backups`.
   Each world writes to `<backup-root>/<world>/`.
 
+### Long-horizon runs (#269: 30 / 50 / 100 years)
+
+These runs are **not** part of regular CI. Run them manually against a disposable source
+workspace and record `summary.json` (volume, latency, `integrity_check`, anomalies):
+
+```powershell
+python tools/sim/rtc10y.py --world base-life --profile baseline --years 30 `
+  --src-ws <installed-rtc-workspace> --out <output-dir> --milestone-limit 24
+python tools/sim/rtc10y.py --world ny-dst --profile dst_ny --years 50 `
+  --src-ws <installed-rtc-workspace> --out <output-dir>
+python tools/sim/rtc10y.py --world tasks-events --profile tasks_events --years 100 `
+  --src-ws <installed-rtc-workspace> --out <output-dir>
+```
+
+`verify_and_summarize` derives milestone checks from the configured horizon: every
+Jan 1 (cross-year), every Feb 29 (non-leap century years such as 2100 are skipped),
+and — for `dst_ny` — the 2nd Sunday of March (spring gap) and 1st Sunday of November
+(fall-back) of each year. Milestones are evenly sampled up to `--milestone-limit` per
+kind and listed in `summary.json -> milestones`, so long horizons stay bounded while
+still covering multi-year DST, leap days and year boundaries. With `--max-days`, the
+actual run stops at `summary.json -> end` while milestones still cover the planned
+`horizon_end`; `summary.json -> smoke_truncated` and `milestone_checks_note` mark that
+those checks only verify the commands do not crash, not long-horizon behavior.
+
 Outputs under `<output-dir>/<world>/`: `ws/` (final copied workspace), `metrics.jsonl`,
 `anomalies.jsonl`, `progress.log`, `summary.json`, `summary.md`, and `ics-exports/`.
+`metrics.jsonl` records both `tasks_md_bytes` (legacy root) and `export_tasks_md_bytes`
+(`state/export/tasks.md`, the read-only export cache introduced by #384/#388).
 
 ## Reproduce #248 (`ny-dst`)
 

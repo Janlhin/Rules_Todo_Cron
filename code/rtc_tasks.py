@@ -23,7 +23,8 @@
 category/status/done_ts/source/created_ts/updated_ts）。
 
 旧工作区根的 ``tasks.md``（#384 之前的工作区）：只作为 ``migrate`` 的导入来源；
-迁移完成后归档到 ``state/legacy/``，工作区根不再留可手写的清单。
+解析出候选（或 ``--archive-legacy`` 显式确认）后归档到 ``state/legacy/``，
+0 候选时保留原文件以免误搬手写清单；工作区根不再留可手写的导出清单。
 """
 
 from __future__ import annotations
@@ -769,18 +770,27 @@ def _archive_legacy_md(src: Path) -> Path:
     return target
 
 
-def migrate(*, dry_run: bool = False) -> dict[str, Any]:
+def migrate(*, dry_run: bool = False, confirm_archive: bool = False) -> dict[str, Any]:
     """把旧工作区根 tasks.md 里缺失的任务幂等导入 DB；不删除任何既有行。
 
     - 库已有同 id：跳过，保留 DB 行（尤其 3 条 done 不被覆盖）；
     - 重复执行：第二次不再插入；
     - dry-run：只汇报将导入哪些，不建库不写库，也不动旧文件；
-    - 非 dry-run 导入成功后，旧工作区根 tasks.md 归档到 ``state/legacy/``（#384：
-      工作区根不再留可手写的清单；导出视图改在只读缓存 ``state/export/tasks.md``）。
+    - 非 dry-run 且解析出候选（或 ``confirm_archive=True`` 显式确认）时，
+      导入成功后把旧工作区根 tasks.md 归档到 ``state/legacy/``（#384：
+      工作区根不再留可手写的清单；导出视图改在只读缓存 ``state/export/tasks.md``）；
+    - 解析出 0 条候选且未显式确认时，保留旧根文件并提示，避免误搬手写格式不同的清单。
     """
     md = legacy_tasks_md()
     if not md.is_file():
-        return {"existing": 0, "inserted": [], "skipped": [], "dry_run": dry_run, "archived": None}
+        return {
+            "existing": 0,
+            "inserted": [],
+            "skipped": [],
+            "dry_run": dry_run,
+            "archived": None,
+            "unparsed": False,
+        }
     candidates = _parse_legacy_markdown(md.read_text(encoding="utf-8"))
 
     existing: dict[str, dict[str, Any]] = {}
@@ -839,7 +849,7 @@ def migrate(*, dry_run: bool = False) -> dict[str, Any]:
         _audit("tasks-migrate", "-", None, {"inserted": inserted, "skipped": skipped})
 
     archived: str | None = None
-    if not dry_run and md.is_file():
+    if not dry_run and md.is_file() and (candidates or confirm_archive):
         try:
             archived = _archive_legacy_md(md).relative_to(core.WORKSPACE).as_posix()
         except OSError:
@@ -850,6 +860,7 @@ def migrate(*, dry_run: bool = False) -> dict[str, Any]:
         "skipped": skipped,
         "dry_run": dry_run,
         "archived": archived,
+        "unparsed": not candidates,
     }
 
 
@@ -926,14 +937,20 @@ def _write_export_view(md: Path, content: str) -> None:
     只读位（Windows 不允许替换只读目标文件），替换成功后重新置只读。
     """
     tmp = md.with_name(f".{md.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    unlocked = False
     try:
         tmp.write_text(content, encoding="utf-8")
         if md.exists():
             with contextlib.suppress(OSError):
                 os.chmod(md, WRITABLE_MODE)
+                unlocked = True
         os.replace(tmp, md)
         os.chmod(md, EXPORT_MODE)
     except BaseException:
+        # 覆盖失败时把临时可写位恢复回来，避免旧视图被留在可手写状态。
+        if unlocked and md.exists():
+            with contextlib.suppress(OSError):
+                os.chmod(md, EXPORT_MODE)
         tmp.unlink(missing_ok=True)
         raise
 
@@ -947,7 +964,8 @@ def export_markdown() -> Path:
     if legacy_tasks_md().is_file():
         print(
             "tasks: 注意工作区根还有旧的 tasks.md（已不再使用，导出视图在 state/export/tasks.md）；"
-            "请运行 rtc tasks migrate 导入并归档，或确认无用后手动删除",
+            "请运行 rtc tasks migrate 导入并归档，或确认无用后用 rtc tasks migrate --archive-legacy "
+            "归档 / 手动删除",
             file=sys.stderr,
         )
     return md
@@ -1221,7 +1239,13 @@ def run(args: argparse.Namespace) -> int:
             return 0
 
         if action == "migrate":
-            mig = migrate(dry_run=args.dry_run)
+            mig = migrate(dry_run=args.dry_run, confirm_archive=args.archive_legacy)
+            if mig["unparsed"] and legacy_tasks_md().is_file():
+                print(
+                    "tasks: 旧根 tasks.md 未解析出可导入的任务，已保留原文件（未归档）；"
+                    "请核对格式，或确认无用后用 rtc tasks migrate --archive-legacy 归档 / 手动删除",
+                    file=sys.stderr,
+                )
             if args.dry_run:
                 print(f"tasks: dry-run 将导入 {len(mig['inserted'])} 条，跳过 {len(mig['skipped'])} 条")
                 for tid in mig["inserted"]:
@@ -1293,6 +1317,11 @@ def register(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     )
     st.add_argument("--now", help="覆盖当前时刻（ISO 8601，测试 / 回溯用；缺省取本机时钟）")
     st.add_argument("--dry-run", action="store_true", help="只预演，不落盘")
+    st.add_argument(
+        "--archive-legacy",
+        action="store_true",
+        help="migrate：即使未解析出可导入任务也归档旧根 tasks.md（已确认该文件无需导入）",
+    )
     st.add_argument("--json", action="store_true", help="list/show 输出 JSON")
     st.add_argument(
         "--ics",
