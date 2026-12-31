@@ -229,7 +229,7 @@ dueDate+2 ──→ 之后            永不生成（不是「还没到」，是
 - `report` → 按「汇报」版式：读 `state/reports/<日期>.md`（模型写的）；读不到就用静态汇报兜底
 - `report-fallback` → **只做兜底**：当天有汇报的**投递回执**（`result=ok`）才静默（记 `skipped`，原因 `covered_by_receipt`）；没有回执就有文件补发文件正文、没文件发静态汇报
 - `--format none` 是 CLI 清除哨兵（配 `add-window --update` 使用）：只删除窗口已有的 `format` 键，不会把 `none` 写进 `rules/routines.json`；因此 `contract/routine.schema.json` 的窗口 `format` 枚举只列 `follow / summary / report / report-fallback`，与落盘数据一致
-- 数据全在本地：`state/alarms.json` 里响了几次、哪条确认哪条漏；`tasks.md` 的 Today 段
+- 数据全在本地：`state/alarms.json` 里响了几次、哪条确认哪条漏；`state/export/tasks.md` 的 Today 段
 - 同一份数据算出同一段文字；数据读不出来 → 自动退回普通提醒文案，**照常响**
 - `follow` / `summary` 不新增 cron，仍由 `rtc-due` 命中；不带 `format` 的窗口行为完全不变
 - `report` / `report-fallback` 配合一条 09:00 的 agent cron 使用（见 `platform/hermes.md`），

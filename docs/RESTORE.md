@@ -53,7 +53,7 @@ zip 里是这些文件（缺哪个说明那天那个文件还不存在，不是�
 | `state/tasks.db` | 任务清单 SQLite 一致性快照（任务唯一真相；WAL 已提交事务一并收录） |
 | `state/audit.jsonl` | 只追加的审计流 |
 | `state/events.json` | P1/P2 事件影子账本（存在才收） |
-| `AGENTS.md` / `tasks.md` | 模型读的行程；`tasks.md` 是从 `state/tasks.db` 导出的视图，可重新生成 |
+| `AGENTS.md` | 模型读的行程；旧工作区根的 `tasks.md`（若还在）也会被收进备份，导出视图本身在只读缓存 `state/export/tasks.md`、可从任务库重新生成 |
 
 `state/calendar-index.db` 刻意不在 zip 里：它是 `.ics` 的派生只读索引，恢复 `.ics` 后
 重建即可，不能把缓存当真相。

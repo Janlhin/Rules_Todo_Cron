@@ -9,8 +9,9 @@
 职责（按 run() 里的五个步骤）：
   1. 把主入口与三个入口脚本拷进 Harness 的 scripts 目录（存在且不同则跳过，--force 才覆盖并留 .bak）；
   2. 把仓库里所有技能的 {{...}} 占位符填死，写进 Harness 的 skills 目录（同样受 --force 保护）；
-  3. 搭工作区骨架：routines.json / AGENTS.md / tasks.md / errors.md
+  3. 搭工作区骨架：routines.json / AGENTS.md / errors.md
      —— **已存在的文件一律不覆盖**（除非 --force），因为那是用户的真实数据；
+     任务导出视图不再放工作区根：由 `rtc tasks export` 生成到只读缓存 state/export/tasks.md；
   4. （可选 --with-host）把工作区登记成本宿主的一个项目，避免会话在别处找文件；
   5. （可选 --smoke）注入一条两分钟后的一次性提醒，轮询确认它真的触发了。
 
@@ -1091,8 +1092,10 @@ def scaffold_workspace(
 
     返回 {相对路径: "created" | "skipped" | "planned" | "overwritten"}，供打印与测试。
 
-    为什么不能覆盖：`routines.json` / `tasks.md` / `AGENTS.md` 里是用户自己的
+    为什么不能覆盖：`routines.json` / `AGENTS.md` / `errors.md` 里是用户自己的
     作息与承诺，重装一次把它们清空，等于把用户的日程丢了——比装不上更糟。
+    任务清单的导出视图（#384）不再落到工作区根：根上不放可手写的 tasks.md，
+    统一由 `rtc tasks export` 写到只读缓存 state/export/tasks.md。
     """
     files = {
         "rules/routines.json": json.dumps(
@@ -1102,17 +1105,12 @@ def scaffold_workspace(
         "rules/backup.json": json.dumps(backup_config_for(workspace, no_git), ensure_ascii=False, indent=2)
         + "\n",
         "errors.md": ERRORS_HEADER,
-        "tasks.md": "# tasks.md — 今天要做什么\n\n## Today\n\n### 我\n\n"
-        "## 待安排（有日期）\n\n## 待安排（没日期）\n",
         "AGENTS.md": "",
     }
 
     agents_tpl = repo / "templates" / "AGENTS.example.md"
-    tasks_tpl = repo / "templates" / "tasks.example.md"
     if agents_tpl.is_file():
         files["AGENTS.md"] = substitute_skill(agents_tpl.read_text(encoding="utf-8"), code_dir, workspace)
-    if tasks_tpl.is_file():
-        files["tasks.md"] = substitute_skill(tasks_tpl.read_text(encoding="utf-8"), code_dir, workspace)
 
     j = journal if journal is not None else _InstallJournal()
     result = {}
@@ -1423,7 +1421,7 @@ def optional_cron_templates(args: argparse.Namespace) -> list[str]:
             [
                 "  —— 跟进催办（可选，每周五 17:00；也可复用周一 rtc-plan 的周报，不加 cron）——",
                 f"  {cmd_followup}",
-                "  素材：tasks.md 的 Today 未完成 + 账本 missed / 未确认；"
+                "  素材：任务清单的 Today 未完成 + 账本 missed / 未确认；"
                 "投完记 `delivery-record --window followup --result ok`。",
                 "  复用方案：什么都不加——周一 06:00 的 rtc-plan 已带 📊 上周（…）周报。",
             ]
@@ -1560,7 +1558,7 @@ def _run_install(args: argparse.Namespace, journal: _InstallJournal) -> int:
     scaffold = scaffold_workspace(
         repo, scripts_dir, workspace, dry_run, force, no_git, tz_name, tz_off, tz_source, journal=journal
     )
-    for rel in ("rules/routines.json", "rules/backup.json", "AGENTS.md", "tasks.md", "errors.md"):
+    for rel in ("rules/routines.json", "rules/backup.json", "AGENTS.md", "errors.md"):
         state = scaffold.get(rel, "?")
         label = {
             "created": "已生成",

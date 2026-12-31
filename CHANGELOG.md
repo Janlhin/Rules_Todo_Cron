@@ -24,6 +24,7 @@
 
 ### Fixed
 
+- 2026-12-31：任务导出视图迁出工作区根，改落在只读缓存 `state/export/tasks.md` 并置只读（#384 第 5 条）：安装器不再在工作区根部署 `tasks.md`；`rtc tasks migrate` 导入旧工作区根 `tasks.md` 后归档到 `state/legacy/`（重名加时间戳），旧文件仍在时导出在 stderr 提示去处；同步文档、技能与测试。
 - 2026-12-31：告警升级措辞区分「已响未确认」与「漏响（未响过）」（#384）：`escalation_notices` 把 `missed`（响过但没人确认 → 「已响未确认超过 30 分钟」）与 `never_fired`（整窗一次没响 → 「漏响（未响过）超过 30 分钟」，旧账本 `missed` 且 `fireCount == 0` 同义兼容）分开计数、分开成句，不再把响过的提醒说成「漏响」；`never_fired` 此前不进升级链，现在同样每轮提醒直到处理。
 - 2026-12-31：alarm-clock 技能 §1 明确「起了 / 起床了」的判定规则（#384）：正在响（`ringing`）或当天已过期未确认（`missed`）时说 = `ack`；窗口还没到点（`pending`）时说 = `cancel --window <id>`（只取消今天，不是 ack）；拿不准先 `rtc.py status --context`，取消错了当天可 `cancel --undo`。
 - 2026-12-31：README「已知限制」写明一次性提醒的投递粒度与准点误差上限约 5 分钟（`rtc-due` 每 5 分钟一跳；`rtc_once.py` 输出会写「最迟约 HH:MM 前发出」；要整分准点须在宿主开启方案 E 的宿主原生 one-shot，纯软件准点不在本版），并在 `docs/behavior-contract.md` 补 §2.3 手改 `routines.json` 的写入闸门口径（#384）。

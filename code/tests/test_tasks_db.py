@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -103,6 +104,27 @@ class TasksCase(unittest.TestCase):
         cmd = [sys.executable, str(RTC), "--workspace", str(self.ws)] + list(args)
         p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", env=ENV)
         return p.returncode, p.stdout, p.stderr
+
+    # 导出视图（#384）：只读缓存 state/export/tasks.md，不在工作区根。
+    def export_md(self) -> Path:
+        return self.ws / "state" / "export" / "tasks.md"
+
+    def read_export(self) -> str:
+        return self.export_md().read_text(encoding="utf-8")
+
+    def write_export(self, text: str) -> None:
+        """直接改写导出视图（模拟外部手改 / 坏文件）：先去掉只读位，非 root 环境才写得进去。"""
+        md = self.export_md()
+        md.parent.mkdir(parents=True, exist_ok=True)
+        if md.exists():
+            os.chmod(md, 0o644)
+        md.write_text(text, encoding="utf-8")
+
+    def remove_export(self) -> None:
+        md = self.export_md()
+        if md.exists():
+            os.chmod(md, 0o644)
+            md.unlink()
 
     def db(self) -> sqlite3.Connection:
         con = sqlite3.connect(self.ws / "state" / "tasks.db")
@@ -298,7 +320,7 @@ class TestCommandSurface(TasksCase):
 
         rc, _, err = self.cli("tasks", "export")
         self.assertEqual(rc, 0, err)
-        self.assertIn("交终版周报", (self.ws / "tasks.md").read_text(encoding="utf-8"))
+        self.assertIn("交终版周报", self.read_export())
 
         rc, _, err = self.cli("tasks", "delete", tid)
         self.assertEqual(rc, 0, err)
@@ -593,7 +615,7 @@ class TestWorkspaceTaskDate(TasksCase):
         self.assertIn(f"td-{compact}-backlog", rows)
         self.assertIsNone(rows[f"td-{compact}-backlog"])
         self.assertEqual(rows[f"td-{compact}-daily-check"], day)
-        self.assertIn(f"## Today（{day}）", (self.ws / "tasks.md").read_text(encoding="utf-8"))
+        self.assertIn(f"## Today（{day}）", self.read_export())
         rc, out, err = self.cli("status", "--context", "--now", local_now)
         self.assertEqual(rc, 0, err)
         self.assertIn("今天 1 条", out)
@@ -629,7 +651,7 @@ class TestExportView(TasksCase):
         self.cli("tasks", "add", "--id", "td-daily-demo", "--title", "每日示范", "--daily", "--now", NOW)
         self.cli("tasks", "done", "td-today", "--now", NOW)
 
-        md = (self.ws / "tasks.md").read_text(encoding="utf-8")
+        md = self.read_export()
         self.assertIn(f"## Today（{today.isoformat()}）", md)
         self.assertIn("## 遗留（早于今天，未完成）", md)
         self.assertIn("## 待安排（有日期）", md)
@@ -659,27 +681,27 @@ class TestExportView(TasksCase):
         self.cli(
             "tasks", "add", "--id", "td-today", "--title", "唯一今天", "--due", "2026-11-17", "--now", NOW
         )
-        md_before = (self.ws / "tasks.md").read_text(encoding="utf-8")
+        md_before = self.read_export()
         self.assertIn("td-today", md_before)
         rc, _, err = self.cli("tasks", "done", "td-today", "--now", NOW)
         self.assertEqual(rc, 0, err)
-        md = (self.ws / "tasks.md").read_text(encoding="utf-8")
+        md = self.read_export()
         self.assertNotIn("td-today", md)
         today_section = md.split("## Today（2026-11-17）")[1].split("## 遗留")[0]
         self.assertIn("（无）", today_section)
 
     def test_done_falls_back_when_tasks_md_missing(self):
         self.cli("tasks", "add", "--id", "td-today", "--title", "今天", "--due", "2026-11-17", "--now", NOW)
-        (self.ws / "tasks.md").unlink()
+        self.remove_export()
         rc, _, err = self.cli("tasks", "done", "td-today", "--now", NOW)
         self.assertEqual(rc, 0, err)
-        md = (self.ws / "tasks.md").read_text(encoding="utf-8")
+        md = self.read_export()
         self.assertNotIn("td-today", md)
         self.assertIn("## Today（2026-11-17）", md)
 
     def test_done_falls_back_when_task_line_has_no_preceding_heading(self):
         self.cli("tasks", "add", "--id", "td-today", "--title", "今天", "--due", "2026-11-17", "--now", NOW)
-        (self.ws / "tasks.md").write_text(
+        self.write_export(
             "# tasks\n"
             "\n"
             "- [ ] td-orphan 标题前的游离任务行\n"
@@ -687,11 +709,10 @@ class TestExportView(TasksCase):
             "## Today（2026-11-17）\n"
             "\n"
             "- [ ] td-today 今天\n",
-            encoding="utf-8",
         )
         rc, _, err = self.cli("tasks", "done", "td-today", "--now", NOW)
         self.assertEqual(rc, 0, err)
-        md = (self.ws / "tasks.md").read_text(encoding="utf-8")
+        md = self.read_export()
         self.assertIn("## Today（2026-11-17）", md)
         self.assertNotIn("td-today", md)
         self.assertIn("（无）", md.split("## Today（2026-11-17）")[1])
@@ -707,7 +728,7 @@ class TestExportView(TasksCase):
 
         self.cli("tasks", "add", "--id", "td-a", "--title", "A", "--due", "2026-11-17", "--now", NOW)
         self.cli("tasks", "add", "--id", "td-b", "--title", "B", "--due", "2026-11-17", "--now", NOW)
-        md = self.ws / "tasks.md"
+        md = self.export_md()
 
         orig_ws = core.WORKSPACE
         orig_now = rtc_clock._TEST_NOW
@@ -767,8 +788,57 @@ class TestExportView(TasksCase):
         self.assertEqual(len(tmp_names), 2)
         self.assertEqual(len(set(tmp_names)), 2, "两次写不能共用临时文件名")
         self.assertTrue(all(name != "tasks.md.tmp" for name in tmp_names))
-        self.assertEqual(list(self.ws.glob("*.tmp")), [])
+        self.assertEqual(list(md.parent.glob("*.tmp")), [])
         self.assertEqual(md.read_text(encoding="utf-8"), expected)
+
+
+class TestReadonlyExportCache(TasksCase):
+    """#384 第 5 条：导出视图挪到只读缓存 state/export/tasks.md，工作区根不再有 tasks.md。"""
+
+    def test_export_goes_to_readonly_cache_not_workspace_root(self):
+        rc, _, err = self.cli(
+            "tasks", "add", "--id", "td-a", "--title", "写周报", "--due", "2026-11-17", "--now", NOW
+        )
+        self.assertEqual(rc, 0, err)
+        md = self.export_md()
+        self.assertTrue(md.is_file(), "导出视图必须落在 state/export/tasks.md")
+        self.assertFalse((self.ws / "tasks.md").exists(), "工作区根不得再生成可手写的 tasks.md")
+        self.assertIn("写周报", md.read_text(encoding="utf-8"))
+        self.assertEqual(md.stat().st_mode & stat.S_IWRITE, 0, "导出视图必须置为只读")
+
+    def test_reexport_overwrites_readonly_view_and_keeps_it_readonly(self):
+        self.cli("tasks", "add", "--id", "td-a", "--title", "A", "--due", "2026-11-17", "--now", NOW)
+        self.cli("tasks", "add", "--id", "td-b", "--title", "B", "--due", "2026-11-17", "--now", NOW)
+        md = self.export_md()
+        text = md.read_text(encoding="utf-8")
+        self.assertIn("td-a", text)
+        self.assertIn("td-b", text)
+        self.assertEqual(md.stat().st_mode & stat.S_IWRITE, 0, "覆盖重写后仍要保持只读")
+        # done 走增量导出（读旧视图再写回），只读文件上也要能正常工作。
+        rc, _, err = self.cli("tasks", "done", "td-a", "--now", NOW)
+        self.assertEqual(rc, 0, err)
+        text = md.read_text(encoding="utf-8")
+        self.assertNotIn("td-a", text)
+        self.assertEqual(md.stat().st_mode & stat.S_IWRITE, 0)
+
+    def test_legacy_root_md_warns_on_export_and_migrate_archives_it(self):
+        legacy = self.ws / "tasks.md"
+        legacy.write_text("## Today\n\n- [ ] td-20261117-legacy 旧清单里的一条\n", encoding="utf-8")
+        rc, _, err = self.cli("tasks", "add", "--id", "td-new", "--title", "新任务", "--now", NOW)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("旧的 tasks.md", err, "旧工作区根还有 tasks.md 时导出要提示去处")
+        self.assertTrue(legacy.is_file(), "导出本身不擅自搬动旧文件")
+        rc, _, err = self.cli("tasks", "migrate")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("state/legacy/tasks.md", err)
+        self.assertIn("td-20261117-legacy", {r["id"] for r in self.rows()})
+        self.assertFalse(legacy.exists(), "迁移后工作区根不再留 tasks.md")
+        archived = self.ws / "state" / "legacy" / "tasks.md"
+        self.assertIn("td-20261117-legacy", archived.read_text(encoding="utf-8"))
+        # 再跑 migrate 幂等：旧文件已归档，不重复导入、不报错。
+        rc, _, err = self.cli("tasks", "migrate")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len([r for r in self.rows() if r["id"] == "td-20261117-legacy"]), 1)
 
 
 class TestPrep(TasksCase):
@@ -1108,7 +1178,7 @@ class TestVtodoExport(TasksCase):
         rc, _, err = self.cli("tasks", "export")
         self.assertEqual(rc, 0, err)
         self.assertFalse(out_path.exists())
-        self.assertIn("交周报", (self.ws / "tasks.md").read_text(encoding="utf-8"))
+        self.assertIn("交周报", self.read_export())
 
 
 class TestMirrorAtomicity(TasksCase):

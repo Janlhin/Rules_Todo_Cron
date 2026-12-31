@@ -49,7 +49,7 @@ python install.py --workspace {{WORKSPACE_DIR}} --yes
 {{WORKSPACE_DIR}}/
   rules/routines.json     时刻表（唯一「何时响」真相源，安装器生成；rules/routines.example.md 是填写说明）
   state/rtc.db            运行唯一真相（账本 / 任务 / 事件 / 历史 / 审计 / 回执，详见 docs/state-rtc-db.md）
-  tasks.md                任务导出视图（真相在 state/rtc.db 的 tasks 表，增删走 rtc tasks）
+  state/export/tasks.md   任务导出视图（只读缓存；真相在 state/rtc.db 的 tasks 表，增删走 rtc tasks）
   calendar/<YYYY>.ics     RFC 5545 导出出口（不是内部真相）
 ```
 
@@ -83,7 +83,7 @@ python code/rtc.py --workspace {{WORKSPACE_DIR}} create --title "看牙" --when 
 |---|---|---|
 | 时间判定 | `now` `clock` `time-read` `simulate` `plan` `due` `pause` `resume` `checkup` | 权威时间与外部 NTP 状态、时基回读留痕、只读预演、当日排程与命中判定、临时静音、一屏全检查 |
 | 提醒与事件 | `ack` `check` `postpone` `cancel` `complete` `create` `edit` `disable` `enable` `remove-window` `set-time` `add-window` `delivery` `delivery-record` `status` `brief` `touch-tasks` | 确认 / 清单打勾 / 改期 / 取消 / 完成 / 事件 CRUD / 窗口定义 / 投递回执 / 状态与简报注入 |
-| 任务 | `tasks` `tasks-prep` | `state/rtc.db` 的 `tasks` 表增删改查与 `tasks.md` 导出；每日模板落成当天实例 |
+| 任务 | `tasks` `tasks-prep` | `state/rtc.db` 的 `tasks` 表增删改查与只读缓存 `state/export/tasks.md` 导出；每日模板落成当天实例 |
 | 查询与导出 | `schedule` `history` `events` `stats` `list` `show` `export` `rebuild-ics` `logs` | 日 / 月 / 区间行程与执行结果、状态迁移、统计、事件合并视图、`.ics` 导出与重建、只追加日志流校验 |
 | 运维与备份 | `backup` `gitarchive` `remote-sync` `metrics` | 本地多盘 zip 冷备、本地 Git 账本、私有远端同步、指标同步与报表 |
 
@@ -133,7 +133,7 @@ python code/rtc.py --workspace {{WORKSPACE_DIR}} create --title "看牙" --when 
 | `templates/TOOLS.example.md` | `TOOLS.md` | 填本机事实 |
 | `templates/SOUL.example.md` | `SOUL.md` | 管家的定位与说话方式（宿主支持人格文件时放置） |
 | `templates/HEARTBEAT.example.md` | `HEARTBEAT.md` | 心跳通道的说明位，正文故意留空 |
-| `templates/tasks.example.md` | `tasks.md` | 导出视图的初始模板；任务真相在 `state/rtc.db` 的 `tasks` 表（`state/tasks.db` 为兼容镜像），增删走 `rtc tasks` 命令 |
+| `templates/tasks.example.md` | 不部署（参考模板） | 导出视图不再放工作区根（#384）；由 `rtc tasks export` 生成到只读缓存 `state/export/tasks.md`，任务真相在 `state/rtc.db` 的 `tasks` 表（`state/tasks.db` 为兼容镜像），增删走 `rtc tasks` 命令 |
 | `contract/examples/alarms.example.json` | `{{STATE_DIR}}/alarms.json` | 运行时状态，不入库 |
 | — | `{{STATE_DIR}}/audit.jsonl` | 只追加审计流（事件溯源），运行时生成，不入库；追溯/回放用，不是真相源 |
 | — | `{{STATE_DIR}}/time-read.jsonl` | 时基回读留痕流，运行时生成，不入库 |

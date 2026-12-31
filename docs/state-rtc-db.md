@@ -32,7 +32,7 @@
 ## 各模块接线
 
 - `rtc_core`：账本、预排、投递等状态读写走 `read_alarm_state` / `write_alarm_state` / `delete_alarm_state`；`intents` 走 `read_intents` / `write_intents`；`delivery` 走 `append_delivery` / `read_delivery`；`schedule` 快照走 `write_schedule_snapshot` / `read_schedule_snapshot` / `schedule_dates`。
-- `rtc_tasks`：读写分别走 `tasks_read_connection` / `tasks_write_connection`，提交关闭后 `mirror_tasks`；`tasks.md` 仍是导出视图。纯待办只进 `tasks` 表，不写 ICS。
+- `rtc_tasks`：读写分别走 `tasks_read_connection` / `tasks_write_connection`，提交关闭后 `mirror_tasks`；`state/export/tasks.md` 仍是只读导出视图（#384）。纯待办只进 `tasks` 表，不写 ICS。
 - `rtc_history` / `rtc_metrics`：按统一表名或旧表名读取，写后镜像回 `history.db` / `metrics.db`；`metrics_dump` 只导出 metrics 两表。
 - `rtc_jscalendar_store`：`events` 表是 JSCalendar 对象真相，写后镜像回 `jscalendar.json`；ICS 导出仍由 `export` 按需生成，是出口不是内部真相。
 - `rtc_calindex`：读写走 `calendar_*_connection`，重建后镜像回 `calendar-index.db`；删除索引后可从 JSC 账本重建。

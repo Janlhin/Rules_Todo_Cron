@@ -4281,10 +4281,14 @@ class TestPause(RtcCase):
 
 
 class TestTasksSnapshot(RtcCase):
-    """tasks.md 的底稿：唯一没人守护的活文件，写坏了就真丢。"""
+    """任务导出视图 state/export/tasks.md 的底稿（#384：导出视图在只读缓存目录）。"""
+
+    def export_md(self):
+        return self.ws / "state" / "export" / "tasks.md"
 
     def add_task(self, text: str):
-        p = self.ws / "tasks.md"
+        p = self.export_md()
+        p.parent.mkdir(parents=True, exist_ok=True)
         with p.open("a", encoding="utf-8") as fh:
             fh.write(text + "\n")
 
@@ -4315,10 +4319,10 @@ class TestTasksSnapshot(RtcCase):
         self.add_task("- [ ] 交周报（截止 11-20）")
         self.add_task("- [ ] 买药")
         self.cli("touch-tasks")
-        (self.ws / "tasks.md").write_text("", encoding="utf-8")
+        (self.export_md()).write_text("", encoding="utf-8")
         latest = self.snapshots()[-1]
-        (self.ws / "tasks.md").write_text(latest.read_text(encoding="utf-8"), encoding="utf-8")
-        self.assertIn("交周报", (self.ws / "tasks.md").read_text(encoding="utf-8"))
+        (self.export_md()).write_text(latest.read_text(encoding="utf-8"), encoding="utf-8")
+        self.assertIn("交周报", self.export_md().read_text(encoding="utf-8"))
         rc, out, err = self.cli("status")
         self.assertEqual(rc, 0, err)
 
@@ -4382,7 +4386,7 @@ class TestTasksPrep(RtcCase):
         self.assertIn("td-20261205-daily-meds", ids)
         self.assertIn("td-20261205-daily-review", ids)
         self.assertIn("td-daily-meds", ids, "模板被误删")
-        md = (self.ws / "tasks.md").read_text(encoding="utf-8")
+        md = (self.ws / "state" / "export" / "tasks.md").read_text(encoding="utf-8")
         self.assertIn("- [ ] td-20261205-daily-meds 吃药", md)
 
     def test_same_day_twice_is_idempotent(self):

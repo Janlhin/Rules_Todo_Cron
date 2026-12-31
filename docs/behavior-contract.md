@@ -443,9 +443,10 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 
 `list` 的筛选语义与 #112（`history` / `schedule` / `stats` 的 `--q` / `--kind`）对齐：关键词大小写不敏感子串、多条件 AND；两边实现待 #112 收敛后合并到同一匹配函数。P6 事件侧 `--kind` 取值为事件枚举 `once` / `recurring`；旧窗口行由 `type` 映射（`oneoff` / `appointment` → `once`，其余 → `recurring`）。
 
-## 5h. 任务清单：`state/tasks.db` 为唯一真相，`tasks.md` 为导出视图（#146）
+## 5h. 任务清单：`state/rtc.db` / `state/tasks.db` 为唯一真相，`state/export/tasks.md` 为只读导出视图（#146 / #384）
 
-- **真相在库**：任务身份、标题、日期、时刻、分类、状态、完成时间全部落在 SQLite 表 `tasks`（沿用宿主既有字段与约束）；`tasks.md` 由代码每次写库后从库重新生成，人可读、**不要手改**——手改不回写库，下次导出即被覆盖。
+- **真相在库**：任务身份、标题、日期、时刻、分类、状态、完成时间全部落在 SQLite 表 `tasks`（沿用宿主既有字段与约束）；
+- **只读导出缓存（#384）**：导出视图由代码每次写库后从库重新生成到 `state/export/tasks.md`（**不再放工作区根**），写完置只读（下次覆盖前临时去只读位、写完恢复）；安装器不再在工作区根生成 `tasks.md`。人可读、**不要手改**——手改不回写库，下次导出即被覆盖。
 - **状态枚举**：`open` / `done` / `skipped`。`done` 写 `done_ts`；`undo` 恢复 `open` 并清 `done_ts`。`done` / `skipped` 保留在库，不进导出视图。
 - **完成时间（#294）**：定时定点待办（`due_date` + 约定时刻，`start_time` 优先、缺省取 `end_time`）调 `done` 且不传 `--at` 时，若约定时刻已到，`done_ts` 记该约定时刻（工作区时区）；约定时刻未到或没有约定时刻则记当前时刻。`done --at <时间>` 接受 `HH:MM`（补当天）、`YYYY-MM-DD HH:MM` 与 ISO 8601，不能晚于当前时刻；已 `done` 任务带 `--at` 可更正 `done_ts`，不带 `--at` 重复 `done` 保持幂等。`edit --status done` 首次转完成沿用同一默认口径；`updated_ts` 始终记实际修改时刻。
 - **放置（B 方案）**：模板只写在每日固定区；日切由 `rtc tasks prep`（兼容旧名 `tasks-prep`）生成为当天实例，**计入 Today 的 12 条建议上限**，超了只告警不截断。
@@ -455,12 +456,12 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 - **漏日**：只生成“当天”实例，不补昨天或更早；`prep --date` 只用于显式补当天/测试，不批量回填。
 - **预生成未来（#254）**：`rtc tasks prep --days N`（默认 1；`tasks-prep --days N` 兼容入口同）从当天起连续生成未来 N 天的每日固定实例（`N=2` 即今天 + 明天），每天幂等；与 `--date` 互斥（`--date` 只接受 `--days 1`）。
 - **写入原子与审计**：一次写操作一个 `BEGIN IMMEDIATE` 事务，失败整体回滚；审计走 `state/audit.jsonl` 只追加流（按既有契约审计失败只打 stderr，不阻断主操作）。原子边界是 DB 事务提交：先提交库，再补审计。
-- **迁移导入**：`rtc tasks migrate [--dry-run]` 把旧 `tasks.md` 里缺失的条目幂等导入 DB；同 id 保留 DB 行（尤其已完成项不被覆盖），重复执行不重复插入，不删除任何既有宿主数据。
+- **迁移导入**：`rtc tasks migrate [--dry-run]` 把旧工作区根 `tasks.md` 里缺失的条目幂等导入 DB；同 id 保留 DB 行（尤其已完成项不被覆盖），重复执行不重复插入，不删除任何既有宿主数据；非 dry-run 导入成功后把旧工作区根 `tasks.md` 归档到 `state/legacy/tasks.md`（重名加时间戳），工作区根不再留可手写的清单。旧文件仍在时每次导出在 stderr 提示去处（导出本身不擅自搬动旧文件）。
 - **删除**：`delete` 硬删除（不保留墓碑）；想留痕就用 `skipped`，别抹掉已有的进展记录。
 - **不是提醒**：每日固定项只进任务清单，不建 `routines.json` 窗口；需要固定时刻响铃的，仍走 `add-window`。
-- **done 增量导出（#246）**：`tasks done` 优先在现有 `tasks.md` 上移除该任务行（分区空了补「（无）」），不重读全表；文件缺失或 Today 标题过期时回退全量 `export_markdown()`；已是完成态不再重写视图。
+- **done 增量导出（#246）**：`tasks done` 优先在现有导出视图 `state/export/tasks.md` 上移除该任务行（分区空了补「（无）」），不重读全表；文件缺失或 Today 标题过期时回退全量 `export_markdown()`；已是完成态不再重写视图。
 - **定期清理（#249）**：`rtc tasks prune --older-than N [--dry-run]` 删除 N 天前完成/跳过的任务（按 `done_ts` / `updated_ts` 日期），**open 一律不动**；`--dry-run` 只列 id 不删；删除行摘要记入审计 `tasks-prune`；`list --status open` / `--json` 用于只看未完成。
-- **VTODO 导出（#275）**：`rtc tasks export --ics [路径]` 只读导出全 `VTODO` 的 `.ics`（带路径写文件，省略路径写 stdout；不带 `--ics` 的 `export` 仍生成 `tasks.md`）。映射：`open→NEEDS-ACTION`、`done→COMPLETED`（带 `COMPLETED` 时间）、`skipped→CANCELLED`；`UID:<id>@rtc-kit`、`DUE;VALUE=DATE`、`CATEGORIES`、`DTSTAMP`；`td-daily-*` 模板输出 `RRULE:FREQ=DAILY`，已有模板的 `td-YYYYMMDD-daily-*` 实例不重复导出。只读派生出口：不写库、不回导、不碰 `calendar/*.ics`。
+- **VTODO 导出（#275）**：`rtc tasks export --ics [路径]` 只读导出全 `VTODO` 的 `.ics`（带路径写文件，省略路径写 stdout；不带 `--ics` 的 `export` 仍生成只读缓存 `state/export/tasks.md`）。映射：`open→NEEDS-ACTION`、`done→COMPLETED`（带 `COMPLETED` 时间）、`skipped→CANCELLED`；`UID:<id>@rtc-kit`、`DUE;VALUE=DATE`、`CATEGORIES`、`DTSTAMP`；`td-daily-*` 模板输出 `RRULE:FREQ=DAILY`，已有模板的 `td-YYYYMMDD-daily-*` 实例不重复导出。只读派生出口：不写库、不回导、不碰 `calendar/*.ics`。
 
 ## 6. 三条硬规矩（跨类型）
 
@@ -622,7 +623,7 @@ P3 下半段把影子事件账本里 `kind=recurring` 的事件实例化进当�
 | 早报 | 09:00 agent cron `rtc-report` | `state/reports/<今天>.md`（昨日汇报） | `rtc_report.py` 注入的昨日 history + 今日待办 + `state/notes/<昨天>.md` | `report` | 09:10 `brief-morning-fallback`（`format: report-fallback`） |
 | 晚报 | 21:00 agent cron `rtc-report-evening`（**可选**，默认不开） | `state/reports/<今天>-evening.md`（今日小结） | 同一批账本 + `state/notes/<今天>.md` + 简报块「今天已过」 | `report-evening` | 21:10 `brief-evening-fallback`（`format: report-fallback`） |
 | 周报 | 周一 06:00 `rtc-plan`（已有，**非**模型任务） | 无文件，`plan` stdout 直接出 `📊 上周（…）` | `state/metrics.db` 的 `daily` 表 | 无（纯代码，退出即投递） | 无（`plan` 没跑就没有，靠 §5b 停摆恢复诊断） |
-| 跟进催办 | 周五 17:00 agent cron `rtc-followup`（**可选**，也可复用周报不加 cron） | `state/reports/<今天>-followup.md`（未完成项催办） | `tasks.md` 的 Today 未完成 + 账本 `missed` / 未确认 | `followup` | 周五窗口兜底；复用周报时按周报口径（无回执 / 兜底） |
+| 跟进催办 | 周五 17:00 agent cron `rtc-followup`（**可选**，也可复用周报不加 cron） | `state/reports/<今天>-followup.md`（未完成项催办） | 任务清单的 Today 未完成（只读导出视图 `state/export/tasks.md`）+ 账本 `missed` / 未确认 | `followup` | 周五窗口兜底；复用周报时按周报口径（无回执 / 兜底） |
 
 口径要点：
 

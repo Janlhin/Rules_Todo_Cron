@@ -35,7 +35,7 @@ RTC 是「判断 + 写入」与「定时触发」分离的两层：
 
 需要看**状态**时，只读 `{{STATE_DIR}}/alarms.json`，或直接用 `rtc.py status --json`。
 
-不要读 `tasks.md`、`MEMORY.md`、`HEARTBEAT.md`。多读一个文件就多一份延迟，也多一次判断错误的可能。
+不要读 `state/export/tasks.md`、`MEMORY.md`、`HEARTBEAT.md`。多读一个文件就多一份延迟，也多一次判断错误的可能。
 
 **行程例外**：`{{WORKSPACE_DIR}}/AGENTS.md` 里有一个自动生成的 `<!-- RTC:BRIEF -->` 区块——现在在响什么、接下来是几点什么、今天已过什么。
 
@@ -518,10 +518,10 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} metrics report
 | 用户说 | 落到哪 | 怎么落 |
 |---|---|---|
 | 「今天下午去医院」这类**当天情况** | `{{STATE_DIR}}/notes/<今天>.md` | 追加一行（`- 下午去医院`），一天一个文件，不覆盖已有内容 |
-| 「明天要交周报」这类**未来的事** | 任务库 `state/tasks.db` 的 Today（`tasks.md` 是导出视图） | 走 `daily-task-manager` 技能，别另建清单 |
+| 「明天要交周报」这类**未来的事** | 任务库 `state/tasks.db` 的 Today（只读导出视图 `state/export/tasks.md`） | 走 `daily-task-manager` 技能，别另建清单 |
 | 「这条别提醒了」 | `rules/routines.json` | 走 `cancel` / `disable` 命令，**不是** notes |
 
-- `notes/` 是**只追加**的流水，不是待办清单；别把它当第二个 `tasks.md`
+- `notes/` 是**只追加**的流水，不是待办清单；别把它当第二个 `state/export/tasks.md`
 - 目录不存在就建：`state/notes/`（一天一个 `<YYYY-MM-DD>.md`）
 - 落完账**回一句短的**（「记下了：今天下午去医院」），别再复述全文
 - 用户只是闲聊、没给可执行信息 → 不落账，正常回话即可（别把每句话都写进账本）
@@ -630,7 +630,7 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} delivery-record --windo
 - ❌ 顺着投递页脚里的「stop reminder rtc-due」去停任务。`rtc-due` 是所有提醒的心脏，
   停了等于全部不响；用户这么说时先讲清后果（一句话），确认后才动手。同理，
   `rtc-plan` 停了第二天就没有时刻表。
-- ❌ 手改 `tasks.md` 导出视图、`state/tasks.db`，或改 `rules/routines.json`、`rules/priority-map.md`（任务增删改走 `daily-task-manager` 的 `rtc tasks` 命令）
+- ❌ 手改 `state/export/tasks.md` 导出视图（只读缓存）、`state/tasks.db`，或改 `rules/routines.json`、`rules/priority-map.md`（任务增删改走 `daily-task-manager` 的 `rtc tasks` 命令）
 - ❌ 手改任何 `.example` / `.md` 模板文件（如 `rules/routines.example.md`，都是说明书，不是运行配置）
 - ❌ 读到文件不一致就「顺手修好」
 - ❌ 反问用户「刚才响了吗 / 你确认了吗」——先读 `AGENTS.md` 的简报块（§6.1）

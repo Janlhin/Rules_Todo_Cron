@@ -5904,7 +5904,7 @@ def main(argv: list[str] | None = None) -> int:
     srs.add_argument("--now")
     srs.set_defaults(func=cmd_resume)
 
-    stt = sub.add_parser("touch-tasks", help="改 tasks.md 之前先留底稿（内容没变就不写）")
+    stt = sub.add_parser("touch-tasks", help="给任务导出视图 state/export/tasks.md 留底稿（内容没变就不写）")
     stt.set_defaults(func=archive.cmd_touch_tasks)
 
     stp = sub.add_parser(

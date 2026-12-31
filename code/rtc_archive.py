@@ -224,12 +224,12 @@ def zip_due(targets: list[Path], today: date, every_days: int) -> bool:
 
 
 def snapshot_tasks(keep: int | None = None) -> Path | None:
-    """给 tasks.md 留一份底稿；内容没变就什么都不做。
+    """给任务导出视图留一份底稿；内容没变就什么都不做。
 
-    tasks.md 是从 `state/tasks.db` 导出的视图；这里留的底稿只是冷备一份导出件，
-    任务真相仍在库。手改 tasks.md 不会回写库，下次导出即被覆盖。
+    导出视图在只读缓存 `state/export/tasks.md`（#384；任务真相仍在库）；这里留的底稿
+    只是冷备一份导出件，视图本身只读、由 `rtc tasks export` 重写。
     """
-    src = core.WORKSPACE / "tasks.md"
+    src = core.WORKSPACE / "state" / "export" / "tasks.md"
     if not src.is_file():
         return None
     content = src.read_bytes()
@@ -301,7 +301,7 @@ def cleanup_stale_temps(max_age_hours: float = 24.0) -> list[Path]:
 def cmd_touch_tasks(args: argparse.Namespace) -> int:
     path = snapshot_tasks()
     if path is None:
-        print("tasks: 没有 tasks.md，或内容和上一份底稿一样——不留新底稿")
+        print("tasks: 没有导出视图 state/export/tasks.md，或内容和上一份底稿一样——不留新底稿")
         return 0
     print(f"tasks: 已留底稿 state/backups/{path.name}")
     return 0

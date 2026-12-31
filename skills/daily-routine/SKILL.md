@@ -30,7 +30,7 @@ description: 例行播报。被 cron 在每个整点唤醒时，按"星期×小�
 
 | 类型 | 数据源 |
 |---|---|
-| 汇报 | 任务库 `state/tasks.db` 的 Today（今天）+ 库里 `done` 的最近完成项（`tasks.md` 是导出视图） |
+| 汇报 | 任务库 `state/tasks.db` 的 Today（今天）+ 库里 `done` 的最近完成项（只读导出视图 `state/export/tasks.md`） |
 | 跟进 | 任务库 Today，只看未完成 |
 | 总结 | 任务库 Today（做完/没做）+ 明日预告（`待安排（有日期）` 里明天到期的、以及明天是周六/周日的专项） |
 | 时基 | `rtc.py now`（必须先取） |
