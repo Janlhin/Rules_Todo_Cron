@@ -23,6 +23,14 @@
 - 2026-11-28：`cancel --undo` 支持撤销当天的误取消：按审计流里的取消前快照逐字段恢复今天账本实例，当天有效；跨日 / 无痕迹 / 永久停用窗口拒绝复活，写入走既有 rev 乐观锁（FR-3.4）。
 - 2026-11-26：引入本仓治理骨架（安全政策、变更记录、文档索引、PR 模板与 Dependabot 配置）；既有 `tests` 工作流与校验脚本保持不变。
 
+### Changed
+
+- 2026-12-31：`docs/` 目录重组为按职责分组的子目录：`contracts/`（12 个契约与数据模型：behavior-contract、logging-contract、ics-contract、type-contract、time-model、timezone、repeat-windows、channel-adapter、notify-gateway、intent-ledger、state-rtc-db、ntp-clock）、`runbooks/`（6 个运维手册：RESTORE、boot-wake、troubleshooting、incident-reporting 及其中文版、remote-sync）、`design/`（7 个设计文档：architecture、architecture-flow、proactive-report-design、nlu-l0-l1、host-hermes-hooks、host-oneshot，`docs/audit/2026-11-09-response.md` 并入为 `audit-response-2026-11-09.md`）、`meta/`（contributing、attribution、l2-acceptance）与 `archive/`（一次性记录）；`docs/README.md` 重写为目录地图。全仓库指向旧 docs 路径的引用同步更新约 120 处：根 `README.md` / `AGENTS.md` / `SECURITY.md`、`DECISIONS.md` 36 处、`TASKS.md` 10 处、`code/*.py` 文档字符串 28 处、测试 4 处。
+
+### Removed
+
+- 2026-12-31：移除恢复演练证据目录中 42 个一次性原始命令输出（`*.stdout.txt` / `*.stderr.txt` / `*.meta.txt` / 哈希与目录树转储，2026-11-27 演练）。保留 `MANIFEST.txt`（完整清单与结论）、`drill-driver.ps1` 与 `probe_zip.py`（可复现全部输出），目录现位于 `docs/archive/restore-evidence-2026-11-27/`；原始输出可在 git 历史中本次删除提交之前的版本取回，用途与取回方式见该目录新增的 `README.md`。
+
 ### Fixed
 
 - 2026-12-31：任务导出视图迁出工作区根，改落在只读缓存 `state/export/tasks.md` 并置只读（#384 第 5 条）：安装器不再在工作区根部署 `tasks.md`；`rtc tasks migrate` 导入旧工作区根 `tasks.md` 后归档到 `state/legacy/`（重名加时间戳），旧文件仍在时导出在 stderr 提示去处；同步文档、技能与测试。

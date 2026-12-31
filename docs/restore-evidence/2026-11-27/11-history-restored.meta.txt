@@ -1,5 +1,0 @@
-name=11-history-restored
-exit=0
-elapsedMs=139
-argv=<REPO>\code\rtc.py --workspace <DRILL_DIR>\ws history --month 2026-11
-

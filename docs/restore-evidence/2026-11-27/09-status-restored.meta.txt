@@ -1,5 +1,0 @@
-name=09-status-restored
-exit=0
-elapsedMs=143
-argv=<REPO>\code\rtc.py --workspace <DRILL_DIR>\ws status
-

@@ -12,10 +12,11 @@ AGENTS = REPO / "templates" / "AGENTS.example.md"
 ALARM = REPO / "skills" / "alarm-clock" / "SKILL.md"
 TASK_MGR = REPO / "skills" / "daily-task-manager" / "SKILL.md"
 REDACTED_DOCS = [
-    REPO / "docs" / "verification-2026-11-16.md",
-    REPO / "docs" / "l2-acceptance.md",
-    REPO / "docs" / "restore-evidence" / "2026-11-27" / "MANIFEST.txt",
-    REPO / "docs" / "restore-evidence" / "2026-11-27" / "01-install.stdout.txt",
+    REPO / "docs" / "archive" / "verification-2026-11-16.md",
+    REPO / "docs" / "meta" / "l2-acceptance.md",
+    REPO / "docs" / "archive" / "restore-evidence-2026-11-27" / "MANIFEST.txt",
+    REPO / "docs" / "archive" / "restore-evidence-2026-11-27" / "drill-driver.ps1",
+    REPO / "docs" / "archive" / "restore-evidence-2026-11-27" / "probe_zip.py",
 ]
 
 GITHUB_LINK = re.compile(r"https://github\.com/Janlhin/Rules_Todo_Cron[^\s)\]]*")

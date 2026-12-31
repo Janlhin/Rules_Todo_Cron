@@ -15,7 +15,7 @@ Rules_Todo_Cron 是一套本地规则包与确定性 Python 脚本：Markdown �
 - 影响（可能读到 / 改动什么）；
 - 建议的修复方式。
 
-故障从本地错误到上报 issue 的完整流程见 [docs/incident-reporting.md](docs/incident-reporting.md)（[简体中文](docs/incident-reporting.zh-CN.md)）。
+故障从本地错误到上报 issue 的完整流程见 [docs/incident-reporting.md](docs/runbooks/incident-reporting.md)（[简体中文](docs/runbooks/incident-reporting.zh-CN.md)）。
 
 ## 已知缺口
 
@@ -25,5 +25,5 @@ Rules_Todo_Cron 是一套本地规则包与确定性 Python 脚本：Markdown �
 ## 安全默认
 
 - 仓库是干净模板，个人信息、真实作息、本机路径、账号与投递目标均为 `{{占位符}}`。
-- 备份目标盘由 `rules/backup.json` 指定；恢复办法见 [docs/troubleshooting.md](docs/troubleshooting.md) 与 [docs/RESTORE.md](docs/RESTORE.md)。
+- 备份目标盘由 `rules/backup.json` 指定；恢复办法见 [docs/troubleshooting.md](docs/runbooks/troubleshooting.md) 与 [docs/RESTORE.md](docs/runbooks/RESTORE.md)。
 - 本仓不提交凭据、令牌、内网地址或个人联系方式。

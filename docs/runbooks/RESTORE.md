@@ -227,7 +227,7 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} status
 
 **运行环境**：Windows（`{{HOSTNAME}}`），仓库 `.venv` Python 3.13.15；演练根目录
 `%TEMP%\rtc-restore-drill-20261127`，跑完可整目录删除。原始 stdout / stderr 逐字留存于附录
-[`docs/restore-evidence/2026-11-27/`](restore-evidence/2026-11-27/MANIFEST.txt)（每条命令一个
+[`docs/archive/restore-evidence-2026-11-27/`](../archive/restore-evidence-2026-11-27/MANIFEST.txt)（每条命令一个
 `*.stdout.txt` / `*.stderr.txt`，`.meta.txt` 记退出码与耗时）；本节只贴关键原文。
 
 **记号**：`<WS>` 临时工作区，`<TARGET>` 临时备份目录，`<RESTORE>` 临时解压目录，

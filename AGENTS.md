@@ -21,12 +21,12 @@
 
 ## 项目约定
 
-- **唯一真相源**：`rules/routines.json` 决定「何时响」；运行状态统一收在 `state/rtc.db`（`state/alarms.json` 等旧文件为兼容镜像，口径见 `docs/state-rtc-db.md`）。两者只由 `code/rtc.py` 的子命令写入。
+- **唯一真相源**：`rules/routines.json` 决定「何时响」；运行状态统一收在 `state/rtc.db`（`state/alarms.json` 等旧文件为兼容镜像，口径见 `docs/contracts/state-rtc-db.md`）。两者只由 `code/rtc.py` 的子命令写入。
 - **代码与数据分离**：`code/` 只放确定性脚本；`contract/` 是机器可读契约；`rules/`、`skills/`、`templates/` 是给人/给模型读的。
 - **占位符**：仓库内一律 `{{WORKSPACE_DIR}}` 这类占位符，禁止写入本机路径、账号、密钥、真实作息。
 - **命令面稳定**：`rtc.py` 的子命令名、参数、退出码属于对外契约，改名等于破坏兼容。
 - **单一入口**：新增能力先加到 `rtc.py` 已有子命令上；确需新命令要有独立提案。
-- **时间与 RTC 状态只以本轮注入为准**：宿主**每轮**把 `rtc status --context` 的 stdout（时间、今日概况、欠账、下一档、最近投递、恢复状态）注入到本轮上下文末尾（Hermes 实测为追加在最后一条 user 消息之后，见 `docs/host-hermes-hooks.md`）。涉及 RTC/提醒/日程/今天安排的问题，必须以本轮注入状态或本轮现跑 `rtc.py brief/status/history/delivery` 为准；禁止从对话历史、日志、归档推断日期与时刻，禁止凭对话历史或长期记忆回答（issue #143）。RTC 易变状态（响铃/确认/漏响/待响/投递/停摆恢复）不得写入长期记忆，旧记忆失效；注入块为实时权威，与历史对话或长期记忆冲突时以注入块为准。
+- **时间与 RTC 状态只以本轮注入为准**：宿主**每轮**把 `rtc status --context` 的 stdout（时间、今日概况、欠账、下一档、最近投递、恢复状态）注入到本轮上下文末尾（Hermes 实测为追加在最后一条 user 消息之后，见 `docs/design/host-hermes-hooks.md`）。涉及 RTC/提醒/日程/今天安排的问题，必须以本轮注入状态或本轮现跑 `rtc.py brief/status/history/delivery` 为准；禁止从对话历史、日志、归档推断日期与时刻，禁止凭对话历史或长期记忆回答（issue #143）。RTC 易变状态（响铃/确认/漏响/待响/投递/停摆恢复）不得写入长期记忆，旧记忆失效；注入块为实时权威，与历史对话或长期记忆冲突时以注入块为准。
 - **时基必须回读**：任何涉及「今天 / 明天 / 现在 / 已过期 / 待响」的判断，先跑 `rtc.py now`，并在同一轮内使用其返回值，不得跨轮复用。未回读权威时间而沿用上下文时间记为 `context_inferred` 违规，留痕 `state/time-read.jsonl`；`rtc status` 统计当日违规次数（issue #208）。
 - **时区是初始化事实**：`install.py` 首次安装时探测本机时区并请用户确认，落盘 IANA 名与 `timezoneSource`；缺 tzdata 拒绝安装。输出时区标注统一走 `rtc_core.zone_badge`，禁止各命令自己拼一套。
 - **自然语言时间首选 `--when`**：事件 `create` 遇到「今天 17:50」「明天下午三点」这类自然语言时间一律走 `--when "<中文短语>"`，由 `rtc_nlu` 用注入的权威 now + IANA 时区确定性解析；不得自行换算成 ISO 8601 / epoch 再传 `--start` / `--end`。结构化 `--start` / `--end` 只给已验证或机器生成的精确值，成功后按 stdout 回显的 RFC 9557 时间与 uid 当场核对（issue #263）。
@@ -71,15 +71,15 @@
 - `DECISIONS.md` —— 追加式决策日志（含被否决方案与理由）
 - `TASKS.md` —— 任务队列与待裁决台账（完成判据必须可机器判定）
 - `MANIFEST.md` —— 第三方来源登记（名称 / 来源 / 版本 / SHA256 / 用途 / 许可结论）
-- `docs/architecture.md` —— 分层与职责边界
-- `docs/contributing.md` —— 怎么改、占位符怎么填
-- `docs/troubleshooting.md` —— 故障处置与备份恢复
-- `docs/audit/2026-11-09-response.md` —— 外部审计逐条处置
+- `docs/design/architecture.md` —— 分层与职责边界
+- `docs/meta/contributing.md` —— 怎么改、占位符怎么填
+- `docs/runbooks/troubleshooting.md` —— 故障处置与备份恢复
+- `docs/design/audit-response-2026-11-09.md` —— 外部审计逐条处置
 
 ## 删除授权边界
 
 - **可自主删**：`tools/one-off/` 里已完成使命的一次性脚本；没有任何引用、且不在 `README.md` 目录表里的临时产物。删完在交付说明列清单。
-- **先提案再删**：`code/` 下的函数与模块、`contract/` 下的 schema、`docs/` 下的文档、`docs/audit/` 记录、任何测试用例。
+- **先提案再删**：`code/` 下的函数与模块、`contract/` 下的 schema、`docs/` 下的文档、`docs/archive/` 记录、任何测试用例。
 - **禁止删**：状态机分支、对外命令面（子命令/参数/退出码）、`history.db` 既有列、`contract/examples/` 里被文档引用的示例。
 - 先删后报视为流程违规，即便删对了。
 

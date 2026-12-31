@@ -1,5 +1,0 @@
-name=08-status-after-delete
-exit=0
-elapsedMs=124
-argv=<REPO>\code\rtc.py --workspace <DRILL_DIR>\ws status
-

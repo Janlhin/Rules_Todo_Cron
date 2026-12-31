@@ -1,5 +1,0 @@
-name=07-status-restore-readonly
-exit=0
-elapsedMs=141
-argv=<REPO>\code\rtc.py --workspace <DRILL_DIR>\restore status
-

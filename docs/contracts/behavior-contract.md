@@ -1,6 +1,6 @@
 # 业务契约：plan → due → ack → rollover
 
-> 数据契约管**形态**（`contract/*.schema.json`，见 [contract/README.md](../contract/README.md)）；
+> 数据契约管**形态**（`contract/*.schema.json`，见 [contract/README.md](../../contract/README.md)）；
 > 本文管**行为**。两者不共用一把尺子，也不建两套门禁：行为测试与契约测试都跑在
 > `scripts/verify.ps1` 的同一条链上。
 
@@ -668,7 +668,7 @@ P3 下半段把影子事件账本里 `kind=recurring` 的事件实例化进当�
 - 落库接线：事件命令层以 `recurring=True` 解析并落账 `start` / `end` / `rrule`；
   `rtc_once.py` 一次性入口仍保持开关默认关闭。occurrence 展开联动由 P3 接线。
 - 拒绝出口复用既有失败路径，退出码 **2**；不新增退出码值。
-- 支持 / 不支持清单与歧义口径见 [nlu-l0-l1.md](nlu-l0-l1.md)。
+- 支持 / 不支持清单与歧义口径见 [nlu-l0-l1.md](../design/nlu-l0-l1.md)。
 
 ## 9. 这份文档怎么维护
 

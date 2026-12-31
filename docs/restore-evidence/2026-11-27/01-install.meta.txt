@@ -1,5 +1,0 @@
-name=01-install
-exit=0
-elapsedMs=263
-argv=<REPO>\install.py --workspace <DRILL_DIR>\ws --harness-scripts-dir <DRILL_DIR>\harness-scripts --harness-skills-dir <DRILL_DIR>\harness-skills
-
