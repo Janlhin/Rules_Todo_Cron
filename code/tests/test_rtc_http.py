@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import shutil
@@ -19,6 +20,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 CODE = Path(__file__).resolve().parents[1]
@@ -88,8 +90,14 @@ class RtcHttpCase(unittest.TestCase):
             os.environ["RTC_TEST"] = cls._old_rtc_test
 
     def setUp(self) -> None:
+        self._old_root = os.environ.get("RTC_HTTP_ROOT")
         self.root = Path(tempfile.mkdtemp(prefix="rtc_http_test-"))
         self.addCleanup(shutil.rmtree, self.root, True)
+        os.environ["RTC_HTTP_ROOT"] = os.path.realpath(str(self.root / "rtc"))
+        if self._old_root is None:
+            self.addCleanup(os.environ.pop, "RTC_HTTP_ROOT", None)
+        else:
+            self.addCleanup(os.environ.__setitem__, "RTC_HTTP_ROOT", self._old_root)
         self.addCleanup(rtc_http._IDEMPOTENCY_CACHE.clear)
         rtc_http._IDEMPOTENCY_CACHE.clear()
         self.ws1 = self._init_workspace("u1")
@@ -103,12 +111,17 @@ class RtcHttpCase(unittest.TestCase):
         )
         return ws
 
-    def _request(self, path: str, data: bytes | None = None) -> tuple[int, dict]:
+    def _request(
+        self, path: str, data: bytes | None = None, *, headers: dict[str, str] | None = None
+    ) -> tuple[int, dict]:
+        req_headers = {"Content-Type": "application/json"}
+        if headers:
+            req_headers.update(headers)
         req = urllib.request.Request(
             self.base_url + path,
             data=data,
             method="POST" if data is not None else "GET",
-            headers={"Content-Type": "application/json"},
+            headers=req_headers,
         )
         try:
             with urllib.request.urlopen(req, timeout=10) as resp:
@@ -473,6 +486,179 @@ class ContractTest(RtcHttpCase):
         # 规范参数优先于别名
         normalized = rtc_http._normalize_params("ack", {"windowId": "w1", "window": "w2"})
         self.assertEqual(normalized["window"], "w2")
+
+    def test_idempotency_conflict_on_param_mismatch(self) -> None:
+        params = {"id": "a", "label": "窗 A", "start": "09:00", "end": "09:30", "interval": 10}
+        status, first = self._rpc("add-window", params, key="same")
+        self.assertEqual(status, 200, first)
+        self.assertEqual(first["code"], "WINDOW_ADDED")
+        count = len(self._audit_events(self.ws1))
+
+        status, body = self._rpc("add-window", dict(params, id="b", label="窗 B"), key="same")
+        self.assertEqual(status, 409, body)
+        self._assert_error_shape(body, "E_IDEMPOTENCY_CONFLICT")
+        self.assertEqual(len(self._audit_events(self.ws1)), count)
+        self.assertNotIn('"id": "b"', (self.ws1 / "rules" / "routines.json").read_text(encoding="utf-8"))
+
+        # 规范化等价请求（window 对象摊平 + 键序不同）仍应命中同一缓存
+        equivalent = {"window": {k: params[k] for k in reversed(list(params))}}
+        status, repeat = self._rpc("add-window", equivalent, key="same")
+        self.assertEqual(status, 200, repeat)
+        self.assertEqual(repeat, first)
+
+        # 同键换命令也算参数冲突
+        status, body = self._rpc("create", {"title": "交周报", "when": "明天下午三点"}, key="same")
+        self.assertEqual(status, 409, body)
+        self._assert_error_shape(body, "E_IDEMPOTENCY_CONFLICT")
+
+    def test_idempotency_persists_across_process_cache_reset(self) -> None:
+        params = {"id": "persist-win", "label": "持久化窗", "start": "09:00", "end": "09:30", "interval": 10}
+        status, first = self._rpc("add-window", params, key="persist-1")
+        self.assertEqual(status, 200, first)
+        count = len(self._audit_events(self.ws1))
+        rtc_http._IDEMPOTENCY_CACHE.clear()  # 模拟进程重启，进程内缓存清空
+        status, second = self._rpc("add-window", params, key="persist-1")
+        self.assertEqual(status, 200, second)
+        self.assertEqual(second, first)
+        self.assertEqual(len(self._audit_events(self.ws1)), count)
+        status, conflict = self._rpc("add-window", dict(params, id="other"), key="persist-1")
+        self.assertEqual(status, 409, conflict)
+        self._assert_error_shape(conflict, "E_IDEMPOTENCY_CONFLICT")
+
+    def test_workspace_root_and_symlink_rejection(self) -> None:
+        outside = self.root / "victim-project"  # 合法 uid 名但不在允许根内
+        status, body = self._rpc("status", ws=outside)
+        self.assertEqual(status, 400, body)
+        self._assert_error_shape(body, "E_BAD_WORKSPACE")
+        self.assertFalse(outside.exists())
+
+        with mock.patch.dict(os.environ, {"RTC_HTTP_ROOT": ""}):
+            status, body = self._rpc("status")
+        self.assertEqual(status, 400, body)
+        self._assert_error_shape(body, "E_BAD_WORKSPACE")
+
+        target = self.root / "outside-target"
+        target.mkdir()
+        # 模拟 POSIX 符号链接解析结果：Windows 无符号链接权限时仍覆盖真实路径校验。
+        real_realpath = os.path.realpath
+        linked_ws = self.root / "rtc" / "u1_escape"
+        linked_parent = self.root / "rtc" / "link_dir" / "u9"
+
+        def fake_realpath(path: str | os.PathLike[str], *args: Any, **kwargs: Any) -> str:
+            if str(path) == str(linked_ws):
+                return str(target)
+            if str(path) == str(linked_parent):
+                return str(target / "u9")
+            return real_realpath(path, *args, **kwargs)
+
+        with mock.patch.object(rtc_http.os.path, "realpath", side_effect=fake_realpath):
+            with mock.patch.object(rtc_http.Path, "is_symlink", return_value=True):
+                status, body = self._rpc("status", ws=linked_ws)
+            self.assertEqual(status, 400, body)
+            self._assert_error_shape(body, "E_BAD_WORKSPACE")
+            with mock.patch.object(rtc_http.Path, "is_symlink", return_value=False):
+                status, body = self._rpc("status", ws=linked_parent)
+            self.assertEqual(status, 400, body)
+            self._assert_error_shape(body, "E_BAD_WORKSPACE")
+        self.assertEqual(list(target.iterdir()), [])
+
+        link = self.root / "rtc" / "u1_link"
+        try:
+            link.symlink_to(target, target_is_directory=True)
+            parent_link = self.root / "rtc" / "link_dir"
+            parent_link.symlink_to(target, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            return  # 平台不支持创建符号链接，上面已用模拟真实路径覆盖
+        for bad in (link, parent_link / "u9"):
+            with self.subTest(bad=str(bad)):
+                status, body = self._rpc("status", ws=bad)
+                self.assertEqual(status, 400, body)
+                self._assert_error_shape(body, "E_BAD_WORKSPACE")
+        self.assertEqual(list(target.iterdir()), [])
+
+    def test_rpc_token_auth(self) -> None:
+        token = "test-shared-secret"
+        payload = json.dumps(
+            {
+                "contractVersion": rtc_http.CONTRACT_VERSION,
+                "workspace": str(self.ws1),
+                "command": "status",
+                "params": {},
+            }
+        ).encode("utf-8")
+        with mock.patch.dict(os.environ, {"RTC_HTTP_TOKEN": token}):
+            for headers in (None, {"Authorization": "Bearer wrong"}):
+                with self.subTest(headers=headers):
+                    status, body = self._request("/rpc", payload, headers=headers)
+                    self.assertEqual(status, 401, body)
+                    self._assert_error_shape(body, "E_UNAUTHORIZED")
+            for headers in (
+                {"Authorization": f"Bearer {token}"},
+                {"X-RTC-Token": token},
+            ):
+                with self.subTest(headers=headers):
+                    status, body = self._request("/rpc", payload, headers=headers)
+                    self.assertEqual(status, 200, body)
+                    self._assert_success_shape(body)
+            status, body = self._request("/health")
+            self.assertEqual(status, 200)
+            server = rtc_http.create_server(host="127.0.0.1", port=0)
+            server.server_close()
+            server = rtc_http.create_server(host="0.0.0.0", port=0)
+            server.server_close()
+
+        with self.assertRaisesRegex(ValueError, "RTC_HTTP_TOKEN"):
+            rtc_http.create_server(host="0.0.0.0", port=0)
+
+    def test_overview_registered_and_event_code(self) -> None:
+        self.assertIn("overview", rtc_http.COMMANDS)
+        self.assertEqual(rtc_http.COMMAND_CODES["overview"], "OVERVIEW")
+        status, body = self._rpc("overview", {"date": "2026-12-31"})
+        self.assertEqual(status, 200, body)
+        self._assert_success_shape(body)
+        self.assertEqual(body["code"], "OVERVIEW")
+        for sub in ("status", "schedule", "history"):
+            self.assertIn(sub, body["params"])
+
+    def test_internal_exception_sanitized(self) -> None:
+        secret = str(self.root / "private" / "secret-path")
+        with (
+            mock.patch.object(rtc_http, "_exec_one", side_effect=RuntimeError(f"读取失败：{secret}")),
+            mock.patch.object(sys, "stderr", new_callable=io.StringIO) as err,
+        ):
+            status, body = self._rpc("status")
+        self.assertEqual(status, 500)
+        self._assert_error_shape(body, "E_INTERNAL")
+        self.assertNotIn(secret, json.dumps(body, ensure_ascii=False))
+        self.assertNotIn("RuntimeError", body["message"])
+        self.assertIn(secret, err.getvalue())
+
+    def test_due_event_code_uses_first_fire_action(self) -> None:
+        missed = {"action": "due-missed", "target": "wake"}
+        fire = {"action": "due-fire", "target": "w2"}
+        with (
+            mock.patch.object(rtc_http, "_core_call", return_value=(0, "投递正文", "")),
+            mock.patch.object(rtc_http, "_audit_snapshot", side_effect=[[], [missed, fire]]),
+        ):
+            status, body = self._rpc("due")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["code"], "DUE")
+        self.assertEqual(body["params"]["fired"], ["w2"])
+
+    def test_add_window_rejects_non_object_window(self) -> None:
+        for bad in ("not-an-object", ["a"], 123, None):
+            with self.subTest(bad=bad):
+                status, body = self._rpc("add-window", {"id": "w", "window": bad})
+                self.assertEqual(status, 400, body)
+                self._assert_error_shape(body, "E_INVALID_PARAMS")
+
+    def test_plan_build_argv_omits_adapter_bool_flags(self) -> None:
+        argv = rtc_http._build_argv(
+            rtc_http.COMMANDS["plan"],
+            {"dry_run": True, "preview": True, "for_date": "2026-12-31"},
+        )
+        self.assertNotIn("", argv)
+        self.assertEqual(argv, ["--for-date", "2026-12-31"])
 
 
 if __name__ == "__main__":

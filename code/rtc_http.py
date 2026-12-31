@@ -3,6 +3,16 @@
 
   python rtc_http.py                      # 监听 RTC_HTTP_HOST / RTC_HTTP_PORT，默认 127.0.0.1:8788
 
+安全启用（生产/多用户部署必须配置）：
+  RTC_HTTP_ROOT  允许 workspace 所在的根目录（绝对路径；多个用 os.pathsep 分隔）。
+                 未配置时 fail-closed：/rpc 拒绝所有 workspace 请求（E_BAD_WORKSPACE），
+                 防止任意本机进程通过指定绝对路径读写他人数据。
+  RTC_HTTP_TOKEN 共享密钥；配置后 /rpc 必须带 Authorization: Bearer <token>
+                 或 X-RTC-Token: <token>，否则 401 E_UNAUTHORIZED。
+                 未配置时仅允许环回地址监听（127.0.0.1 / ::1 / localhost）；
+                 如需监听非环回地址，必须先配置 RTC_HTTP_TOKEN。
+  RTC_HTTP_HOST / RTC_HTTP_PORT 监听地址与端口（默认 127.0.0.1:8788）。
+
 接口（与语言无关，网关只依赖此契约，不 import RTC 任何 Python 模块）：
 
   GET  /health                            -> 存活与版本
@@ -33,15 +43,22 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import hashlib
+import hmac
 import io
+import ipaddress
 import json
 import os
 import re
+import sqlite3
 import sys
 import threading
+import time
+import traceback
 from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from email.message import Message
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -56,6 +73,8 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8788
 MAX_BODY_BYTES = 1024 * 1024
 MAX_IDEMPOTENCY_CACHE = 1024
+# 写命令幂等响应的跨进程持久化库（位于各 workspace 的 state/ 下，不触碰核的 rtc.db）。
+IDEMPOTENCY_DB_NAME = "http-idempotency.db"
 # 与网关 workspace_for_uid 一致：一用户一 workspace，目录名即 uid。
 UID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
@@ -129,6 +148,9 @@ COMMANDS: dict[str, CommandSpec] = {
         write=True,
     ),
     "status": CommandSpec("status", {"context": _p("--context", "bool"), "now": _p("--now")}, json=True),
+    # overview 是缝 B 组合只读命令（不调用核的 overview 子命令），由 _exec_one 分发到
+    # status/schedule/history；此处注册以保证契约发现与 _normalize_params 可用。
+    "overview": CommandSpec("overview", {"date": _p("", "positional")}, json=True),
     "create": CommandSpec(
         "create",
         {
@@ -365,6 +387,7 @@ _AUDIT_DROP_KEYS = frozenset({"reason", "message", "body", "stdout", "component"
 # core 的全局 WORKSPACE / STATE / rtc_clock 状态是进程级的；进程内串行调用，
 # 跨进程并发仍由 core 自己的文件锁与 rev CAS 保证。
 _CORE_LOCK = threading.RLock()
+# 缓存值同时保存规范化请求指纹，命中时不一致按冲突处理，绝不静默返回别的请求结果。
 _IDEMPOTENCY_CACHE: OrderedDict[tuple[str, str, str], dict[str, Any]] = OrderedDict()
 
 
@@ -376,6 +399,50 @@ def _tzdb_version() -> str:
     return core.tzdata_version() or "system"
 
 
+def _allowed_roots() -> list[Path]:
+    """读取 RTC_HTTP_ROOT（支持 os.pathsep 分隔多个根目录）；未配置时返回空列表（fail-closed）。"""
+    raw = os.environ.get("RTC_HTTP_ROOT") or ""
+    roots: list[Path] = []
+    for part in raw.split(os.pathsep):
+        part = part.strip()
+        if part:
+            roots.append(Path(os.path.realpath(part)))
+    return roots
+
+
+def _is_within(path: Path, root: Path) -> bool:
+    """兼容旧 Python 的包含关系判定（不依赖 3.9+ 的 Path.is_relative_to）。"""
+    try:
+        return os.path.normcase(os.path.commonpath([str(root), str(path)])) == os.path.normcase(str(root))
+    except ValueError:  # Windows 不同盘符
+        return False
+
+
+def _configured_token() -> str | None:
+    return os.environ.get("RTC_HTTP_TOKEN") or None
+
+
+def _check_auth(headers: Message) -> None:
+    """配置 RTC_HTTP_TOKEN 后强制校验 /rpc 共享密钥；未配置时仅保留环回监听约束。"""
+    token = _configured_token()
+    if not token:
+        return
+    supplied = headers.get("Authorization") or headers.get("X-RTC-Token") or ""
+    if supplied.startswith("Bearer "):
+        supplied = supplied[len("Bearer ") :]
+    if not supplied or not hmac.compare_digest(supplied, token):
+        raise RpcError("E_UNAUTHORIZED", "缺少或错误的鉴权凭据", HTTPStatus.UNAUTHORIZED)
+
+
+def _is_loopback_host(host: str) -> bool:
+    if host.lower() in ("localhost", "127.0.0.1", "::1"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def _validate_workspace(value: Any) -> Path:
     if not isinstance(value, str) or not value.strip() or "\0" in value:
         raise RpcError("E_BAD_WORKSPACE", "workspace 必须是非空绝对路径字符串")
@@ -384,9 +451,21 @@ def _validate_workspace(value: Any) -> Path:
     ws = Path(os.path.normpath(value))
     if ws.parent == ws or not UID_RE.match(ws.name):
         raise RpcError("E_BAD_WORKSPACE", "workspace 末级目录名必须是合法 uid")
+    roots = _allowed_roots()
+    if not roots:
+        raise RpcError("E_BAD_WORKSPACE", "未配置 RTC_HTTP_ROOT，拒绝处理 workspace")
+    # 真实路径解析：拦截符号链接（含中间目录）把写入导向允许根之外的越界。
+    resolved = Path(os.path.realpath(ws))
+    if ws.is_symlink() or not UID_RE.match(resolved.name):
+        raise RpcError("E_BAD_WORKSPACE", "workspace 不得是符号链接或解析到非常规 uid 目录")
+    if not any(_is_within(resolved, root) and resolved != root for root in roots):
+        raise RpcError("E_BAD_WORKSPACE", "workspace 解析后超出 RTC_HTTP_ROOT 允许范围")
     if ws.exists() and not ws.is_dir():
         raise RpcError("E_BAD_WORKSPACE", "workspace 必须是目录")
     ws.mkdir(parents=True, exist_ok=True)
+    # 创建后再核一次真实路径，避免竞态下经新建符号链接越界。
+    if not any(_is_within(Path(os.path.realpath(ws)), root) for root in roots):
+        raise RpcError("E_BAD_WORKSPACE", "workspace 解析后超出 RTC_HTTP_ROOT 允许范围")
     return ws
 
 
@@ -395,6 +474,8 @@ def _normalize_params(command: str, params: Mapping[str, Any]) -> dict[str, Any]
     spec = COMMANDS[command]
     aliases = {**_GLOBAL_PARAM_ALIASES, **_COMMAND_PARAM_ALIASES.get(command, {})}
     source: dict[str, Any] = {}
+    if command == "add-window" and "window" in params and not isinstance(params["window"], dict):
+        raise RpcError("E_INVALID_PARAMS", "参数 window 必须是 JSON 对象")
     if command == "add-window" and isinstance(params.get("window"), dict):
         # 网关 rtc_create 的 window 对象：摊平其中与 add-window 参数同名的键。
         for k, v in params["window"].items():
@@ -440,6 +521,10 @@ def _build_argv(spec: CommandSpec, params: Mapping[str, Any]) -> list[str]:
         if pspec.kind == "bool":
             if not isinstance(value, bool):
                 raise RpcError("E_INVALID_PARAMS", f"参数 {raw_key} 必须是布尔值")
+            if not pspec.flag:
+                # 适配层自身开关（plan 的 dry_run/preview）由 preview 分支处理，
+                # 绝不向核 CLI 拼出空 argv 元素。
+                continue
             if value:
                 argv.append(pspec.flag)
         elif pspec.kind == "positional":
@@ -651,7 +736,7 @@ def _exec_one(
                 err_code, status, message = _error_status(rc, stderr)
                 raise RpcError(err_code, message, status)
         rev, seq = _rev_seq(ws)
-        return _response(ws, "OVERVIEW_OK", result, rev, seq)
+        return _response(ws, COMMAND_CODES["overview"], result, rev, seq)
 
     # 写路径禁止伪造时刻（--now）；只有只读 / dry-run 预演允许。
     has_now = "now" in {_camel_to_snake(k) for k in params}
@@ -709,8 +794,9 @@ def _exec_one(
             out_params["hasFire"] = bool(banner_lines)
             code = "PREVIEW"
         elif "due-fire" in actions or "due-pre-remind" in actions or "due-ladder" in actions:
-            code = AUDIT_ACTION_CODES.get(actions[0], "DUE")
             fire_actions = ("due-fire", "due-pre-remind", "due-ladder")
+            first_fire = next((a for a in actions if a in fire_actions), "due-fire")
+            code = AUDIT_ACTION_CODES.get(first_fire, "DUE")
             out_params["fired"] = [ev.get("target") for ev in events if ev.get("action") in fire_actions]
         elif "due-missed" in actions:
             code = "MISSED"
@@ -723,6 +809,111 @@ def _exec_one(
         out_params.setdefault("targets", [ev.get("target") for ev in events if ev.get("target") is not None])
 
     return _response(ws, code, out_params, rev, seq)
+
+
+def _canonical_json(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
+
+
+def _request_fingerprint(ws: Path, command: str, params: Mapping[str, Any]) -> str:
+    """规范化请求指纹：command + 解析后的 workspace + 规范化参数（含别名摊平）的哈希。"""
+    canonical = {
+        "contractVersion": CONTRACT_VERSION,
+        "command": command,
+        "workspace": os.path.realpath(str(ws)),
+        "params": params,
+    }
+    return hashlib.sha256(_canonical_json(canonical).encode("utf-8")).hexdigest()
+
+
+def _check_idempotency_fingerprint(expected: str, actual: str) -> None:
+    if not hmac.compare_digest(expected, actual):
+        raise RpcError("E_IDEMPOTENCY_CONFLICT", "幂等键已用于不同的请求参数", HTTPStatus.CONFLICT)
+
+
+def _cache_put(cache_key: tuple[str, str, str], fingerprint: str, body: dict[str, Any]) -> None:
+    _IDEMPOTENCY_CACHE[cache_key] = {"fingerprint": fingerprint, "body": copy.deepcopy(body)}
+    _IDEMPOTENCY_CACHE.move_to_end(cache_key)
+    while len(_IDEMPOTENCY_CACHE) > MAX_IDEMPOTENCY_CACHE:
+        _IDEMPOTENCY_CACHE.popitem(last=False)
+
+
+def _idem_connect(ws: Path) -> sqlite3.Connection | None:
+    """打开 workspace 私有的幂等持久化库；失败时降级为进程内缓存。"""
+    try:
+        (ws / "state").mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(str(ws / "state" / IDEMPOTENCY_DB_NAME), timeout=15.0, isolation_level=None)
+        con.execute("PRAGMA busy_timeout=15000")
+        con.execute(
+            "CREATE TABLE IF NOT EXISTS http_idempotency ("
+            "key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, body TEXT NOT NULL, created_at REAL NOT NULL)"
+        )
+        return con
+    except (OSError, sqlite3.Error) as exc:
+        sys.stderr.write(f"rtc-http: 幂等持久化不可用，降级为进程内缓存：{exc}\n")
+        return None
+
+
+def _exec_with_idempotency(
+    ws: Path,
+    command: str,
+    params: Mapping[str, Any],
+    key: str | None,
+    cache_key: tuple[str, str, str],
+    fingerprint: str,
+) -> dict[str, Any]:
+    """写命令幂等执行：进程内缓存 + 跨进程 SQLite 持久化，均校验请求指纹。"""
+    cached = _IDEMPOTENCY_CACHE.get(cache_key)
+    if cached is not None:
+        _check_idempotency_fingerprint(str(cached["fingerprint"]), fingerprint)
+        return copy.deepcopy(cached["body"])
+
+    con = _idem_connect(ws)
+    try:
+        if con is not None:
+            try:
+                # BEGIN IMMEDIATE 把「查缓存 + 执行核命令 + 落响应」串成跨进程原子段，
+                # 避免两个进程用同一幂等键并发重复执行写命令。
+                con.execute("BEGIN IMMEDIATE")
+                row = con.execute(
+                    "SELECT fingerprint, body FROM http_idempotency WHERE key=?", (key,)
+                ).fetchone()
+                if row is not None:
+                    _check_idempotency_fingerprint(str(row[0]), fingerprint)
+                    stored = json.loads(str(row[1]))
+                    if isinstance(stored, dict):
+                        _cache_put(cache_key, fingerprint, stored)
+                        return stored
+                    raise ValueError("幂等持久化响应格式非法")
+            except (sqlite3.Error, json.JSONDecodeError, TypeError, ValueError) as exc:
+                sys.stderr.write(f"rtc-http: 幂等持久化读取失败，降级为进程内缓存：{exc}\n")
+                con.close()
+                con = None
+        if con is None:
+            body = _exec_one(ws, command, params, key)
+            _cache_put(cache_key, fingerprint, body)
+            return body
+        body = _exec_one(ws, command, params, key)
+        try:
+            con.execute(
+                "INSERT INTO http_idempotency(key, fingerprint, body, created_at) VALUES(?,?,?,?)",
+                (key, fingerprint, json.dumps(body, ensure_ascii=False, default=str), time.time()),
+            )
+            con.execute(
+                "DELETE FROM http_idempotency WHERE rowid NOT IN "
+                "(SELECT rowid FROM http_idempotency ORDER BY created_at DESC, rowid DESC LIMIT ?)",
+                (MAX_IDEMPOTENCY_CACHE,),
+            )
+            con.execute("COMMIT")
+        except sqlite3.Error as exc:
+            with contextlib.suppress(sqlite3.Error):
+                con.execute("ROLLBACK")
+            sys.stderr.write(f"rtc-http: 幂等持久化写入失败，仅保留进程内缓存：{exc}\n")
+    finally:
+        if con is not None:
+            con.close()
+    _cache_put(cache_key, fingerprint, body)
+    return body
 
 
 def handle_rpc(payload: Any) -> tuple[int, dict[str, Any]]:
@@ -746,23 +937,22 @@ def handle_rpc(payload: Any) -> tuple[int, dict[str, Any]]:
         if key is not None and not isinstance(key, str):
             raise RpcError("E_BAD_REQUEST", "idempotencyKey 必须是字符串或 null")
 
+        normalized = _normalize_params(command, params)
         cache_key = (str(ws), command, key) if key else None
+        fingerprint = _request_fingerprint(ws, command, normalized) if cache_key is not None else ""
         with _CORE_LOCK:
             previous = core.WORKSPACE
             try:
                 core.set_workspace(ws)
-                if cache_key is not None and cache_key in _IDEMPOTENCY_CACHE:
-                    return HTTPStatus.OK, copy.deepcopy(_IDEMPOTENCY_CACHE[cache_key])
-                body = _exec_one(ws, command, params, key)
-                # 写命令（含 add-window / create / edit / postpone / cancel）均按
-                # (workspace, command, idempotencyKey) 缓存响应，重复请求不重复落账；
-                # ack 另把幂等键透传到核内 --event-id，获得跨进程持久化去重。
                 if cache_key is not None and COMMANDS[command].write:
-                    _IDEMPOTENCY_CACHE[cache_key] = copy.deepcopy(body)
-                    _IDEMPOTENCY_CACHE.move_to_end(cache_key)
-                    while len(_IDEMPOTENCY_CACHE) > MAX_IDEMPOTENCY_CACHE:
-                        _IDEMPOTENCY_CACHE.popitem(last=False)
-                return HTTPStatus.OK, body
+                    # 写命令按 (workspace, command, idempotencyKey) 缓存响应，并校验规范化
+                    # 请求指纹；同键不同参数返回 409 E_IDEMPOTENCY_CONFLICT，绝不静默错返。
+                    # 响应同时持久化到 workspace 私有 SQLite 库，跨进程/重启仍可去重；
+                    # ack 另把幂等键透传到核内 --event-id。
+                    return HTTPStatus.OK, _exec_with_idempotency(
+                        ws, command, normalized, key, cache_key, fingerprint
+                    )
+                return HTTPStatus.OK, _exec_one(ws, command, normalized, key)
             finally:
                 core.set_workspace(previous)
     except RpcError as exc:
@@ -772,12 +962,14 @@ def handle_rpc(payload: Any) -> tuple[int, dict[str, Any]]:
             "code": exc.code,
             "message": exc.message,
         }
-    except Exception as exc:  # noqa: BLE001 - HTTP 边界必须把异常翻译成契约错误体
+    except Exception:  # noqa: BLE001 - HTTP 边界必须把异常翻译成契约错误体
+        # 详细异常只留服务端 stderr，响应不回传异常类型或本机路径。
+        traceback.print_exc(file=sys.stderr)
         return HTTPStatus.INTERNAL_SERVER_ERROR, {
             "contractVersion": CONTRACT_VERSION,
             "isError": True,
             "code": "E_INTERNAL",
-            "message": f"{type(exc).__name__}: {exc}",
+            "message": "内部错误（详情见服务端 stderr）",
         }
 
 
@@ -824,6 +1016,11 @@ class RpcHandler(BaseHTTPRequestHandler):
             self._error(HTTPStatus.NOT_FOUND, "E_NOT_FOUND", f"未知路径：{self.path}")
             return
         try:
+            _check_auth(self.headers)
+        except RpcError as exc:
+            self._error(exc.status, exc.code, exc.message)
+            return
+        try:
             length = int(self.headers.get("Content-Length") or "0")
         except ValueError:
             self._error(HTTPStatus.BAD_REQUEST, "E_BAD_REQUEST", "非法 Content-Length")
@@ -843,6 +1040,8 @@ class RpcHandler(BaseHTTPRequestHandler):
 
 def create_server(host: str | None = None, port: int | None = None) -> ThreadingHTTPServer:
     host = host if host is not None else os.environ.get("RTC_HTTP_HOST") or DEFAULT_HOST
+    if not _is_loopback_host(host) and not _configured_token():
+        raise ValueError("非环回地址监听必须配置 RTC_HTTP_TOKEN 共享密钥")
     raw_port = os.environ.get("RTC_HTTP_PORT") if port is None else None
     if raw_port is not None:
         port = int(raw_port)
