@@ -641,6 +641,7 @@ def atomic_write(
             # 印章摘要对不上 = 时刻表在上次程序写出后被手改过（#384）。不给写：
             # 否则这次写会把手改内容顺手盖章成新基线。确认手改请走 --force-handedit
             # （命令入口的 _handedit_gate 已重新盖章，这里看到的摘要就是一致的）。
+            # 时刻表缺失时上面的 expected_digest 校验已先报 Conflict，不会误报成手改。
             raise Validation(_HANDEDIT_REFUSAL)
         if expected_rev is not None and path.exists():
             found = load_json(path).get("rev", 0)
@@ -2919,12 +2920,15 @@ def cmd_plan(args: argparse.Namespace) -> int:
         rdigest = file_digest(ROUTINE)
         rnow = load_routine()
         removed = _prune_expired_oneoffs(rnow, today)
-        if removed and handedit_pending():
+        status = handedit_status()
+        if removed and status == HANDEDIT_PENDING:
             # 手改未确认时不能顺手写回：盖章会把未经确认的手改内容当成新基线（#384）。
             print(
                 "plan: 时刻表被 RTC 之外的东西改过，本次跳过过期一次性提醒清理（先处理手改）",
                 file=sys.stderr,
             )
+        elif removed and status == HANDEDIT_MISSING:
+            print("plan: 找不到时刻表，本次跳过过期一次性提醒清理", file=sys.stderr)
         elif removed:
             _write_routine(rnow, rdigest)
             audit.record(
@@ -4618,21 +4622,41 @@ def seal_path() -> Path:
     return WORKSPACE / "state" / ROUTINE_SEAL
 
 
-def handedit_pending() -> bool:
-    """routines.json 自上次程序写出后是否被外部改过（印章摘要对不上）。
+HANDEDIT_OK = "ok"
+HANDEDIT_MISSING = "missing"
+HANDEDIT_PENDING = "handedit"
 
+
+def handedit_status() -> str:
+    """时刻表相对印章的状态：ok / missing / handedit。
+
+    先判 ``ROUTINE.exists()``：文件缺失是「找不到时刻表」，不能拿
+    ``file_digest`` 的 None 与印章摘要比对，误报成「被 RTC 之外的东西改过」。
     没有印章（新工作区 / 老版本）时不算手改——首次 plan 会补盖。
     """
+    if not ROUTINE.exists():
+        return HANDEDIT_MISSING
     try:
         if not seal_path().exists():
-            return False
+            return HANDEDIT_OK
         seal = load_json(seal_path())
         want = seal.get("digest") if isinstance(seal, dict) else None
     except (Validation, ValueError, TypeError, OSError, AttributeError):
-        return False
+        return HANDEDIT_OK
     if not want:
-        return False
-    return file_digest(ROUTINE) != str(want)
+        return HANDEDIT_OK
+    try:
+        got = file_digest(ROUTINE)
+    except OSError:
+        got = None
+    if got is None:
+        return HANDEDIT_MISSING
+    return HANDEDIT_PENDING if got != str(want) else HANDEDIT_OK
+
+
+def handedit_pending() -> bool:
+    """routines.json 自上次程序写出后是否被外部改过（不含文件缺失）。"""
+    return handedit_status() == HANDEDIT_PENDING
 
 
 _HANDEDIT_REFUSAL = (
@@ -4642,12 +4666,25 @@ _HANDEDIT_REFUSAL = (
 )
 
 
-def _handedit_gate(args: argparse.Namespace) -> int | None:
-    """写时刻表前的显式闸门（#384）：手改未获确认 → 退 3 并说清怎么确认。
+def _routine_missing_refusal() -> str:
+    return (
+        f"找不到时刻表 {ROUTINE}；请先恢复（例如从 "
+        "state/backups/routines.program-last.json 复制回来）"
+    )
 
-    返回 None 表示放行：没手改，或带了 --force-handedit（先把当前内容重新盖章）。
+
+def _handedit_gate(args: argparse.Namespace) -> int | None:
+    """写时刻表前的显式闸门（#384）：手改未确认或时刻表缺失 → 退 3。
+
+    返回 None 表示放行：时刻表存在且没手改，或带了 --force-handedit（先把当前
+    内容重新盖章）。时刻表缺失时即便带 --force-handedit 也不放行，避免给不
+    存在的文件盖章后继续写。
     """
-    if not handedit_pending():
+    status = handedit_status()
+    if status == HANDEDIT_MISSING:
+        print(f"校验失败：{_routine_missing_refusal()}", file=sys.stderr)
+        return 3
+    if status != HANDEDIT_PENDING:
         return None
     if getattr(args, "force_handedit", False):
         seal_routine()
@@ -4663,6 +4700,8 @@ def seal_routine(digest: str | None = None) -> None:
     写入路径在 atomic_write 持有 ROUTINE 独占锁期间调用，摘要、窗口数与
     底稿副本因此来自同一次写入；若摘要已落后于磁盘则直接放弃盖章。
     """
+    if not ROUTINE.exists():
+        return  # 文件不存在时不盖 digest=None 的空印章
     try:
         current = file_digest(ROUTINE)
         if digest is not None and current != digest:
@@ -4684,6 +4723,8 @@ def seal_routine(digest: str | None = None) -> None:
 
 def audit_routine(routine: dict[str, Any]) -> list[str]:
     """时刻表被程序之外的东西改过吗？返回要报告给人的行（正常时为空）。"""
+    if not ROUTINE.exists():
+        return []  # 缺失是「找不到时刻表」，由 load_routine 报，不误报成外部篡改
     try:
         if not seal_path().exists():
             seal_routine()

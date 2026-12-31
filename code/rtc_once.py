@@ -167,14 +167,12 @@ def _main() -> int:
         return fail(f"找不到时刻表 {routines}")
     if not RT.is_file():
         return fail(f"找不到 rtc.py {RT}")
-    if core.handedit_pending():
+    status = core.handedit_status()
+    if status == core.HANDEDIT_MISSING:
+        return fail(f"找不到时刻表 {routines}")
+    if status == core.HANDEDIT_PENDING:
         if not args.force_handedit:
-            print(
-                "拒绝执行：rules/routines.json 被 RTC 之外的东西改过（与上次程序写出的摘要对不上）；"
-                "确认以手改内容为准请加 --force-handedit（会先重新盖章），"
-                "否则先从 state/backups/routines.program-last.json 恢复",
-                file=sys.stderr,
-            )
+            print(f"拒绝执行：{core._HANDEDIT_REFUSAL}", file=sys.stderr)
             return 3
         seal_routine(ws, routines)
     if not ONCE_MIN_WINDOW_MIN <= args.window_min <= 30:

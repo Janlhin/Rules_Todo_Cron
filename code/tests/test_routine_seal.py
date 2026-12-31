@@ -283,5 +283,123 @@ class TestForceHandeditGate(_SealCase):
         self.assertEqual(self.routine_file().read_bytes(), hand_bytes, "手改未确认时不许写回")
 
 
+class TestMissingRoutineGate(_SealCase):
+    """#384 审查：时刻表缺失不是「被手改」，但也不许放行写入或盖空印章。"""
+
+    def test_handedit_status_distinguishes_missing_and_handedit(self):
+        rtc.set_workspace(self.ws)
+        self.assertEqual(rtc.handedit_status(), rtc.HANDEDIT_OK)
+        self.assertFalse(rtc.handedit_pending())
+
+        hand = base_routine()
+        hand["alarmWindows"][0]["label"] = "手改过的起床"
+        self.write_routine(hand)
+        self.assertEqual(rtc.handedit_status(), rtc.HANDEDIT_PENDING)
+        self.assertTrue(rtc.handedit_pending(), "存在但摘要对不上 = 手改")
+
+        self.routine_file().unlink()
+        self.assertEqual(rtc.handedit_status(), rtc.HANDEDIT_MISSING)
+        self.assertFalse(rtc.handedit_pending(), "文件缺失不能误报成外部篡改")
+        self.assertEqual(rtc.audit_routine(base_routine()), [], "audit_routine 不该把缺失报成手改")
+
+    def test_write_command_reports_missing_not_handedit(self):
+        seal_bytes = (self.ws / "state" / "routine-seal.json").read_bytes()
+        self.routine_file().unlink()
+
+        rc, _, err = self.cli("set-time", "--window", "wake", "--start", "07:10")
+        self.assertEqual(rc, 3, err)
+        self.assertIn("找不到时刻表", err)
+        self.assertNotIn("被 RTC 之外的东西改过", err)
+        self.assertNotIn("--force-handedit", err, "缺失时提示盖章确认是误导")
+        self.assertFalse(self.routine_file().exists(), "拒绝时不许凭空建时刻表")
+        self.assertEqual((self.ws / "state" / "routine-seal.json").read_bytes(), seal_bytes)
+
+    def test_force_handedit_does_not_seal_missing_routine(self):
+        seal_bytes = (self.ws / "state" / "routine-seal.json").read_bytes()
+        self.routine_file().unlink()
+
+        rc, _, err = self.cli("set-time", "--window", "wake", "--start", "07:10", "--force-handedit")
+        self.assertEqual(rc, 3, err)
+        self.assertIn("找不到时刻表", err)
+        self.assertNotIn("被 RTC 之外的东西改过", err)
+        self.assertFalse(self.routine_file().exists())
+        self.assertEqual(
+            (self.ws / "state" / "routine-seal.json").read_bytes(),
+            seal_bytes,
+            "不能给不存在的文件盖 digest=None 的空印章",
+        )
+
+    def test_all_routine_writers_refuse_missing_routine(self):
+        cmds = [
+            ("disable", "--window", "wake"),
+            ("enable", "--window", "wake"),
+            ("postpone", "--window", "wake"),
+            ("cancel", "--window", "wake"),
+            ("complete", "--window", "wake"),
+            ("set-time", "--window", "wake", "--start", "07:10"),
+            (
+                "add-window",
+                "--id",
+                "bed",
+                "--label",
+                "睡前",
+                "--start",
+                "22:00",
+                "--end",
+                "22:30",
+                "--interval",
+                "5",
+                "--repeat",
+                "3",
+            ),
+            ("remove-window", "--window", "wake"),
+        ]
+        self.routine_file().unlink()
+        for argv in cmds:
+            rc, _, err = self.cli(*argv)
+            self.assertEqual(rc, 3, f"{argv[0]} 应在缺失时刻表时拒绝：{err}")
+            self.assertIn("找不到时刻表", err, argv[0])
+            self.assertNotIn("被 RTC 之外的东西改过", err, argv[0])
+            self.assertFalse(self.routine_file().exists(), f"{argv[0]} 被拒绝时不许建时刻表")
+
+    def test_atomic_write_with_expected_digest_on_missing_routine_is_conflict(self):
+        rtc.set_workspace(self.ws)
+        seal_bytes = (self.ws / "state" / "routine-seal.json").read_bytes()
+        self.routine_file().unlink()
+        with self.assertRaises(rtc.Conflict) as ctx:
+            rtc.atomic_write(rtc.ROUTINE, base_routine(), expected_rev=None, expected_digest="stale-digest")
+        self.assertNotIn("被 RTC 之外的东西改过", str(ctx.exception))
+        self.assertEqual((self.ws / "state" / "routine-seal.json").read_bytes(), seal_bytes)
+        self.assertFalse(self.routine_file().exists())
+
+    def test_plan_prune_skips_when_routine_missing(self):
+        r = base_routine()
+        r["alarmWindows"].append(
+            {
+                "id": "old-once",
+                "label": "过期的一次性",
+                "start": "09:00",
+                "end": "09:05",
+                "intervalMin": 5,
+                "expectFires": 1,
+                "ackHints": ["知道了"],
+                "oneOff": True,
+                "validFrom": "2026-11-01",
+                "validUntil": "2026-11-01",
+            }
+        )
+        self.write_routine(r)
+        hand_bytes = self.routine_file().read_bytes()
+        rtc.set_workspace(self.ws)
+        err = io.StringIO()
+        with patch.object(rtc, "handedit_status", return_value=rtc.HANDEDIT_MISSING), contextlib.redirect_stderr(err):
+            rc = rtc.cmd_plan(argparse.Namespace(now="2026-11-18T06:00:00+08:00", force=True))
+        self.assertEqual(rc, 0, err.getvalue())
+        self.assertIn("找不到时刻表", err.getvalue())
+        self.assertIn("跳过过期一次性提醒清理", err.getvalue())
+        self.assertNotIn("被 RTC 之外的东西改过", err.getvalue())
+        self.assertEqual(self.routine_file().read_bytes(), hand_bytes)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

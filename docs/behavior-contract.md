@@ -106,7 +106,8 @@ tick 之间，`now <= end` 精确比较**必然**失败，窗口永不投递并�
 - 印章 `state/routine-seal.json` 的摘要与当前文件对不上 = 文件被 RTC 之外的东西改过。
 - 此时所有会写时刻表的命令（`set-time` / `add-window`（非 `--dry-run`）/ `postpone` / `cancel`（含 `--undo`）/ `complete` / `disable` / `enable` / `remove-window`）与 `rtc_once.py` 一律退出 `3`，stderr 提示 `--force-handedit`；拒绝发生在任何副作用（意图登记 / 账本 / 审计）之前。事件级 `--uid` / `--alias` 路径不写时刻表，不受此闸门约束。
 - 带 `--force-handedit`：先把当前文件重新盖章（手改内容被显式采纳为新基线），再执行本次写入。
-- `plan` 不做写入闸门：照常出计划并告警；但手改未确认时跳过过期一次性提醒清理，不写回、不盖章。
+- 时刻表文件缺失（印章还在）单独按「找不到时刻表」处理：写命令同样退出 `3`，提示先恢复（如 `state/backups/routines.program-last.json`），不报成外部手改；即便带 `--force-handedit` 也不放行、不盖空印章。
+- `plan` 不做写入闸门：照常出计划并告警；但手改未确认或时刻表缺失时跳过过期一次性提醒清理，不写回、不盖章。
 - `add-window --dry-run` 照旧只读放行（不写盘）。
 
 ## 3. 输出与退出码契约
