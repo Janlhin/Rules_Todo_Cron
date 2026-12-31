@@ -59,9 +59,7 @@ class SimHorizonTest(unittest.TestCase):
         os.environ[marker] = "keep"
         try:
             type(self).tearDownClass()
-            self.assertEqual(
-                os.environ.get(marker), "keep", "tearDownClass 不得抹掉其它用例新增的环境变量"
-            )
+            self.assertEqual(os.environ.get(marker), "keep", "tearDownClass 不得抹掉其它用例新增的环境变量")
         finally:
             os.environ.clear()
             os.environ.update(env_before)
@@ -138,9 +136,13 @@ class SimHorizonTest(unittest.TestCase):
         )
         for kind, values in milestone.items():
             self.assertEqual(len(values), 1, kind)
-            self.assertEqual(values[0], self.sim.milestone_dates(
-                date(2026, 12, 22), date(2056, 12, 21), dst_ny=True, limit_per_kind=0
-            )[kind][0], kind)
+            self.assertEqual(
+                values[0],
+                self.sim.milestone_dates(
+                    date(2026, 12, 22), date(2056, 12, 21), dst_ny=True, limit_per_kind=0
+                )[kind][0],
+                kind,
+            )
 
     def test_cli_years_defaults_and_exclusivity(self):
         base = ["rtc10y.py", "--world", "w", "--profile", "baseline", "--src-ws", "unused"]

@@ -784,8 +784,12 @@ def migrate(*, dry_run: bool = False, confirm_archive: bool = False) -> dict[str
     md = legacy_tasks_md()
     if not md.is_file():
         return {
-            "existing": 0, "inserted": [], "skipped": [], "dry_run": dry_run,
-            "archived": None, "unparsed": False,
+            "existing": 0,
+            "inserted": [],
+            "skipped": [],
+            "dry_run": dry_run,
+            "archived": None,
+            "unparsed": False,
         }
     candidates = _parse_legacy_markdown(md.read_text(encoding="utf-8"))
 
