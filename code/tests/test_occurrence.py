@@ -117,8 +117,9 @@ class OccurrenceCase(unittest.TestCase):
         return p.returncode, p.stdout, p.stderr
 
     def state(self) -> dict[str, object]:
-        p = self.ws / "state" / "alarms.json"
-        return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+        import rtc_db as state_db
+
+        return state_db.read_alarm_state(self.ws, "current") or {}
 
     def windows(self) -> list[dict[str, object]]:
         return list(self.state().get("windows", []))  # type: ignore[arg-type]

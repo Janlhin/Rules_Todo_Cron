@@ -3,7 +3,7 @@
 
 设计要点（与 rtc.py 拆分前一致，逐字未改）：
   1. 不调用模型。判断"该不该响"是纯布尔逻辑。
-  2. 状态只有一份：<workspace>/state/alarms.json。
+  2. 状态只有一份：<workspace>/state/rtc.db（SQLite 多表，唯一状态真相）。
   3. 时刻表只有一份：<workspace>/rules/routines.json。
   4. 写入是原子的：临时文件 + os.replace，并在写入前比对 rev。
   5. plan 只增不改：已有 acked/missed/skipped 的窗口原样保留。
@@ -62,14 +62,7 @@ if hasattr(sys.stdout, "reconfigure"):
 
 WORKSPACE = Path(os.environ.get("RTC_WORKSPACE") or Path.cwd())
 
-STATE = WORKSPACE / "state" / "alarms.json"
-
-# 预排的次日账本：今天仍用 STATE，跨日第一轮 due 把它激活。
-NEXT_STATE = WORKSPACE / "state" / "alarms.next.json"
-
 ROUTINE = WORKSPACE / "rules" / "routines.json"
-
-SCHEDULE_DIR = WORKSPACE / "state" / "schedule"
 
 GRACE_MIN = 15
 
@@ -303,12 +296,9 @@ def set_workspace(path: Path) -> None:
     所有派生路径必须在这里一起更新——漏掉任何一个，命令就会写到别处
     （曾经踩过：快照目录漏更新，结果写到进程 cwd 下）。
     """
-    global WORKSPACE, STATE, ROUTINE, SCHEDULE_DIR, NEXT_STATE
+    global WORKSPACE, ROUTINE
     WORKSPACE = path
-    STATE = WORKSPACE / "state" / "alarms.json"
-    NEXT_STATE = WORKSPACE / "state" / "alarms.next.json"
     ROUTINE = WORKSPACE / "rules" / "routines.json"
-    SCHEDULE_DIR = WORKSPACE / "state" / "schedule"
     rtc_clock.set_workspace(path)
 
 
@@ -560,7 +550,7 @@ def _apply_recovery(
         cutoff = (now.date() - timedelta(days=14)).isoformat()
         state["history"] = [h for h in history if str(h.get("date", "")) >= cutoff]
         state["rev"] = rev + 1
-        atomic_write(STATE, state, expected_rev=rev)
+        write_alarm_slot("current", state, expected_rev=rev)
         _record_history(state, routine, kind="recovery", window="-", note=identity, ts=now)
         audit.record(
             "recovery",
@@ -581,6 +571,45 @@ def _apply_recovery(
     return recovery.format_message(report, rebuilt=rebuilt)
 
 
+def write_alarm_slot(
+    slot: str,
+    data: dict[str, Any],
+    *,
+    expected_rev: int | None = None,
+    expected_digest: str | None = None,
+    on_published: Callable[[], None] | None = None,
+) -> str:
+    """把运行账本写入 ``rtc.db`` 的 ``alarm_slots(slot)``，返回本次写入内容摘要。
+
+    CAS 口径与 ``atomic_write`` 一致：``expected_rev`` / ``expected_digest`` 与库内
+    现值不符时抛 ``Conflict``，绝不覆盖别人的写入；``on_published`` 在提交成功后
+    调用（回调只能记录发布事实，不应抛异常）。摘要口径与旧文件写入一致——
+    它是「这个操作写出的版本」，供调用方在后续回滚里做 CAS。
+    """
+    payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    new_digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    with _exclusive_file_lock(state_db.db_path(WORKSPACE)):
+        try:
+            state_db.write_alarm_state(
+                WORKSPACE,
+                slot,
+                data,
+                expected_rev=expected_rev,
+                expected_digest=expected_digest,
+            )
+        except state_db.ConflictError as exc:
+            raise Conflict(str(exc)) from exc
+        if on_published is not None:
+            on_published()
+    return new_digest
+
+
+def write_intents_envelope(envelope: dict[str, Any]) -> None:
+    """把意图信封写入 ``rtc.db`` 的 ``intents`` 表（调用方持有意图串行锁）。"""
+    with _exclusive_file_lock(state_db.db_path(WORKSPACE)):
+        state_db.write_intents(WORKSPACE, envelope)
+
+
 def atomic_write(
     path: Path,
     data: dict[str, Any],
@@ -594,41 +623,11 @@ def atomic_write(
     rev 适合程序自己写的账本；摘要适合人会手改的配置文件（时刻表）。
     on_published 在 os.replace 成功后、释放锁之前调用；回调只能记录发布事实，不应抛异常。
     写 routines.json 时盖章也留在同一把锁内，摘要、窗口数和底稿副本才不会串版本。
-    运行账本（alarms.json / alarms.next.json / intents.json）先落统一库 state/rtc.db，
-    再同步旧路径镜像；时刻表等其它文件仍走原来的原子文件写入。
+    运行账本与意图不在这里写：它们只落 ``state/rtc.db``，见 ``write_alarm_slot`` /
+    ``write_intents_envelope``。
     返回本次写入内容的摘要——它是「这个操作写出的版本」，供调用方在
     后续回滚里做 CAS；不能改成重新读磁盘，那会把别人的改动当成自己的基线。
     """
-    managed = path.parent.name == "state" and path.name in (
-        "alarms.json",
-        "alarms.next.json",
-        "intents.json",
-    )
-    is_state = managed and path.name == "alarms.json"
-    is_next = managed and path.name == "alarms.next.json"
-    is_intents = managed and path.name == "intents.json"
-    if is_state or is_next or is_intents:
-        ws = path.parent.parent
-        payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-        new_digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
-        with _exclusive_file_lock(path):
-            try:
-                if is_intents:
-                    state_db.write_intents(ws, data)
-                else:
-                    state_db.write_alarm_state(
-                        ws,
-                        "current" if is_state else "next",
-                        data,
-                        expected_rev=expected_rev,
-                        expected_digest=expected_digest,
-                    )
-            except state_db.ConflictError as exc:
-                raise Conflict(str(exc)) from exc
-            if on_published is not None:
-                on_published()
-        return new_digest
-
     payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
     new_digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
@@ -961,34 +960,36 @@ def take_notices() -> list[str]:
     return got
 
 
-def _load_alarm_slot(slot: str, path: Path) -> Any:
-    """读运行账本槽位；错误口径与 load_json 一致（坏文件给可读 Validation）。"""
+def _load_alarm_slot(slot: str) -> Any:
+    """读运行账本槽位（``rtc.db`` 的 ``alarm_slots``）；错误口径与 load_json 一致。"""
+    db = state_db.db_path(WORKSPACE)
     try:
         return state_db.read_alarm_state(WORKSPACE, slot)
     except json.JSONDecodeError as e:
         raise Validation(
-            f"{path} 不是合法 JSON（第 {e.lineno} 行第 {e.colno} 列：{e.msg}）；"
-            f"该文件未被改动，请从备份恢复或核对是否有手改"
+            f"{db} 的 alarm_slots({slot}) 不是合法 JSON（第 {e.lineno} 行第 {e.colno} 列：{e.msg}）；"
+            f"账本未被改动，请从备份恢复或核对是否有手改"
         ) from None
     except UnicodeDecodeError as e:
-        raise Validation(f"{path} 不是 UTF-8 编码（{e.reason}）；该文件未被改动") from None
+        raise Validation(f"{db} 不是 UTF-8 编码（{e.reason}）；账本未被改动") from None
 
 
 def load_state() -> dict[str, Any] | None:
     if not _state_exists("current"):
         return None
-    state = _load_alarm_slot("current", STATE)
+    state = _load_alarm_slot("current")
     if not isinstance(state, dict):
         raise Validation(
-            f"{STATE} 顶层应是对象（{{…}}），实际是 {type(state).__name__}；"
-            f"该文件未被改动，请从 state 备份恢复"
+            f"{state_db.db_path(WORKSPACE)} 顶层应是对象（{{…}}），实际是 {type(state).__name__}；"
+            f"账本未被改动，请从 state 备份恢复"
         )
     if not isinstance(state.get("windows") or [], list):
-        raise Validation(f"{STATE} 的 windows 应是数组；该文件未被改动")
+        raise Validation(f"{state_db.db_path(WORKSPACE)} 的 windows 应是数组；账本未被改动")
     return state
 
 
 def _state_exists(slot: str) -> bool:
+    """按 ``alarm_slots`` 行判断账本是否存在，不看旧 JSON 文件。"""
     return state_db.alarm_state_exists(WORKSPACE, slot)
 
 
@@ -1311,12 +1312,8 @@ INTENT_FINAL_STATES = frozenset({"acked", "delivered", "cancelled", "missed", "n
 INTENT_KINDS = ("cancel", "ack")
 
 
-def intents_path() -> Path:
-    return WORKSPACE / "state" / "intents.json"
-
-
 def _read_intents_raw() -> dict[str, list[dict[str, Any]]]:
-    """读意图旁路（统一库；兼容旧文件外部改动）；坏数据按空处理，绝不抛栈。"""
+    """读意图旁路（``rtc.db`` 的 ``intents`` 表）；坏数据按空处理，绝不抛栈。"""
     data = state_db.read_intents(WORKSPACE)
     if isinstance(data, dict) and isinstance(data.get("intents"), list):
         return {"intents": [i for i in data["intents"] if isinstance(i, dict)]}
@@ -1341,11 +1338,11 @@ def load_intents(today: str, kinds: tuple[str, ...] = INTENT_KINDS) -> list[dict
 
 @contextlib.contextmanager
 def _intents_serial_lock() -> Iterator[None]:
-    """意图文件读-改-写专用串行锁。
+    """意图读-改-写专用串行锁。
 
-    `atomic_write` 只锁「写」这一小段；如果读发生在锁外，两个 cancel 会同时读到
-    旧文件、各自追加一条、后写的覆盖先写的。这里用独立 sidecar 把整个
-    「读 → 合并 → 写」包起来，避免拿 `intents.json.lock` 再嵌套造成自锁。
+    ``write_intents_envelope`` 只锁「写」这一小段；如果读发生在锁外，两个 cancel
+    会同时读到旧意图、各自追加一条、后写的覆盖先写的。这里用独立 sidecar 把整个
+    「读 → 合并 → 写」包起来，避免再嵌套拿 ``rtc.db`` 的写锁造成自锁。
     """
     with _exclusive_file_lock(WORKSPACE / "state" / "intents.serial"):
         yield
@@ -1355,7 +1352,7 @@ def _register_intent(kind: str, window: str, day_iso: str, now: datetime) -> Non
     """把一条用户意图落账，账本 / 时刻表后续成败都不抹掉。
 
     幂等键 = ``(window, date, kind)``：同日同种类重复请求只留一条；跨日同窗口
-    另记一条。跨日旧条目留在文件里只作痕迹，读取侧按当天 TTL 过滤，不参与核对。
+    另记一条。跨日旧条目留在表里只作痕迹，读取侧按当天 TTL 过滤，不参与核对。
     写失败只报 stderr，不阻断原命令本身（与心跳同一口径）。
     """
     try:
@@ -1370,7 +1367,7 @@ def _register_intent(kind: str, window: str, day_iso: str, now: datetime) -> Non
                 entries.append(
                     {"window": window, "date": day_iso, "kind": kind, "requestedAt": now.isoformat()}
                 )
-            atomic_write(intents_path(), {"date": day_iso, "intents": entries}, expected_rev=None)
+            write_intents_envelope({"date": day_iso, "intents": entries})
     except (OSError, Conflict) as e:
         print(f"intent: {kind} 意图登记失败 {e}", file=sys.stderr)
 
@@ -1386,7 +1383,7 @@ def register_ack_intent(window: str, day_iso: str, now: datetime) -> None:
 
 
 def _clear_intent(kind: str, window: str, day_iso: str) -> None:
-    """账本真正落地对应操作后删掉意图；文件缺失 / 损坏都按无事处理。"""
+    """账本真正落地对应操作后删掉意图；库缺失 / 数据损坏都按无事处理。"""
     try:
         with _intents_serial_lock():
             raw = _read_intents_raw()
@@ -1403,7 +1400,7 @@ def _clear_intent(kind: str, window: str, day_iso: str) -> None:
             ]
             if len(entries) == len(raw["intents"]):
                 return
-            atomic_write(intents_path(), {"date": day_iso, "intents": entries}, expected_rev=None)
+            write_intents_envelope({"date": day_iso, "intents": entries})
     except (OSError, Conflict) as e:
         print(f"intent: 意图清理失败 {e}", file=sys.stderr)
 
@@ -1538,9 +1535,9 @@ def existing_snapshot_results(day_iso: str) -> dict[str, Any]:
     return results if isinstance(results, dict) else {}
 
 
-def write_schedule_snapshot(snap: dict[str, Any]) -> Path:
-    """写一份每日快照（rtc.db 为真相，state/schedule/*.json 同步兼容镜像）。永久保留。"""
-    return state_db.write_schedule_snapshot(WORKSPACE, snap)
+def write_schedule_snapshot(snap: dict[str, Any]) -> None:
+    """写一份每日快照到 ``rtc.db`` 的 ``schedule_snapshots`` 表。永久保留。"""
+    state_db.write_schedule_snapshot(WORKSPACE, snap)
 
 
 # ---------------------------------------------------------------- 计划生成
@@ -2343,10 +2340,6 @@ def cmd_resume(args: argparse.Namespace) -> int:
     return 0
 
 
-def delivery_log() -> Path:
-    return WORKSPACE / "state" / "delivery.log"
-
-
 def record_delivery(window: str, target: str, result: str, error: str | None, at: datetime) -> None:
     """宿主（或包装脚本）投完一条就在日志里补一行。
 
@@ -2354,11 +2347,12 @@ def record_delivery(window: str, target: str, result: str, error: str | None, at
     之间有一段脚本看不见的路。这一行就是那段路的回执：没有它，昨天的提醒到底
     发出去没有，谁都答不上来。
 
-    新记录走统一信封（见 ``docs/logging-contract.md``）；写失败由调用方隔离
+    记录写入 ``rtc.db`` 的 ``delivery_receipts`` 表，走统一信封
+    （见 ``docs/logging-contract.md``）；写失败由调用方隔离
     （网关逐路 try/except，不中断后续渠道），不向上冒泡成主操作崩溃。
     """
 
-    path = delivery_log()
+    path = state_db.db_path(WORKSPACE)
     path.parent.mkdir(parents=True, exist_ok=True)
     attributes: dict[str, Any] = {"window": window, "target": target, "result": result, "error": error}
     payload = logcontract.build_record(
@@ -2367,7 +2361,7 @@ def record_delivery(window: str, target: str, result: str, error: str | None, at
         attributes=attributes,
         at=at,
     )
-    # 旧顶层键投影到磁盘：既有读取路径直接取 window/result/...；域字段权威落点在
+    # 旧顶层键投影到记录：既有读取路径直接取 window/result/...；域字段权威落点在
     # attributes（投影键的契约说明见 docs/logging-contract.md §4）。
     payload.update(logcontract.project_legacy(payload["component"], payload["attributes"]))
     payload["at"] = payload["timestamp"]
@@ -2508,7 +2502,7 @@ def cmd_delivery(args: argparse.Namespace) -> int:
     # 先判「有没有回执」再换算今天：没回执是退出 4，与时刻表读不读得出来无关。
     if not state_db.delivery_exists(WORKSPACE):
         print(
-            "delivery: 还没有投递回执（state/delivery.log 不存在）——"
+            "delivery: 还没有投递回执（rtc.db 的 delivery_receipts 表为空）——"
             "宿主投完一条要调 delivery-record 写一行，见 docs/troubleshooting.md §2.2",
             file=sys.stderr,
         )
@@ -2549,24 +2543,32 @@ def cmd_delivery_record(args: argparse.Namespace) -> int:
 
 
 def cmd_logs_verify(args: argparse.Namespace) -> int:
-    """校验三条只追加日志流的结构（只读；不写任何日志）。"""
-    streams: list[tuple[str, Path]] = [
-        (logcontract.COMPONENT_AUDIT, audit.audit_path()),
-        (logcontract.COMPONENT_TIME_READ, timeread.log_path()),
-        (logcontract.COMPONENT_DELIVERY, delivery_log()),
+    """校验三条只追加日志流的结构（只读；数据源为 ``rtc.db`` 三张表）。"""
+    streams: list[tuple[str, str]] = [
+        (logcontract.COMPONENT_AUDIT, "audit_events"),
+        (logcontract.COMPONENT_TIME_READ, "time_read_events"),
+        (logcontract.COMPONENT_DELIVERY, "delivery_receipts"),
     ]
     if getattr(args, "stream", None):
         streams = [s for s in streams if s[0] == args.stream]
+    con = state_db.connect(WORKSPACE)
     failed = False
-    for stream, path in streams:
-        report = logcontract.verify_stream(path, stream)
-        if report.ok:
-            print(f"{stream}: ok（{report.records} 条 v1，{report.legacy} 条旧格式）")
-        else:
-            failed = True
-            print(f"{stream}: {len(report.defects)} 处缺陷", file=sys.stderr)
-            for defect in report.defects:
-                print(f"  line {defect.lineno} [{defect.code}] {defect.message}", file=sys.stderr)
+    try:
+        for stream, table in streams:
+            rows: list[str] = []
+            if con is not None:
+                rows = [str(r[0]) for r in con.execute(f"SELECT payload FROM {table} ORDER BY id")]
+            report = logcontract.verify_stream(rows, stream)
+            if report.ok:
+                print(f"{stream}: ok（{report.records} 条 v1，{report.legacy} 条旧格式）")
+            else:
+                failed = True
+                print(f"{stream}: {len(report.defects)} 处缺陷", file=sys.stderr)
+                for defect in report.defects:
+                    print(f"  line {defect.lineno} [{defect.code}] {defect.message}", file=sys.stderr)
+    finally:
+        if con is not None:
+            con.close()
     return 1 if failed else 0
 
 
@@ -2656,14 +2658,14 @@ def _build_prebuilt_state(
 
 
 def _write_prebuilt_plan(routine: dict[str, Any], target: date, now: datetime, *, quiet: bool = False) -> int:
-    """把 D+1 账本写到 NEXT_STATE；今天仍在用的 STATE 一根手指都不碰。"""
+    """把 D+1 账本写到 ``alarm_slots`` 的 next 槽位；今天仍在用的 current 一根手指都不碰。"""
     old = load_state()
-    prev_prebuilt = _load_alarm_slot("next", NEXT_STATE) if _state_exists("next") else None
+    prev_prebuilt = _load_alarm_slot("next") if _state_exists("next") else None
     if prev_prebuilt is not None and not isinstance(prev_prebuilt, dict):
-        raise Validation(f"{NEXT_STATE} 顶层应是对象")
+        raise Validation(f"{state_db.db_path(WORKSPACE)} 的 alarm_slots(next) 顶层应是对象")
     state, errors = _build_prebuilt_state(routine, target, now, old, prev_prebuilt)
-    atomic_write(
-        NEXT_STATE,
+    write_alarm_slot(
+        "next",
         state,
         expected_rev=int(prev_prebuilt["rev"]) if prev_prebuilt else None,
     )
@@ -2688,16 +2690,16 @@ def _prebuild_tomorrow_safely(routine: dict[str, Any], now: datetime) -> None:
 
 
 def _promote_prebuilt_plan(routine: dict[str, Any], now: datetime) -> bool:
-    """跨日第一轮：把昨天的预排账本激活成今天的 STATE。"""
+    """跨日第一轮：把昨天的预排账本激活成今天的 current 账本。"""
     if not _state_exists("next"):
         return False
-    nxt = _load_alarm_slot("next", NEXT_STATE)
+    nxt = _load_alarm_slot("next")
     if not isinstance(nxt, dict):
-        raise Validation(f"{NEXT_STATE} 顶层应是对象")
+        raise Validation(f"{state_db.db_path(WORKSPACE)} 的 alarm_slots(next) 顶层应是对象")
     today = now.date().isoformat()
     nxt_date = nxt.get("planDate")
     if not isinstance(nxt_date, str):
-        raise Validation(f"{NEXT_STATE} 的 planDate 不是字符串")
+        raise Validation(f"{state_db.db_path(WORKSPACE)} 的 alarm_slots(next) planDate 不是字符串")
     if nxt_date < today:
         # 过期预排：留着只会挡住明天，直接丢掉。
         state_db.delete_alarm_state(WORKSPACE, "next")
@@ -2731,7 +2733,7 @@ def _promote_prebuilt_plan(routine: dict[str, Any], now: datetime) -> bool:
         "history": history,
     }
     try:
-        atomic_write(STATE, state, expected_rev=int(old["rev"]) if old else None)
+        write_alarm_slot("current", state, expected_rev=int(old["rev"]) if old else None)
     except Conflict as e:
         raise _DueConflict(str(e)) from e
 
@@ -2869,7 +2871,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
     }
     old_plan_summary = _audit_state_summary(old)
     try:
-        atomic_write(STATE, state, expected_rev=int((old or {}).get("rev", 0)) if old else None)
+        write_alarm_slot("current", state, expected_rev=int((old or {}).get("rev", 0)) if old else None)
     except Conflict as e:
         # 与 due 一致：写冲突不是失败，留 stderr 诊断、空 stdout、退出 0，
         # 下一轮 plan 会重跑；绝不冒泡成退出 2 触发宿主失败投递。
@@ -2884,7 +2886,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
         new=_audit_state_summary(state),
         ts=now,
     )
-    # 第一次建库时把老快照与 alarms.json 里的历史摘要灌进去——换仓库形态，历史不丢。
+    # 第一次建库时把库内快照与账本 14 天摘要灌进历史表——换仓库形态，历史不丢。
     if not hist.history_db().exists():
         try:
             hist.backfill_from_snapshots()
@@ -2980,7 +2982,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
     except (OSError, ValueError, TypeError) as e:
         print(f"metrics: 自动同步失败 {type(e).__name__}: {e}", file=sys.stderr)
 
-    # 每天跑一次本地多盘备份：真档案在 state/schedule/*.json，丢了就是永久丢失
+    # 每天跑一次本地多盘备份：真档案在 rtc.db / 时刻表 / 日历，丢了就是永久丢失
     try:
         for line in archive.daily_backup(now):
             print(line)
@@ -3226,8 +3228,8 @@ def _cmd_due(args: argparse.Namespace) -> int:
     if dry_run:
         post_state = load_state()
         print(
-            "[dry-run] 预演模式：以下判定在临时副本上推演；真实账本（alarms.json / "
-            "history.db / audit.jsonl / 心跳 / 简报块）一字节未写。"
+            "[dry-run] 预演模式：以下判定在临时副本上推演；真实账本（rtc.db / "
+            "history.db / 心跳 / 简报块）一字节未写。"
         )
         for line in _dry_run_diff(pre_state, post_state):
             print(f"[dry-run] {line}")
@@ -3377,7 +3379,7 @@ def _due_eval(
         print("due: 计划生成后仍没有状态文件，本 tick 放弃", file=sys.stderr)
         emit_alert_once(
             "no-state",
-            "⚠️ 今天的计划没有落盘，所有提醒都不会响；检查 state/alarms.json 与磁盘权限",
+            "⚠️ 今天的计划没有落盘，所有提醒都不会响；检查 state/rtc.db 与磁盘权限",
             now,
         )
         return 3
@@ -3487,7 +3489,7 @@ def _due_eval(
                     pre_hit["fireCount"] = int(pre_hit.get("expectFires", 1))
         state["rev"] = rev + 1
         try:
-            atomic_write(STATE, state, expected_rev=rev)
+            write_alarm_slot("current", state, expected_rev=rev)
         except Conflict as e:
             print(f"due: 写入冲突（{e}），提前提醒本次静默，下一 tick 重试", file=sys.stderr)
             raise _DueConflict() from e
@@ -3580,7 +3582,7 @@ def _due_eval(
         if changed:
             state["rev"] = rev + 1
             try:
-                atomic_write(STATE, state, expected_rev=rev)
+                write_alarm_slot("current", state, expected_rev=rev)
                 _record_history(state, routine, ts=now)
                 for wid, prior, action in missed_changes:
                     after = next((x for x in state["windows"] if x["id"] == wid), None)
@@ -3618,7 +3620,7 @@ def _due_eval(
             w["state"] = "delivered"
     state["rev"] = rev + 1
     try:
-        atomic_write(STATE, state, expected_rev=rev)
+        write_alarm_slot("current", state, expected_rev=rev)
     except Conflict as e:
         # 契约（issue #4 §11）：due 冲突必须保持静默——空 stdout、退出 0，
         # 诊断走 stderr。下一次 due 会重试并由成功那次记录 fireCount，绝不重复
@@ -3932,7 +3934,7 @@ def _cmd_ack_once(
     register_ack_intent(hit["id"], intent_day, now)
     state["rev"] = rev + 1
     # Conflict 冒泡给 cmd_ack 做有界重读重试；重试耗尽退 2 时意图保留，留给 due 核对（#83）。
-    atomic_write(STATE, state, expected_rev=rev)
+    write_alarm_slot("current", state, expected_rev=rev)
 
     # 账本已真正落地（确认完成 / snooze 成功平移）→ 意图落地，删掉记录。
     clear_ack_intent(hit["id"], intent_day)
@@ -4042,7 +4044,7 @@ def cmd_check(args: argparse.Namespace) -> int:
         # 显式 ack / complete 确认的窗口不带全勾标记，不能被撤销打勾误重开。
         hit["state"] = "pending"
         hit["ackedAt"] = None
-    atomic_write(STATE, state, expected_rev=rev)
+    write_alarm_slot("current", state, expected_rev=rev)
     _record_history(
         state,
         routine,
@@ -4278,7 +4280,7 @@ def cmd_postpone(args: argparse.Namespace) -> int:
         print(
             f"postpone: partially applied: schedule moved to {target.isoformat()}, "
             f"but today's state update could not be confirmed ({error}); "
-            "today's occurrence may still fire. Inspect state/alarms.json and repair "
+            "today's occurrence may still fire. Inspect state/rtc.db and repair "
             "storage/state first, then retry the same explicit target: "
             f"postpone --window {args.window} --to {target.isoformat()}{mode}",
             file=sys.stderr,
@@ -4341,7 +4343,7 @@ def cmd_postpone(args: argparse.Namespace) -> int:
                 hit["dueDate"] = changes["dueDate"]
             state["rev"] = srev + 1
             try:
-                atomic_write(STATE, state, expected_rev=srev)
+                write_alarm_slot("current", state, expected_rev=srev)
             except (OSError, Validation, ValueError, TypeError, AttributeError) as e:
                 # A competing malformed replacement can fail the writer's rev read.
                 return partial_failure(e)
@@ -4575,7 +4577,7 @@ def _commit_routine_then_state(
         ledger_published = True
 
     try:
-        atomic_write(STATE, state, expected_rev=state_rev, on_published=mark_published)
+        write_alarm_slot("current", state, expected_rev=state_rev, on_published=mark_published)
     except (Conflict, Validation, OSError) as e:
         if ledger_published:
             print(
@@ -4589,13 +4591,13 @@ def _commit_routine_then_state(
         except (Conflict, Validation, OSError) as rollback_error:
             print(
                 f"{label}: 账本写入失败（{e}）；修改可能部分生效：时刻表回滚失败"
-                f"（{rollback_error}）。请核对 routines.json 与 alarms.json，确认后再重试",
+                f"（{rollback_error}）。请核对 routines.json 与 state/rtc.db，确认后再重试",
                 file=sys.stderr,
             )
             return 3
         if isinstance(e, OSError):
             print(
-                f"{label}: 账本写入失败（{e}），时刻表已回滚；操作可能部分生效，请核对 alarms.json 后再重试",
+                f"{label}: 账本写入失败（{e}），时刻表已回滚；操作可能部分生效，请核对 state/rtc.db 后再重试",
                 file=sys.stderr,
             )
         else:
@@ -4927,7 +4929,7 @@ def _parse_by_month_day(values: list[str]) -> tuple[list[int], str | None]:
 def cmd_add_window(args: argparse.Namespace) -> int:
     """新增或更新一个周期窗口；写入走 digest 守卫 + 统一印章。
 
-    只改 rules/routines.json，不碰 state/alarms.json。默认下次 plan 生效；
+    只改 rules/routines.json，不碰 state/rtc.db。默认下次 plan 生效；
     `--dry-run` 只打印将要写入的窗口，不落盘。
 
     `--oneoff` 把窗口标成一次性（当天只响一次、expectFires 固定 1）；再配
@@ -5254,7 +5256,7 @@ def _cmd_cancel_undo(args: argparse.Namespace) -> int:
     rev = int(state["rev"])
     state["rev"] = rev + 1
     try:
-        atomic_write(STATE, state, expected_rev=rev)
+        write_alarm_slot("current", state, expected_rev=rev)
     except Conflict as e:
         print(f"cancel: 状态冲突（{e}）", file=sys.stderr)
         return 2
@@ -5419,7 +5421,7 @@ def cmd_cancel(args: argparse.Namespace) -> int:
     elif outcome == "changed":
         assert state is not None
         try:
-            atomic_write(STATE, state, expected_rev=rev)
+            write_alarm_slot("current", state, expected_rev=rev)
         except Conflict as e:
             print(f"cancel: 状态冲突（{e}）", file=sys.stderr)
             return 2
@@ -5857,7 +5859,7 @@ def main(argv: list[str] | None = None) -> int:
     sd = sub.add_parser(
         "due",
         description="判定本次 tick 该不该响。注意：不带 --dry-run 时会真实写入账本"
-        "（alarms.json / history.db / 审计 jsonl / 心跳 / 简报块）；"
+        "（rtc.db / history.db / 心跳 / 简报块）；"
         "要验证判定结果请加 --dry-run，它只在临时副本上推演、不落盘。",
     )
     sd.add_argument(

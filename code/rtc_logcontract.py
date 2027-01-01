@@ -2,11 +2,11 @@
 
 三条只追加流共用同一封信封（envelope）：
 
-| 流 | 文件 | 组件名 |
+| 流 | ``state/rtc.db`` 表 | 组件名 |
 |---|---|---|
-| 审计流 | ``state/audit.jsonl`` | ``audit`` |
-| 时基回读流 | ``state/time-read.jsonl`` | ``time-read`` |
-| 投递回执流 | ``state/delivery.log`` | ``delivery`` |
+| 审计流 | ``audit_events`` | ``audit`` |
+| 时基回读流 | ``time_read_events`` | ``time-read`` |
+| 投递回执流 | ``delivery_receipts`` | ``delivery`` |
 
 信封字段（v1）与 OpenTelemetry 日志数据模型同构，但**不引入** OTel SDK 或任何
 第三方依赖：
@@ -26,14 +26,12 @@
 
 from __future__ import annotations
 
-import gzip
 import json
 import re
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
-from pathlib import Path
 from typing import Any
 
 import rtc_jscalendar as jsc
@@ -245,7 +243,7 @@ def split_lines(text: str) -> list[str]:
 
     不能用 ``str.splitlines()``——它会把 JSON 字符串里合法的 U+2028 / U+2029 /
     U+0085 也当换行，一条记录被切成两段：读取端 ``json.loads`` 失败后静默丢行，
-    ``verify_stream`` 还会报出两条虚假半行（issue #381）。
+    读取端按 ``\n`` 分行（issue #381）。
     """
     if not isinstance(text, str):
         raise TypeError(f"split_lines 需要 str，收到 {type(text).__name__}")
@@ -272,7 +270,6 @@ class VerifyReport:
     """一条流的校验结果：记录数 / 旧格式行数 / 缺陷清单。"""
 
     stream: str
-    path: Path
     exists: bool = True
     records: int = 0
     legacy: int = 0
@@ -283,105 +280,60 @@ class VerifyReport:
         return not self.defects
 
 
-def verify_stream(path: Path, stream: str) -> VerifyReport:
-    """校验一条流的磁盘内容：BOM、UTF-8、半行、信封、时间戳、重复 id、顺序。
+def verify_stream(records: Iterable[Any], stream: str) -> VerifyReport:
+    """校验一条流的记录序列：信封、时间戳、重复 id、顺序。
 
-    审计流额外串读 ``state/archive/audit-*.jsonl.gz`` 轮转分片（#367 / 05-notify 🟡9），
-    坏 gzip 记为 ``archive-gzip`` 缺陷而不抛栈；缺失文件视为空流（``exists=False``）。
-    旧格式行只计数、不判缺陷；其时间戳若带了非法形状会记 ``timestamp`` 缺陷。
+    数据源是 ``rtc.db`` 对应表的 ``payload`` 行（可为 dict 或原始 JSON 文本行）。
+    旧格式记录只计数、不判缺陷；其时间戳若带了非法形状会记 ``timestamp`` 缺陷。
     """
-    report = VerifyReport(stream=stream, path=path, exists=path.exists())
-    if not path.exists():
-        return report
-
-    raw_bytes = path.read_bytes()
-    if raw_bytes.startswith(b"\xef\xbb\xbf"):
-        report.defects.append(Defect(1, "bom", "日志文件带 UTF-8 BOM（契约要求无 BOM）"))
-    try:
-        text = raw_bytes.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        report.defects.append(Defect(1, "decode", f"不是合法 UTF-8：{exc}"))
-        return report
-
+    report = VerifyReport(stream=stream)
     seen_ids: set[str] = set()
     previous: datetime | None = None
-
-    def check_text(content: str, label: str) -> None:
-        nonlocal previous
-        prefix = f"[{label}] " if label else ""
-        if content.startswith("\ufeff"):
-            report.defects.append(Defect(1, "bom", f"{prefix}日志文件带 UTF-8 BOM（契约要求无 BOM）"))
-        for lineno, raw in enumerate(split_lines(content), start=1):
+    for lineno, raw in enumerate(records, start=1):
+        if isinstance(raw, str):
             if not raw.strip():
                 continue
             try:
                 row: Any = json.loads(raw)
             except json.JSONDecodeError as exc:
-                report.defects.append(Defect(lineno, "half-line", f"{prefix}半行/非法 JSON：{exc.msg}"))
+                report.defects.append(Defect(lineno, "half-line", f"半行/非法 JSON：{exc.msg}"))
                 continue
-            if not isinstance(row, dict):
-                report.defects.append(Defect(lineno, "not-object", f"{prefix}不是 JSON 对象"))
-                continue
-
-            if row.get("schemaVersion") == SCHEMA_VERSION:
-                report.records += 1
-                missing = [key for key in _REQUIRED_ENVELOPE_KEYS if key not in row]
-                if missing:
-                    report.defects.append(
-                        Defect(lineno, "envelope", f"{prefix}缺信封字段：{', '.join(missing)}")
-                    )
-                ts = row.get("timestamp")
-                if not is_valid_timestamp(ts):
-                    report.defects.append(Defect(lineno, "timestamp", f"{prefix}时间戳非法：{ts!r}"))
-                else:
-                    parsed = parse_timestamp(ts)
-                    if previous is not None and parsed < previous:
-                        report.defects.append(
-                            Defect(lineno, "out-of-order", f"{prefix}时间戳早于上一条（倒挂）")
-                        )
-                    previous = parsed
-                record_id = row.get("id")
-                if isinstance(record_id, str) and record_id:
-                    if record_id in seen_ids:
-                        report.defects.append(
-                            Defect(lineno, "duplicate-id", f"{prefix}记录 id 重复：{record_id}")
-                        )
-                    seen_ids.add(record_id)
-                severity = row.get("severityText")
-                if severity not in SEVERITY_NUMBERS:
-                    report.defects.append(
-                        Defect(lineno, "severity", f"{prefix}severityText 非法：{severity!r}")
-                    )
-                elif row.get("severityNumber") != SEVERITY_NUMBERS[severity]:
-                    report.defects.append(
-                        Defect(lineno, "severity", f"{prefix}severityNumber 与 severityText 不匹配")
-                    )
-                if row.get("component") not in COMPONENTS:
-                    report.defects.append(
-                        Defect(lineno, "component", f"{prefix}component 非法：{row.get('component')!r}")
-                    )
-            else:
-                report.legacy += 1
-                legacy_ts = row.get("ts") if stream == COMPONENT_AUDIT else row.get("at")
-                if legacy_ts is not None and not is_valid_timestamp(legacy_ts):
-                    report.defects.append(
-                        Defect(lineno, "timestamp", f"{prefix}旧格式时间戳非法：{legacy_ts!r}")
-                    )
-
-    shards: list[Path] = []
-    if stream == COMPONENT_AUDIT and path.name == "audit.jsonl":
-        archive_dir = path.parent / "archive"
-        if archive_dir.is_dir():
-            shards = sorted(p for p in archive_dir.glob("audit-*.jsonl.gz") if p.is_file())
-    for shard in shards:
-        try:
-            with gzip.open(shard, "rt", encoding="utf-8") as fh:
-                shard_text = fh.read()
-        except (OSError, EOFError, UnicodeDecodeError) as exc:
-            report.defects.append(
-                Defect(1, "archive-gzip", f"[{shard.name}] 归档分片损坏：{type(exc).__name__}: {exc}")
-            )
+        else:
+            row = raw
+        if not isinstance(row, dict):
+            report.defects.append(Defect(lineno, "not-object", "不是 JSON 对象"))
             continue
-        check_text(shard_text, shard.name)
-    check_text(text, "")
+
+        if row.get("schemaVersion") == SCHEMA_VERSION:
+            report.records += 1
+            missing = [key for key in _REQUIRED_ENVELOPE_KEYS if key not in row]
+            if missing:
+                report.defects.append(Defect(lineno, "envelope", f"缺信封字段：{', '.join(missing)}"))
+            ts = row.get("timestamp")
+            if not is_valid_timestamp(ts):
+                report.defects.append(Defect(lineno, "timestamp", f"时间戳非法：{ts!r}"))
+            else:
+                parsed = parse_timestamp(ts)
+                if previous is not None and parsed < previous:
+                    report.defects.append(Defect(lineno, "out-of-order", "时间戳早于上一条（倒挂）"))
+                previous = parsed
+            record_id = row.get("id")
+            if isinstance(record_id, str) and record_id:
+                if record_id in seen_ids:
+                    report.defects.append(Defect(lineno, "duplicate-id", f"记录 id 重复：{record_id}"))
+                seen_ids.add(record_id)
+            severity = row.get("severityText")
+            if severity not in SEVERITY_NUMBERS:
+                report.defects.append(Defect(lineno, "severity", f"severityText 非法：{severity!r}"))
+            elif row.get("severityNumber") != SEVERITY_NUMBERS[severity]:
+                report.defects.append(Defect(lineno, "severity", "severityNumber 与 severityText 不匹配"))
+            if row.get("component") not in COMPONENTS:
+                report.defects.append(
+                    Defect(lineno, "component", f"component 非法：{row.get('component')!r}")
+                )
+        else:
+            report.legacy += 1
+            legacy_ts = row.get("ts") if stream == COMPONENT_AUDIT else row.get("at")
+            if legacy_ts is not None and not is_valid_timestamp(legacy_ts):
+                report.defects.append(Defect(lineno, "timestamp", f"旧格式时间戳非法：{legacy_ts!r}"))
     return report

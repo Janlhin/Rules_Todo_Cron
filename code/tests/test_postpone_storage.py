@@ -5,7 +5,7 @@ import os
 import shlex
 from unittest.mock import patch
 
-from test_rtc import RtcCase, base_routine, rtc
+from test_rtc import RtcCase, base_routine, db_ledger_file, db_snapshot_file, rtc  # noqa: E402
 
 # 进程内直调 rtc.main：--now 门禁只认进程环境里的 RTC_TEST。
 os.environ.setdefault("RTC_TEST", "1")
@@ -40,20 +40,20 @@ class TestPostponeStorageErrors(RtcCase):
 
     def test_bad_ledger_changes_no_schedule(self):
         before = rtc.ROUTINE.read_bytes()
-        rtc.STATE.write_text("{", encoding="utf-8")
+        db_ledger_file(self.ws).write_text("{", encoding="utf-8")
         rc, out, _ = self.invoke()
         self.assertEqual((rc, out), (3, ""))
         self.assertEqual(rtc.ROUTINE.read_bytes(), before)
 
     def test_io_partial_and_explicit_retry(self):
-        original = rtc.atomic_write
+        original = rtc.write_alarm_slot
 
-        def fail(path, *a, **kw):
-            if path == rtc.STATE:
+        def fail(slot, data, *a, **kw):
+            if slot == "current":
                 raise OSError("injected storage failure")
-            return original(path, *a, **kw)
+            return original(slot, data, *a, **kw)
 
-        with patch.object(rtc, "atomic_write", fail):
+        with patch.object(rtc, "write_alarm_slot", fail):
             rc, out, err = self.invoke()
         self.assertEqual((rc, out), (3, ""))
         self.assertIn("partially applied", err)
@@ -63,17 +63,17 @@ class TestPostponeStorageErrors(RtcCase):
         self.assertEqual(self.window("wake")["state"], "skipped")
 
     def test_io_preserves_competing_edit(self):
-        original = rtc.atomic_write
+        original = rtc.write_alarm_slot
 
-        def fail(path, *a, **kw):
-            if path == rtc.STATE:
+        def fail(slot, data, *a, **kw):
+            if slot == "current":
                 rival = json.loads(rtc.ROUTINE.read_text(encoding="utf-8"))
                 rival["version"] = 77
                 rtc.ROUTINE.write_text(json.dumps(rival), encoding="utf-8")
                 raise OSError("injected failure after competing edit")
-            return original(path, *a, **kw)
+            return original(slot, data, *a, **kw)
 
-        with patch.object(rtc, "atomic_write", fail):
+        with patch.object(rtc, "write_alarm_slot", fail):
             rc, _, err = self.invoke()
         self.assertEqual(rc, 3)
         self.assertIn("partially applied", err)
@@ -87,7 +87,7 @@ class TestPostponeStorageErrors(RtcCase):
             {"rev": 1, "windows": [{"id": "wake"}]},
         ]:
             with self.subTest(state=state):
-                rtc.STATE.write_text(json.dumps(state), encoding="utf-8")
+                db_ledger_file(self.ws).write_text(json.dumps(state), encoding="utf-8")
                 before = rtc.ROUTINE.read_bytes()
                 rc, out, _ = self.invoke()
                 self.assertEqual((rc, out), (3, ""))
@@ -100,14 +100,14 @@ class TestPostponeStorageErrors(RtcCase):
         # setUp 的 plan 已盖过印章，这里直接重写时刻表等于手改；去掉印章模拟初装
         # （尚无印章的首次写入），否则会先撞上 #384 的手改闸门。
         (self.ws / "state" / "routine-seal.json").unlink(missing_ok=True)
-        original = rtc.atomic_write
+        original = rtc.write_alarm_slot
 
-        def fail(path, *a, **kw):
-            if path == rtc.STATE:
+        def fail(slot, data, *a, **kw):
+            if slot == "current":
                 raise OSError("injected storage failure")
-            return original(path, *a, **kw)
+            return original(slot, data, *a, **kw)
 
-        with patch.object(rtc, "atomic_write", fail):
+        with patch.object(rtc, "write_alarm_slot", fail):
             rc, _, err = self.invoke("--to", "2026-11-25", "--deadline")
         self.assertEqual(rc, 3)
         retry = shlex.split(err.split("explicit target: ", 1)[1].strip())
@@ -119,7 +119,7 @@ class TestPostponeStorageErrors(RtcCase):
         self.assertEqual((window["validFrom"], window["validUntil"]), ("2026-11-23", "2026-11-25"))
 
     def test_plan_creating_ledger_after_preflight_is_observed(self):
-        rtc.STATE.unlink()
+        db_ledger_file(self.ws).unlink()
         original = rtc.atomic_write
 
         def interleave(path, *a, **kw):
@@ -133,24 +133,11 @@ class TestPostponeStorageErrors(RtcCase):
         self.assertEqual((rc, out), (0, ""))
         self.assertEqual(self.window("wake")["state"], "skipped")
 
-    def test_malformed_competing_state_reports_partial(self):
-        original = rtc.atomic_write
-
-        def interleave(path, *a, **kw):
-            if path == rtc.STATE:
-                path.write_text("[]", encoding="utf-8")
-            return original(path, *a, **kw)
-
-        with patch.object(rtc, "atomic_write", interleave):
-            rc, out, err = self.invoke()
-        self.assertEqual((rc, out), (3, ""))
-        self.assertIn("partially applied", err)
-
     def test_empty_ledger_is_not_planned(self):
-        rtc.STATE.write_text("{}", encoding="utf-8")
+        db_ledger_file(self.ws).write_text("{}", encoding="utf-8")
         rc, out, err = self.invoke()
         self.assertEqual((rc, out), (0, ""))
-        self.assertEqual(json.loads(rtc.STATE.read_text(encoding="utf-8")), {})
+        self.assertEqual(json.loads(db_ledger_file(self.ws).read_text(encoding="utf-8")), {})
         routine = json.loads(rtc.ROUTINE.read_text(encoding="utf-8"))
         self.assertIn("2026-11-18", routine["alarmWindows"][0]["skipDates"])
         self.assertNotIn("partially applied", err)
@@ -161,7 +148,7 @@ class TestPostponeStorageErrors(RtcCase):
         def interleave(path, *a, **kw):
             result = original(path, *a, **kw)
             if path == rtc.ROUTINE:
-                rtc.STATE.write_text("{}", encoding="utf-8")
+                db_ledger_file(self.ws).write_text("{}", encoding="utf-8")
             return result
 
         with patch.object(rtc, "atomic_write", interleave):
@@ -172,7 +159,7 @@ class TestPostponeStorageErrors(RtcCase):
             rc, out, err = self.invoke()
         self.assertEqual((rc, out), (3, ""))
         self.assertEqual(self.window("wake")["state"], "skipped")
-        snap = json.loads((rtc.SCHEDULE_DIR / "2026-11-18.json").read_text(encoding="utf-8"))
+        snap = json.loads((db_snapshot_file(self.ws, "2026-11-18")).read_text(encoding="utf-8"))
         self.assertNotIn("wake", [w["id"] for w in snap["windows"]])
         self.assertIn("state committed", err)
         self.assertIn("history update failed", err)
@@ -181,7 +168,7 @@ class TestPostponeStorageErrors(RtcCase):
         self.assertNotIn("retry the same explicit target", err)
 
     def test_history_and_snapshot_exceptions_report_both(self):
-        before = (rtc.SCHEDULE_DIR / "2026-11-18.json").read_bytes()
+        before = (db_snapshot_file(self.ws, "2026-11-18")).read_bytes()
         with (
             patch.object(rtc, "_record_history", side_effect=OSError("history unavailable")),
             patch.object(rtc, "write_schedule_snapshot", side_effect=OSError("snapshot unavailable")),
@@ -192,10 +179,10 @@ class TestPostponeStorageErrors(RtcCase):
         self.assertIn("history update failed", err)
         self.assertIn("snapshot update failed", err)
         self.assertNotIn("may still fire", err)
-        self.assertEqual((rtc.SCHEDULE_DIR / "2026-11-18.json").read_bytes(), before)
+        self.assertEqual((db_snapshot_file(self.ws, "2026-11-18")).read_bytes(), before)
 
     def test_preflight_validation_has_one_command_prefix(self):
-        rtc.STATE.write_text('{"rev":"bad","windows":[]}', encoding="utf-8")
+        db_ledger_file(self.ws).write_text('{"rev":"bad","windows":[]}', encoding="utf-8")
         before = rtc.ROUTINE.read_bytes()
         rc, out, err = self.invoke()
         self.assertEqual((rc, out), (3, ""))

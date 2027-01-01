@@ -10,7 +10,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "code"))
 
-from test_rtc import RtcCase, base_routine  # noqa: E402
+from test_rtc import RtcCase, base_routine, db_snapshot_file  # noqa: E402
 
 
 class TestBriefSnapshotRobustness(RtcCase):
@@ -18,8 +18,8 @@ class TestBriefSnapshotRobustness(RtcCase):
         super().setUp()
         self.write_routine(base_routine())
 
-    def snapshot(self, day: str) -> Path:
-        return self.ws / "state" / "schedule" / f"{day}.json"
+    def snapshot(self, day: str):
+        return db_snapshot_file(self.ws, day)
 
     def test_month_query_skips_corrupt_snapshot(self):
         """跳过坏快照、报出来，其余日期照常返回。"""
@@ -29,7 +29,7 @@ class TestBriefSnapshotRobustness(RtcCase):
         self.assertEqual(rc, 0, err)
         self.assertIn("2026-12-15", out)
         self.assertIn("跳过 1 个损坏快照", err)
-        self.assertIn("2026-12-16.json", err)
+        self.assertIn("2026-12-16", err)
 
     def test_month_query_all_corrupt_exits_4(self):
         self.cli("plan", now="2026-12-15T06:00:00+08:00")

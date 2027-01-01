@@ -66,16 +66,10 @@ GIT_MANAGED_ROOTS = ("rules", "state", "calendar")
 BACKUP_FILES = (
     "rules/routines.json",
     "rules/backup.json",
-    "state/alarms.json",
     "state/routine-seal.json",
     "state/metrics.sql",
+    # L3b（#419）仍在写这两份兼容镜像；它们退出历史前冷备不能先撤。
     "state/metrics.db",
-    "state/audit.jsonl",
-    # 审计轮转分片同样是不可替代的历史：按 glob 收进 zip / Git / 远端同步（#367）。
-    "state/archive/audit-*.jsonl.gz",
-    "state/time-read.jsonl",
-    "state/delivery.log",
-    "state/events.json",
     "state/jscalendar.json",
     "AGENTS.md",
     "tasks.md",
@@ -361,10 +355,6 @@ def _regular_members() -> list[tuple[Path, str]]:
         p = core.WORKSPACE / rel
         if p.is_file():
             members.append((p, rel))
-    schedule = core.WORKSPACE / "state" / "schedule"
-    if schedule.is_dir():
-        for f in sorted(schedule.glob("*.json")):
-            members.append((f, f"state/schedule/{f.name}"))
     # L2 事件台账：calendar/<YYYY>.ics 是真相，不能只备份派生索引。
     calendar = core.WORKSPACE / "calendar"
     if calendar.is_dir():

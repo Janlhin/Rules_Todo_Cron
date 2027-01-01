@@ -214,8 +214,9 @@ class DstTransitionPlanDueCase(unittest.TestCase):
         return p.returncode, p.stdout, p.stderr
 
     def _state(self) -> dict[str, object]:
-        p = self.ws / "state" / "alarms.json"
-        return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+        from test_rtc import db_state
+
+        return db_state(self.ws)
 
     def _transition_window(self, day: str, start: str, end: str) -> dict[str, object]:
         return {

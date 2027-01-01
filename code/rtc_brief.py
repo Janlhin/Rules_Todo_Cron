@@ -69,21 +69,11 @@ def _readonly_clock() -> Iterator[None]:
 # ---------------------------------------------------------------- 历史日程查询
 
 
-def _snapshot_workspace(path: Path) -> Path | None:
-    if path.parent.name == "schedule" and path.parent.parent.name == "state":
-        return path.parent.parent.parent
-    return None
-
-
-def _read_snapshot(path: Path) -> dict[str, Any] | None:
-    """读每日快照（统一库优先）；坏文件返回 None，不让一个坏文件毁掉整月查询。"""
+def _read_snapshot(ws: Path, day_iso: str) -> dict[str, Any] | None:
+    """读某天的每日快照（``rtc.db`` 的 ``schedule_snapshots``）；坏数据返回 None。"""
     try:
-        ws = _snapshot_workspace(path)
-        if ws is not None:
-            data = state_db.read_schedule_snapshot(ws, path.stem)
-        else:
-            data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, UnicodeDecodeError):
+        data = state_db.read_schedule_snapshot(ws, day_iso)
+    except (OSError, ValueError):
         return None
     if not isinstance(data, dict) or not data.get("date") or not data.get("planKind"):
         return None
@@ -242,7 +232,7 @@ def cmd_schedule(args: argparse.Namespace) -> int:
 def _cmd_schedule(args: argparse.Namespace) -> int:
     """查历史某天（或某月）的日程安排。
 
-    读的是每日快照目录 state/schedule/，永久保留，不受 14 天截断影响。
+    读的是 rtc.db 的 schedule_snapshots 表，永久保留，不受 14 天截断影响。
     """
     kind_err = _validate_kind(getattr(args, "kind", None))
     if kind_err:
@@ -261,10 +251,9 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
         broken: list[str] = []
         readable = 0
         for day_iso in days:
-            f = core.SCHEDULE_DIR / f"{day_iso}.json"
-            s = _read_snapshot(f)
+            s = _read_snapshot(core.WORKSPACE, day_iso)
             if s is None:
-                broken.append(f.name)
+                broken.append(day_iso)
                 continue
             readable += 1
             if active:
@@ -298,15 +287,14 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
     if not _valid_day(args.date):
         print("用法：rtc.py schedule <YYYY-MM-DD> | --month YYYY-MM [--json]", file=sys.stderr)
         return 4
-    path = core.SCHEDULE_DIR / f"{args.date}.json"
     snap_exists = state_db.schedule_snapshot_exists(core.WORKSPACE, args.date)
-    s = _read_snapshot(path) if snap_exists else None
+    s = _read_snapshot(core.WORKSPACE, args.date) if snap_exists else None
     routine: dict[str, Any] | None = None
     if s is not None:
         source = "快照"
     else:
         if snap_exists:
-            print(f"schedule: 快照 {path.name} 损坏，改按配置推算", file=sys.stderr)
+            print(f"schedule: 快照 {args.date} 损坏，改按配置推算", file=sys.stderr)
         # 没有快照：该日期还没到（或那天没跑 plan）。按配置推算。
         errs: list[str] = []
         routine = core.load_routine(read_only=True)
@@ -397,7 +385,7 @@ def _cmd_history(args: argparse.Namespace) -> int:
 
     先读 `state/rtc.db` 的 history 表（真相；`state/history.db` 为兼容镜像，由
     `rtc_db` 适配层随写刷新）；库里没有这一天时才退回旧快照——
-    删掉整个 `state/schedule/` 目录，只要库在，历史照样查得到。
+    库在，历史照样查得到。
     """
     kind_err = _validate_kind(getattr(args, "kind", None))
     if kind_err:
@@ -455,10 +443,9 @@ def _cmd_history(args: argparse.Namespace) -> int:
         file_days = {}
         broken: list[str] = []
         for day_iso in days:
-            f = core.SCHEDULE_DIR / f"{day_iso}.json"
-            s = _read_snapshot(f)
+            s = _read_snapshot(core.WORKSPACE, day_iso)
             if s is None:
-                broken.append(f.name)
+                broken.append(day_iso)
                 continue
             file_days[s["date"]] = s
         if broken:
@@ -511,10 +498,9 @@ def _cmd_history(args: argparse.Namespace) -> int:
         print("用法：rtc.py history <YYYY-MM-DD> | --month YYYY-MM [--json]", file=sys.stderr)
         return 4
     res = history.results_for_day(args.date, q, k)
-    path = core.SCHEDULE_DIR / f"{args.date}.json"
     snap_exists = state_db.schedule_snapshot_exists(core.WORKSPACE, args.date)
     if not res and (not active or not history.has_day(args.date)) and snap_exists:
-        snap = _read_snapshot(path)
+        snap = _read_snapshot(core.WORKSPACE, args.date)
         if snap is not None:
             res = _filter_snapshot_results(snap, q, k) if active else (snap.get("results") or {})
     if not res:
@@ -747,7 +733,7 @@ def _clip(text: str, n: int) -> str:
 
 
 def _latest_delivery() -> dict[str, Any] | None:
-    """读 delivery.log 最新一条有效回执；坏行已在 read_delivery 内跳过。"""
+    """读 delivery_receipts 最新一条有效回执；坏行已在 read_delivery 内跳过。"""
     try:
         rows = core.read_delivery(None)
     except (OSError, ValueError, TypeError):
@@ -802,7 +788,7 @@ def _now_context(args: argparse.Namespace) -> int:
     这里**只排版**：时刻、时区、降级告警全部来自 ``core.effective_now``——与
     ``rtc now`` 同一个核（issue #178）。本函数不自己取时钟、不自己兜时区，
     否则同一故障下两个入口会各说各话。状态概况、欠账、下一档、最近投递与恢复
-    状态全部只读账本 / 心跳 / history.db / delivery.log；本命令绝不写任何文件。
+    状态全部只读 rtc.db / 心跳；本命令绝不写任何文件。
     """
     routine, tz, now, warnings = core.effective_now(args.now)
     try:

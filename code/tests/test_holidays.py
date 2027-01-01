@@ -4,7 +4,7 @@ import json
 from datetime import date
 
 import rtc
-from test_rtc import RtcCase, base_routine
+from test_rtc import RtcCase, base_routine  # noqa: E402
 
 
 class TestChinaHolidays(RtcCase):

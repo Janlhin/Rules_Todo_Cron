@@ -28,6 +28,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "code"))
 import rtc  # noqa: E402  (单元级断言直接用 rtc_core 的函数)
+from test_rtc import db_ledger_file  # noqa: E402
 
 RTC = REPO / "code" / "rtc.py"
 SCHEMA = REPO / "contract" / "routine.schema.json"
@@ -105,8 +106,8 @@ class MonthRuleCase(unittest.TestCase):
 
     def reset_state(self):
         """让每次 plan 都是「当天第一次」：避免命中「已存在，跳过」的短路。"""
-        for name in ("alarms.json", "heartbeat.json"):
-            (self.ws / "state" / name).unlink(missing_ok=True)
+        (self.ws / "state" / "rtc.db").unlink(missing_ok=True)
+        (self.ws / "state" / "heartbeat.json").unlink(missing_ok=True)
         shutil.rmtree(self.ws / "state" / "schedule", ignore_errors=True)
 
     def cli(self, *args: str, now: str | None = None):
@@ -121,8 +122,9 @@ class MonthRuleCase(unittest.TestCase):
         return self.cli("plan", now=when)
 
     def state(self) -> dict:
-        p = self.ws / "state" / "alarms.json"
-        return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+        import rtc_db as state_db
+
+        return state_db.read_alarm_state(self.ws, "current") or {}
 
     def plan_ids(self, when: str) -> list[str]:
         rc, out, err = self.plan(when)
@@ -437,7 +439,7 @@ class TestLegacyWindowUnchanged(MonthRuleCase):
     def test_no_new_field_leaks_into_ledger(self):
         self.write_routine(base_routine())
         self.assertEqual(self.plan_ids("2026-12-08T06:00:00+08:00"), ["wake"])
-        raw = (self.ws / "state" / "alarms.json").read_text(encoding="utf-8")
+        raw = db_ledger_file(self.ws).read_text(encoding="utf-8")
         self.assertNotIn("byMonthDay", raw, "旧配置的账本里不该出现新字段")
 
     def test_empty_list_means_unrestricted(self):

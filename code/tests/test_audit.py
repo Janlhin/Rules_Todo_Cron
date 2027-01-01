@@ -8,7 +8,6 @@
 from __future__ import annotations
 
 import shutil
-import sqlite3
 import sys
 import tempfile
 import unittest
@@ -57,28 +56,6 @@ class AuditCase(unittest.TestCase):
         self.assertEqual(row["source"], "wechat")
         self.assertEqual(row["from_date"], "2026-11-18")
         self.assertEqual(row["to_date"], "2026-11-20")
-
-    def test_old_db_migrates_without_data_loss(self):
-        """老 db（无 actor/source 列）打开后自动补列，旧数据不丢。"""
-        db = self.ws / "state" / "history.db"
-        con = sqlite3.connect(db)
-        con.execute("""CREATE TABLE events (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, date TEXT,
-            window_id TEXT NOT NULL, item_id TEXT, kind TEXT NOT NULL,
-            from_date TEXT, to_date TEXT, note TEXT)""")
-        con.execute(
-            "INSERT INTO events (ts, window_id, kind, note) VALUES (?,?,?,?)",
-            ("2026-01-01T00:00:00+00:00", "old", "ack", "迁移前的数据"),
-        )
-        con.commit()
-        con.close()
-        # 触发建表/迁移
-        hist.log_event("ack", "new")
-        rows = hist.events()
-        self.assertEqual(len(rows), 2)
-        old = [r for r in rows if r["window_id"] == "old"][0]
-        self.assertEqual(old["note"], "迁移前的数据")
-        self.assertEqual(old["actor"], "system")  # 默认值
 
     def test_history_answers_who_changed(self):
         """能回答"谁改的"：同一个窗口的变更序列带不同 actor。"""

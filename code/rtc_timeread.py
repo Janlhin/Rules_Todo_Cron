@@ -1,8 +1,8 @@
-"""时基回读审计：``state/time-read.jsonl``（issue #208）。
+"""时基回读审计：``state/rtc.db`` 的 ``time_read_events`` 表（issue #208）。
 
 模型在会话里不回读权威时间、直接沿用上下文历史时间做判断，会导致日期与提醒
 窗口整体错位。本模块把「每一次时间判断依据的是哪个时刻、从哪来、偏差多少、
-谁触发的」追加留痕到一条只追加的 JSONL：
+谁触发的」追加留痕到只追加的事件表：
 
 - ``rtc_now``：本次判断来自 ``rtc.py now`` 回读到的权威时刻；
 - ``system_date``：来自宿主系统日期（非权威时钟）；
@@ -11,7 +11,7 @@
 口径与 ``rtc_audit`` 同源：
 
 - **append-only**：只暴露追加与读取，没有重写 / 删除 / 截断接口；
-- **原子单行**：一条记录 = 一次 ``O_APPEND`` 写完整行 + 换行；
+- **原子单行**：一条记录 = 一次 SQLite 事务写入；
 - **失败不阻断**：写日志失败只打 stderr 一行，绝不冒泡成 Traceback，不参与判定；
 - **容错读取**：缺失 / 坏行跳过，统计与播报都不许因为日志坏掉而崩。
 """
@@ -19,19 +19,15 @@
 from __future__ import annotations
 
 import argparse
-import json
-import os
+import sqlite3
 import sys
 from datetime import datetime, tzinfo
-from pathlib import Path
 from typing import Any
 
 import rtc_clock
 import rtc_core as core
 import rtc_db as state_db
 import rtc_logcontract as logcontract
-
-TIME_READ_NAME = "time-read.jsonl"
 
 SOURCE_RTC_NOW = "rtc_now"
 SOURCE_SYSTEM_DATE = "system_date"
@@ -48,33 +44,6 @@ VIOLATION_SOURCE = SOURCE_CONTEXT
 
 # 偏差超过 5 分钟才在晚报时基线里亮 ⚠️ 并写出偏差量（issue #208 规则）。
 WARN_THRESHOLD_MS = 5 * 60 * 1000
-
-
-def log_path() -> Path:
-    """时基审计日志路径（跟随当前工作区）。"""
-    return core.WORKSPACE / "state" / TIME_READ_NAME
-
-
-def _append_line(payload: dict[str, Any]) -> None:
-    """把一条记录原子追加到日志：持 sidecar 互斥锁后一次 O_APPEND 写完整行 + 换行。"""
-    p = log_path()
-    p.parent.mkdir(parents=True, exist_ok=True)
-    data = (json.dumps(payload, ensure_ascii=False, default=str) + "\n").encode("utf-8")
-    with core._exclusive_file_lock(p):
-        fd = os.open(
-            str(p),
-            os.O_CREAT | os.O_WRONLY | os.O_APPEND | getattr(os, "O_BINARY", 0),
-            0o600,
-        )
-        try:
-            written = os.write(fd, data)
-            if written != len(data):
-                raise OSError(f"time-read 日志短写：{written}/{len(data)} 字节")
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        # 同一把锁内同步落 rtc.db；rtc_db 无项目内依赖，不引入循环导入（#367）。
-        state_db.append_time_read_event(core.WORKSPACE, payload)
 
 
 def record(
@@ -108,7 +77,8 @@ def record(
     # attributes（投影键的契约说明见 docs/logging-contract.md §4）。
     payload.update(logcontract.project_legacy(payload["component"], payload["attributes"]))
     payload["at"] = payload["timestamp"]
-    _append_line(payload)
+    with core._exclusive_file_lock(state_db.db_path(core.WORKSPACE)):
+        state_db.append_time_read_event(core.WORKSPACE, payload)
     return payload
 
 
@@ -116,7 +86,7 @@ def record_now(now: datetime, caller: str) -> None:
     """``rtc.py now`` 每调用一次留痕一条；写失败不阻断回答时间。"""
     try:
         record(at=now, source=SOURCE_RTC_NOW, value=now, stale_ms=0, caller=caller)
-    except (OSError, ValueError, TypeError, core.Validation) as e:
+    except (OSError, ValueError, TypeError, sqlite3.Error, core.Validation) as e:
         print(
             f"time-read: 写入失败（{type(e).__name__}: {e}），本轮时基记录可能少一条",
             file=sys.stderr,
@@ -153,23 +123,12 @@ def _as_datetime(raw: Any) -> datetime | None:
 
 def _read_rows() -> list[dict[str, Any]]:
     """容错读回全部记录：坏行 / 半截行跳过，绝不抛栈。"""
-    p = log_path()
-    if not p.exists():
-        return []
     out: list[dict[str, Any]] = []
     try:
-        lines = p.read_text(encoding="utf-8").split("\n")
-    except OSError:
+        raw_rows = state_db.read_time_read(core.WORKSPACE)
+    except (OSError, ValueError, TypeError, sqlite3.Error):
         return []
-    for raw in lines:
-        if raw.endswith("\r"):
-            raw = raw[:-1]
-        if not raw.strip():
-            continue
-        try:
-            row = json.loads(raw)
-        except json.JSONDecodeError:
-            continue
+    for row in raw_rows:
         normalized = logcontract.normalize(row, component=logcontract.COMPONENT_TIME_READ)
         if normalized is not None:
             out.append(normalized)

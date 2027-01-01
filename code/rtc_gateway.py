@@ -15,8 +15,8 @@
     delivered    已送达：拿到回执且 result=ok —— 「用户真的收到了」的唯一证据
     undelivered  未送达：adapter 失败，或回执 result=fail
 
-关键约束：**gateway 不把「发出去」写成「已送达」**。回执是 `state/delivery.log`
-里那一行账（`result` 只有 ok / fail），所以落账时只有 `delivered` 写 ok；
+关键约束：**gateway 不把「发出去」写成「已送达」**。回执是 `rtc.db` 的
+`delivery_receipts` 表里那一行账（`result` 只有 ok / fail），所以落账时只有 `delivered` 写 ok；
 `sent`（无回执）与 `undelivered` 都写 fail，并在 error 里说明原因——
 无回执绝不冒充送达。三态在 `ChannelResult.status` 里保留，便于调用方区分
 「宿主收下了但没确认」和「根本没发出去」。

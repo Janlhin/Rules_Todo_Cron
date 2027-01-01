@@ -29,7 +29,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "code"))
 
 import rtc_core as core  # noqa: E402
-from test_rtc import ENV, RTC, RtcCase, base_routine  # noqa: E402
+from test_rtc import ENV, RTC, RtcCase, base_routine, db_ledger_file  # noqa: E402
 
 
 def _snapshot(ws: Path) -> dict[str, str | None]:
@@ -157,7 +157,7 @@ class TestDueDryRun(RtcCase):
                 (self.ws / "rules" / "routines.json").read_text(encoding="utf-8"),
                 "判定输入（时刻表）必须原样搬进副本",
             )
-            self.assertTrue((shadow / "state" / "alarms.json").is_file(), "账本必须原样搬进副本")
+            self.assertTrue(db_ledger_file(shadow).is_file(), "账本必须原样搬进副本")
         finally:
             shutil.rmtree(shadow, ignore_errors=True)
         self.assertEqual(_changed(before, _snapshot(self.ws)), [], "造影子副本不该改真实工作区")

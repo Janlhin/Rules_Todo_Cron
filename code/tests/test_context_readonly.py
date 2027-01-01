@@ -5,7 +5,7 @@ import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from test_rtc import RtcCase, base_routine, rtc
+from test_rtc import RtcCase, base_routine, rtc  # noqa: E402
 
 
 def _snapshot(root: Path) -> dict[str, bytes]:
@@ -97,7 +97,7 @@ class TestContextNoWrites(RtcCase):
             after = _snapshot(state_dir)
             # now 按 issue #208 设计会追加一条时基留痕（time-read.jsonl + 锁 + 统一库 rtc.db）；
             # 其余 state 文件（含 ntp-cache.json / ntp-health.json）一律不得变动。
-            allowed = {"time-read.jsonl", "time-read.jsonl.lock", "rtc.db"} if cmd[0] == "now" else set()
+            allowed = {"rtc.db", "rtc.db.lock"} if cmd[0] == "now" else set()
             changed = {name for name in before.keys() | after.keys() if before.get(name) != after.get(name)}
             self.assertTrue(changed <= allowed, f"{' '.join(cmd)} 改写了 state：{sorted(changed)}")
             before = after

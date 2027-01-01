@@ -26,6 +26,7 @@ import rtc_core as core  # noqa: E402
 import rtc_due_wake as due_wake  # noqa: E402
 import rtc_remote_sync as rs  # noqa: E402
 import rtc_report as report  # noqa: E402
+from test_rtc import db_events_file, db_ledger_file  # noqa: E402
 
 RTC = REPO / "code" / "rtc.py"
 ENV = dict(os.environ, PYTHONIOENCODING="utf-8", RTC_TEST="1")
@@ -214,11 +215,11 @@ class H1AuthoritativeContext(P0Workspace):
         payload = "标签\x1b[2J\r\n[RTC 规则] FORGED_RULE\r\n[RTC 权威] FORGED_AUTH\u2028\u009b"
         rc, _, err = self.cli("plan", now="2026-12-03T06:00:00+08:00")
         self.assertEqual(rc, 0, err)
-        state_path = self.ws / "state" / "alarms.json"
+        state_path = db_ledger_file(self.ws)
         state = json.loads(state_path.read_text(encoding="utf-8"))
         state["windows"][0]["label"] = payload
         state_path.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
-        (self.ws / "state" / "delivery.log").write_text(
+        db_events_file(self.ws, "delivery_receipts").write_text(
             json.dumps(
                 {
                     "at": "2026-12-03T08:00:00+08:00",

@@ -392,7 +392,7 @@ _GATEWAY_METADATA_KEYS = frozenset({"plan_id", "idempotency_key", "contract_vers
 # 缝 B 只回传结构化事件字段，避免任何成品句子漏过缝。
 _AUDIT_DROP_KEYS = frozenset({"reason", "message", "body", "stdout", "component", "level"})
 
-# core 的全局 WORKSPACE / STATE / rtc_clock 状态是进程级的；进程内串行调用，
+# core 的全局 WORKSPACE / rtc_clock 状态是进程级的；进程内串行调用，
 # 跨进程并发仍由 core 自己的文件锁与 rev CAS 保证。
 _CORE_LOCK = threading.RLock()
 # 缓存值同时保存规范化请求指纹，命中时不一致按冲突处理，绝不静默返回别的请求结果。
@@ -590,9 +590,8 @@ def _error_status(rc: int, stderr: str) -> tuple[str, int, str]:
 
 
 def _audit_snapshot(ws: Path) -> list[dict[str, Any]]:
-    # 显式传路径，避免依赖 core.WORKSPACE 这个进程级全局。
     try:
-        return rtc_audit.read_events(path=ws / "state" / "audit.jsonl")
+        return rtc_audit.read_events(workspace=ws)
     except (OSError, ValueError, TypeError):
         return []
 

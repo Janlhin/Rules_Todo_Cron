@@ -14,7 +14,7 @@
   ``calendar/*.ics`` 只是按需再生成的导出出口。occurrence 展开仍归 P3。NLU 短语经 ``--when``
   交 ``rtc_nlu`` 确定性解析（零模型、零第三方），解析器模块按函数内惰性 import
   加载，不进 tick 链路依赖图。
-- 旧 ``rules/routines.json`` / ``state/alarms.json`` 全程只读；事件命令只碰
+- 旧 ``rules/routines.json`` / 运行账本（``state/rtc.db``）全程只读；事件命令只碰
   事件账本（JSC 对象），不写 ``.ics``。
 - 并发：读账本时记内容摘要，写盘前在排他锁内复核摘要，被别人改过就抛
   ``Conflict``（退出 2），绝不静默覆盖。

@@ -23,7 +23,7 @@ sys.path.insert(0, str(REPO / "code"))
 
 import rtc_core as core  # noqa: E402
 import rtc_timeread as timeread  # noqa: E402
-from test_rtc import RtcCase, base_routine  # noqa: E402
+from test_rtc import RtcCase, base_routine, db_insert_events, db_rows  # noqa: E402
 
 NOW = "2026-12-07T20:08:00+08:00"
 YESTERDAY = "2026-12-06T20:08:00+08:00"
@@ -37,10 +37,7 @@ class TestNowAppendsLog(RtcCase):
         self.write_routine(base_routine())
 
     def _rows(self) -> list[dict]:
-        p = self.ws / "state" / timeread.TIME_READ_NAME
-        if not p.exists():
-            return []
-        return [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines() if x.strip()]
+        return db_rows(self.ws, "time_read_events")
 
     def test_now_appends_one_line_per_call(self):
         rc1, out1, err1 = self.cli("now", now=NOW)
@@ -99,10 +96,7 @@ class TestTimeReadCommand(RtcCase):
         self.write_routine(base_routine())
 
     def _rows(self) -> list[dict]:
-        p = self.ws / "state" / timeread.TIME_READ_NAME
-        if not p.exists():
-            return []
-        return [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines() if x.strip()]
+        return db_rows(self.ws, "time_read_events")
 
     def test_system_date_recorded(self):
         rc, _, err = self.cli(
@@ -243,11 +237,21 @@ class TestStatusViolationCount(RtcCase):
         self.assertEqual(json.loads(out)["time_read_violations_today"], 0)
 
     def test_malformed_log_lines_skipped(self):
-        p = self.ws / "state" / timeread.TIME_READ_NAME
-        p.write_text(
-            '这不是 JSON\n{"source": "context_inferred", "at": "' + NOW + '"}\n{bad\n',
-            encoding="utf-8",
+        import rtc_db as state_db
+
+        state_db.prepare_write(self.ws).close()
+        con = state_db.connect(self.ws, write=True)
+        assert con is not None
+        con.execute(
+            "INSERT INTO time_read_events(payload) VALUES(?)",
+            ("这不是 JSON",),
         )
+        con.execute(
+            "INSERT INTO time_read_events(payload) VALUES(?)",
+            (json.dumps({"source": "context_inferred", "at": NOW}),),
+        )
+        con.execute("INSERT INTO time_read_events(payload) VALUES(?)", ("{bad",))
+        con.close()
         rc, out, err = self.cli("status", "--json", now=NOW)
         self.assertEqual(rc, 0, err)
         # 坏行跳过；唯一可解析的今日违规计入 1 条。
@@ -358,7 +362,7 @@ class TestRecordValidation(RtcCase):
                 stale_ms=0,
                 caller="ad-hoc",
             )
-        self.assertFalse((self.ws / "state" / timeread.TIME_READ_NAME).exists())
+        self.assertEqual(db_rows(self.ws, "time_read_events"), [])
 
     def test_invalid_caller_rejected(self):
         with self.assertRaises(core.Validation):
@@ -416,9 +420,10 @@ class TestRealRecordTimestampAndDbSync(RtcCase):
         self.assertEqual(len(db_rows), 1)
         self.assertEqual(db_rows[0]["source"], timeread.SOURCE_CONTEXT)
 
-        p = self.ws / "state" / timeread.TIME_READ_NAME
-        broken = json.dumps(dict(payload, at="not-a-timestamp")) + "\n"
-        p.write_text(broken, encoding="utf-8")
+        from test_rtc import db_events_file
+
+        db_events_file(self.ws, "time_read_events").unlink()
+        db_insert_events(self.ws, "time_read_events", [dict(payload, at="not-a-timestamp")])
         with redirect_stderr(io.StringIO()) as err:
             self.assertEqual(timeread.violation_count_today(now), 0)
         self.assertIn("无法解析", err.getvalue())

@@ -134,17 +134,17 @@ class SandboxCase(unittest.TestCase):
         )
 
     def state(self) -> dict:
-        p = self.ws / "state" / "alarms.json"
-        return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+        import rtc_db as state_db
+
+        return state_db.read_alarm_state(self.ws, "current") or {}
 
     def window(self, wid: str) -> dict:
         return next((w for w in self.state().get("windows", []) if w.get("id") == wid), {})
 
     def audit_events(self) -> list[dict]:
-        p = self.ws / "state" / "audit.jsonl"
-        if not p.exists():
-            return []
-        return [json.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
+        import rtc_db as state_db
+
+        return state_db.read_audit(self.ws)
 
     def replay_window(self, wid: str) -> dict:
         rebuilt = audit.replay_state(self.audit_events(), base=self.state())

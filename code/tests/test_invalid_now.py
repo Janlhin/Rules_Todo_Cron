@@ -5,7 +5,7 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from test_rtc import RtcCase, base_routine, rtc
+from test_rtc import RtcCase, base_routine, rtc  # noqa: E402
 
 
 class TestInvalidNow(RtcCase):

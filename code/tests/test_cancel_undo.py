@@ -32,6 +32,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "code"))
 import rtc  # noqa: E402  (并发冲突用例在进程内直接调 cmd_cancel)
 import rtc_audit as audit  # noqa: E402
+from test_rtc import db_ledger_file  # noqa: E402
 
 RTC = REPO / "code" / "rtc.py"
 ENV = dict(os.environ, PYTHONIOENCODING="utf-8", RTC_TEST="1")
@@ -91,14 +92,15 @@ class TestCancelUndo(unittest.TestCase):
         return p.returncode, p.stdout, p.stderr
 
     def state(self) -> dict:
-        p = self.ws / "state" / "alarms.json"
-        return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+        from test_rtc import db_state
+
+        return db_state(self.ws)
 
     def window(self, wid: str) -> dict:
         return next((w for w in self.state().get("windows", []) if w["id"] == wid), {})
 
     def events(self) -> list[dict]:
-        return audit.read_events(self.ws / "state" / "audit.jsonl")
+        return audit.read_events(self.ws)
 
     def _plan_fire_cancel(self, cancel_at: str = f"{DAY}T15:05:00+08:00"):
         self.cli("plan", now=f"{DAY}T06:00:00+08:00")
@@ -173,15 +175,21 @@ class TestCancelUndo(unittest.TestCase):
         self.cli("cancel", "--window", "tea", now=f"{DAY}T15:05:00+08:00")
         rtc.set_workspace(self.ws)
 
-        orig = rtc.atomic_write
+        orig = rtc.write_alarm_slot
 
-        def fake(path, data, expected_rev=None, expected_digest=None):
-            if path == rtc.STATE:
+        def fake(slot, data, *, expected_rev=None, expected_digest=None, on_published=None):
+            if slot == "current":
                 raise rtc.Conflict("injected: state changed concurrently")
-            return orig(path, data, expected_rev, expected_digest)
+            return orig(
+                slot,
+                data,
+                expected_rev=expected_rev,
+                expected_digest=expected_digest,
+                on_published=on_published,
+            )
 
-        rtc.atomic_write = fake
-        self.addCleanup(lambda: setattr(rtc, "atomic_write", orig))
+        rtc.write_alarm_slot = fake
+        self.addCleanup(lambda: setattr(rtc, "write_alarm_slot", orig))
 
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
@@ -247,9 +255,7 @@ class TestCancelUndo(unittest.TestCase):
         self._plan_fire_cancel()
         state = self.state()
         state["windows"] = [w for w in state["windows"] if w["id"] != "tea"]
-        (self.ws / "state" / "alarms.json").write_text(
-            json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        db_ledger_file(self.ws).write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
 
         rc, _, err = self.cli("cancel", "--window", "tea", "--undo", now=f"{DAY}T15:06:00+08:00")
         self.assertEqual(rc, 4)

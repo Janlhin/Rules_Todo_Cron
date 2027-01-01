@@ -12,7 +12,6 @@ JSCalendar duration 溢出、审计/状态临时文件唯一性、rtc_once 并�
 
 from __future__ import annotations
 
-import gzip
 import json
 import os
 import shutil
@@ -28,7 +27,6 @@ from unittest.mock import patch
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "code"))
 
-import rtc_audit as audit  # noqa: E402
 import rtc_core as core  # noqa: E402
 import rtc_events as events_store  # noqa: E402
 import rtc_jscalendar_store as store  # noqa: E402
@@ -36,6 +34,7 @@ import rtc_occurrence as occurrence  # noqa: E402
 import rtc_once as once  # noqa: E402
 import rtc_recovery as recovery  # noqa: E402
 import rtc_rrule as rrule  # noqa: E402
+from test_rtc import db_ledger_file  # noqa: E402
 
 RTC = REPO / "code" / "rtc.py"
 ONCE = REPO / "code" / "rtc_once.py"
@@ -162,7 +161,7 @@ class TestRruleIntervalBound(SecCase):
         rc, out, err = self.cli("plan", "--now", "2026-11-30T06:00:00+08:00")
         self.assertEqual(rc, 0, err)
         self.assertNotIn("Traceback", out + err)
-        ledger = json.loads((self.ws / "state" / "alarms.json").read_text(encoding="utf-8"))
+        ledger = json.loads(db_ledger_file(self.ws).read_text(encoding="utf-8"))
         self.assertEqual([w["id"] for w in ledger["windows"]], ["wake"])
 
 
@@ -265,29 +264,7 @@ class TestDurationOverflow(SecCase):
 
 
 class TestUniqueTmpFiles(SecCase):
-    """L3 / #357：审计轮转与状态文件不再使用可预测的 PID / 固定临时名。"""
-
-    def test_audit_rotation_ignores_predictable_empty_name(self):
-        p = self.ws / "state" / "audit.jsonl"
-        line = json.dumps({"action": "add", "target": "wake"}) + "\n"
-        p.write_text(line, encoding="utf-8")
-        victim = self.ws / "victim.txt"
-        victim.write_text("VICTIM-DATA", encoding="utf-8")
-        predictable = p.parent / f".{p.name}.empty-{os.getpid()}"
-        if _symlink_supported():
-            predictable.symlink_to(victim)
-        else:
-            predictable.write_text("PREEXISTING", encoding="utf-8")
-
-        final = audit._rotate_locked(p, datetime(2026, 11, 30, 9, 0, tzinfo=TZ))
-        self.assertIsNotNone(final)
-        self.assertEqual(p.read_bytes(), b"")
-        with gzip.open(final, "rt", encoding="utf-8") as fh:
-            self.assertEqual(fh.read(), line)
-        target = victim if _symlink_supported() else predictable
-        expected = "VICTIM-DATA" if _symlink_supported() else "PREEXISTING"
-        self.assertEqual(target.read_text(encoding="utf-8"), expected)
-        self.assertEqual(list((p.parent / "archive").glob("*.tmp")), [])
+    """L3 / #357：状态辅助文件不再使用可预测的 PID / 固定临时名。"""
 
     def test_clock_failures_and_guard_ignore_fixed_tmp_names(self):
         victim = self.ws / "victim-state.txt"

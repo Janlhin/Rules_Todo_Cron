@@ -19,7 +19,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "code"))
 
-from test_rtc import RtcCase, base_routine  # noqa: E402
+from test_rtc import RtcCase, base_routine, db_ledger_file  # noqa: E402
 
 
 class NeverFiredCase(RtcCase):
@@ -51,15 +51,12 @@ class NeverFiredCase(RtcCase):
         self.write_routine(r)
 
     def audit_events(self) -> list[dict]:
-        p = self.ws / "state" / "audit.jsonl"
-        if not p.exists():
-            return []
-        return [json.loads(line) for line in p.read_text(encoding="utf-8").splitlines()]
+        import rtc_db as state_db
+
+        return state_db.read_audit(self.ws)
 
     def write_state(self, state: dict) -> None:
-        (self.ws / "state" / "alarms.json").write_text(
-            json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        db_ledger_file(self.ws).write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
 
     def history(self) -> list[dict]:
         return list(self.state().get("history", []))

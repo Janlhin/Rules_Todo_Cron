@@ -26,8 +26,10 @@ sys.path.insert(0, str(REPO / "code"))
 
 import rtc_audit as audit  # noqa: E402
 import rtc_core as core  # noqa: E402
+import rtc_db as state_db  # noqa: E402
 import rtc_logcontract as contract  # noqa: E402
 import rtc_timeread as timeread  # noqa: E402
+from test_rtc import db_insert_events  # noqa: E402
 
 RTC = REPO / "code" / "rtc.py"
 SCHEMA_PATH = REPO / "contract" / "log.schema.json"
@@ -73,9 +75,9 @@ class TestEnvelopeShape(unittest.TestCase):
             reason="用户确认",
             ts=NOW,
         )
-        raw = audit.audit_path().read_text(encoding="utf-8").splitlines()
-        self.assertEqual(len(raw), 1)
-        record = json.loads(raw[0])
+        rows = state_db.read_audit(core.WORKSPACE)
+        self.assertEqual(len(rows), 1)
+        record = rows[0]
         _validate(record)
         self.assertEqual(record["component"], "audit")
         self.assertEqual(record["body"], "ack")
@@ -97,8 +99,9 @@ class TestEnvelopeShape(unittest.TestCase):
 
     def test_delivery_record_validates_against_schema(self):
         core.record_delivery("brief-follow", "weixin", "fail", "iLink not ready", NOW)
-        raw = core.delivery_log().read_text(encoding="utf-8").splitlines()
-        record = json.loads(raw[0])
+        rows = state_db.read_delivery(core.WORKSPACE)
+        self.assertEqual(len(rows), 1)
+        record = rows[0]
         _validate(record)
         self.assertEqual(record["severityText"], "ERROR")
         self.assertEqual(record["severityNumber"], 17)
@@ -188,8 +191,7 @@ class TestLegacyCompat(unittest.TestCase):
             "new": {"state": "acked"},
             "reason": None,
         }
-        audit.audit_path().parent.mkdir(parents=True, exist_ok=True)
-        audit.audit_path().write_text(json.dumps(legacy) + "\n", encoding="utf-8")
+        db_insert_events(Path(self.tmp), "audit_events", [legacy])
         rows = audit.read_events()
         self.assertEqual(len(rows), 1)
         row = rows[0]
@@ -210,8 +212,7 @@ class TestLegacyCompat(unittest.TestCase):
             "stale_ms": 0,
             "caller": "evening-report",
         }
-        timeread.log_path().parent.mkdir(parents=True, exist_ok=True)
-        timeread.log_path().write_text(json.dumps(legacy) + "\n", encoding="utf-8")
+        db_insert_events(Path(self.tmp), "time_read_events", [legacy])
         rows = timeread._read_rows()
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["source"], "rtc_now")
@@ -226,8 +227,7 @@ class TestLegacyCompat(unittest.TestCase):
             "result": "fail",
             "error": "x",
         }
-        core.delivery_log().parent.mkdir(parents=True, exist_ok=True)
-        core.delivery_log().write_text(json.dumps(legacy) + "\n", encoding="utf-8")
+        db_insert_events(Path(self.tmp), "delivery_receipts", [legacy])
         rows = core.read_delivery()
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["window"], "brief-follow")
@@ -240,48 +240,43 @@ class TestAppendOnlyAndFaultTolerance(unittest.TestCase):
         self.tmp = tempfile.mkdtemp()
         core.set_workspace(Path(self.tmp))
 
-    def test_old_bytes_kept_after_new_record(self):
-        audit.audit_path().parent.mkdir(parents=True, exist_ok=True)
-        legacy_line = json.dumps(
-            {"ts": NOW.isoformat(), "action": "cancel", "target": "old", "actor": "program", "source": "plan"}
-        )
-        audit.audit_path().write_text(legacy_line + "\n", encoding="utf-8")
-        before = audit.audit_path().read_bytes()
+    def test_old_rows_kept_after_new_record(self):
+        audit.record("cancel", "old", actor=audit.ACTOR_PROGRAM, source="plan", ts=NOW)
+        before = state_db.read_audit(core.WORKSPACE)
         audit.record("ack", "wake", actor="user", source="ack", ts=NOW)
-        after = audit.audit_path().read_bytes()
-        self.assertTrue(after.startswith(before), "旧行字节被改写")
+        after = state_db.read_audit(core.WORKSPACE)
+        self.assertEqual(after[:1], before, "既有行不得被重写")
 
-    def test_bad_and_half_lines_skipped_without_crash(self):
-        audit.audit_path().parent.mkdir(parents=True, exist_ok=True)
-        audit.audit_path().write_text(
-            '\n{"ts": "2026-12-21T08:00:00+08:00", "action": "ack", '
-            '"target": "wake", "actor": "user", "source": "ack"}\n'
-            '{"ts": "2026-12-21T08:00:00+08:00", "action": "ack", "target": "wake",\n'
-            "not json at all\n",
-            encoding="utf-8",
+    def test_bad_and_half_lines_reported_by_verify_without_crash(self):
+        legacy = {"ts": NOW.isoformat(), "action": "ack", "target": "wake", "actor": "user", "source": "ack"}
+        v1 = contract.build_record(
+            component=contract.COMPONENT_AUDIT,
+            body="ack",
+            attributes={"target": "wake"},
+            at=NOW,
         )
-        rows = audit.read_events()
-        self.assertEqual(len(rows), 1, "坏行 / 半行必须被跳过")
-        report = contract.verify_stream(audit.audit_path(), contract.COMPONENT_AUDIT)
+        rows = [json.dumps(legacy), json.dumps(v1), "not json at all", 123]
+        report = contract.verify_stream(rows, contract.COMPONENT_AUDIT)
+        self.assertTrue(report.ok is False)
+        self.assertEqual(report.legacy, 1)
+        self.assertEqual(report.records, 1)
         codes = {d.code for d in report.defects}
         self.assertIn("half-line", codes)
-        self.assertEqual(report.legacy, 1)
+        self.assertIn("not-object", codes)
 
-    def test_written_bytes_are_utf8_no_bom(self):
+    def test_written_payload_is_utf8_no_bom(self):
         audit.record("ack", "wake", actor="user", source="ack", ts=NOW)
-        raw = audit.audit_path().read_bytes()
-        self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), "不得带 UTF-8 BOM")
-        raw.decode("utf-8")
+        raw = json.dumps(state_db.read_audit(core.WORKSPACE)[0], ensure_ascii=False)
+        self.assertFalse(raw.startswith("\ufeff"), "不得带 BOM")
+        raw.encode("utf-8")
 
 
 class TestVerifyDefects(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
 
-    def _write(self, name, lines: list[str]) -> Path:
-        path = self.tmp / name
-        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        return path
+    def _write(self, _name, lines: list[str]) -> list[str]:
+        return lines
 
     def _v1(self, *, ts: str, record_id: str, component: str) -> dict:
         return {
@@ -330,12 +325,11 @@ class TestVerifyDefects(unittest.TestCase):
         report = contract.verify_stream(path, contract.COMPONENT_AUDIT)
         self.assertIn("envelope", {d.code for d in report.defects})
 
-    def test_bom_detected(self):
-        path = self.tmp / "audit.jsonl"
+    def test_bom_prefixed_text_detected(self):
         record = json.dumps(self._v1(ts=NOW.isoformat(), record_id="e", component="audit"))
-        path.write_bytes(b"\xef\xbb\xbf" + record.encode("utf-8") + b"\n")
-        report = contract.verify_stream(path, contract.COMPONENT_AUDIT)
-        self.assertIn("bom", {d.code for d in report.defects})
+        rows = ["\ufeff" + record]
+        report = contract.verify_stream(rows, contract.COMPONENT_AUDIT)
+        self.assertIn("half-line", {d.code for d in report.defects})
 
 
 class TestCliVerify(unittest.TestCase):
@@ -355,9 +349,11 @@ class TestCliVerify(unittest.TestCase):
         self.assertIn("audit", result.stdout)
 
     def test_defective_stream_exit_one(self):
-        audit_path = Path(self.tmp) / "state" / "audit.jsonl"
-        audit_path.parent.mkdir(parents=True, exist_ok=True)
-        audit_path.write_text('{"ts": "bad", "action": "ack", "target": "wake"}\n', encoding="utf-8")
+        db_insert_events(
+            Path(self.tmp),
+            "audit_events",
+            [{"ts": "bad", "action": "ack", "target": "wake"}],
+        )
         result = subprocess.run(
             [sys.executable, str(RTC), "--workspace", self.tmp, "logs", "verify", "--stream", "audit"],
             capture_output=True,

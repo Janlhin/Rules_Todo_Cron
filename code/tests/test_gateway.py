@@ -53,10 +53,9 @@ class GatewayCase(unittest.TestCase):
         rtc_core.set_workspace(self.original)
 
     def ledger(self) -> list[dict]:
-        path = self.ws / "state" / "delivery.log"
-        if not path.exists():
-            return []
-        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        import rtc_db as state_db
+
+        return state_db.read_delivery(self.ws)
 
 
 class TestGatewayDispatch(GatewayCase):

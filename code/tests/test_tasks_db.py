@@ -26,6 +26,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "code"))
 
 import rtc_tasks  # noqa: E402
+from test_rtc import db_events_file  # noqa: E402
 
 # 受控锚点：日期相关用例全部按这个固定时刻分组，不读本机时钟 / 时区，避免跨日时间炸弹。
 NOW = "2026-11-17T12:00:00+08:00"
@@ -130,12 +131,12 @@ class TasksCase(unittest.TestCase):
             md.unlink()
 
     def db(self) -> sqlite3.Connection:
-        con = sqlite3.connect(self.ws / "state" / "tasks.db")
+        con = sqlite3.connect(self.ws / "state" / "rtc.db")
         con.row_factory = sqlite3.Row
         return con
 
     def rows(self) -> list[dict]:
-        if not (self.ws / "state" / "tasks.db").exists():
+        if not (self.ws / "state" / "rtc.db").exists():
             return []
         con = self.db()
         try:
@@ -542,7 +543,7 @@ class TestDoneTime(TasksCase):
 
         events = [
             json.loads(x)
-            for x in (self.ws / "state" / "audit.jsonl").read_text(encoding="utf-8").splitlines()
+            for x in db_events_file(self.ws, "audit_events").read_text(encoding="utf-8").splitlines()
             if x.strip()
         ]
         done_events = [e for e in events if e["action"] == "tasks-done"]
@@ -573,10 +574,9 @@ class TestDoneTime(TasksCase):
 
 class TestAudit(TasksCase):
     def _audit(self) -> list[dict]:
-        p = self.ws / "state" / "audit.jsonl"
-        if not p.exists():
-            return []
-        return [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines() if x.strip()]
+        import rtc_db as state_db
+
+        return state_db.read_audit(self.ws)
 
     def test_writes_audit_records_with_source_tasks(self):
         self.cli("tasks", "add", "--id", "td-20261221-a", "--title", "审计")
@@ -1134,7 +1134,7 @@ class TestPrune(TasksCase):
         self.assertIn("td-old-open", ids, "open 任务再旧也不能被 prune 删")
         actions = [
             json.loads(x)["action"]
-            for x in (self.ws / "state" / "audit.jsonl").read_text(encoding="utf-8").splitlines()
+            for x in db_events_file(self.ws, "audit_events").read_text(encoding="utf-8").splitlines()
             if x.strip()
         ]
         self.assertIn("tasks-prune", actions)
@@ -1172,7 +1172,7 @@ class TestPrune(TasksCase):
         self.assertEqual(rc, 0, err)
         self.assertEqual(self.rows(), [])
 
-        raw_lines = (self.ws / "state" / "audit.jsonl").read_bytes().splitlines()
+        raw_lines = db_events_file(self.ws, "audit_events").read_bytes().splitlines()
         self.assertTrue(raw_lines)
         self.assertLessEqual(max(len(line) for line in raw_lines), 16384, "单条审计行必须有大小上界")
         events = [json.loads(line) for line in raw_lines if line.strip()]
@@ -1229,9 +1229,9 @@ class TestPrune(TasksCase):
     def test_prune_audit_failure_is_visible(self):
         from unittest import mock  # noqa: PLC0415
 
-        import rtc_audit  # noqa: PLC0415
         import rtc_clock  # noqa: PLC0415
         import rtc_core  # noqa: PLC0415
+        import rtc_db as state_db  # noqa: PLC0415
         import rtc_tasks  # noqa: PLC0415
 
         old = "2026-01-01T10:00:00+08:00"
@@ -1243,7 +1243,7 @@ class TestPrune(TasksCase):
         rtc_clock.set_test_now(NOW, force=True)
         try:
             with (
-                mock.patch.object(rtc_audit, "_append_line", side_effect=OSError("audit down")),
+                mock.patch.object(state_db, "append_audit_event", side_effect=OSError("audit down")),
                 self.assertRaises(rtc_core.Validation),
             ):
                 rtc_tasks.prune_tasks(30)
@@ -1391,14 +1391,6 @@ class TestMirrorAtomicity(TasksCase):
         self.state_db.mirror_tasks(self.ws)
         titles = {r["title"] for r in self.rows()}
         self.assertEqual(titles, {"第一条", "第二条"})
-        con = self.state_db.connect(self.ws)
-        try:
-            assert con is not None
-            self.assertFalse(
-                self.state_db._mirror_changed(con, self.state_db.TASKS_REL, self.ws / "state/tasks.db")
-            )
-        finally:
-            con.close()
 
 
 if __name__ == "__main__":

@@ -32,6 +32,7 @@ from zoneinfo import ZoneInfo
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "code"))
 import rtc_core as core  # noqa: E402
+from test_rtc import db_events_file, db_ledger_file  # noqa: E402
 
 RTC = REPO / "code" / "rtc.py"
 ENV = dict(os.environ, PYTHONIOENCODING="utf-8", RTC_TEST="1")
@@ -70,13 +71,14 @@ class _Workspace(unittest.TestCase):
         )
 
     def write_log(self, rows: list[dict[str, object]]) -> None:
-        (self.ws / "state" / "delivery.log").write_text(
+        db_events_file(self.ws, "delivery_receipts").write_text(
             "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8"
         )
 
     def log_rows(self) -> list[dict[str, object]]:
-        path = self.ws / "state" / "delivery.log"
-        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        import rtc_db as state_db
+
+        return state_db.read_delivery(self.ws)
 
     def cli(self, *args: str, env: dict[str, str] | None = None) -> tuple[int, str, str]:
         p = subprocess.run(
@@ -219,7 +221,7 @@ class RtcNowCase(_Workspace):
     def test_three_entries_agree_on_date(self):
         rc, out, err = self._run("rtc_plan.py", now=self.NOW)
         self.assertEqual(rc, 0, err)
-        state = json.loads((self.ws / "state" / "alarms.json").read_text(encoding="utf-8"))
+        state = json.loads(db_ledger_file(self.ws).read_text(encoding="utf-8"))
         self.assertEqual(state["planDate"], "2026-12-05", "plan 按 RTC_NOW 的日期排")
 
         rc, out, err = self._run("rtc_wake.py", now="2026-12-05T23:31:00-05:00")

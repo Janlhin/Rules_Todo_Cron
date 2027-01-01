@@ -21,6 +21,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "code"))
 import rtc_archive as archive  # noqa: E402
 import rtc_core as core  # noqa: E402
+from test_rtc import db_events_file  # noqa: E402
 
 
 class BackupLayerCase(unittest.TestCase):
@@ -131,7 +132,7 @@ class BackupLayerCase(unittest.TestCase):
         self.assertTrue((target / "Hermes-20260106.zip").is_file(), "今天的包必须留下")
 
     def test_archive_includes_l2_truth_and_audit(self):
-        """L2 的 .ics / history.db / audit.jsonl / events.json 必须进同一个 zip。
+        """L2 的 .ics / history.db / tasks.db / rtc.db（含审计表）必须进同一个 zip。
 
         实机缺口：备份白名单停在旧账本，calendar/ 与 L2 数据一直没被收走；
         本用例把「哪些是真相」钉死在回归里，避免下次再漏。
@@ -139,8 +140,9 @@ class BackupLayerCase(unittest.TestCase):
         calendar = self.ws / "calendar"
         calendar.mkdir()
         (calendar / "2026.ics").write_bytes(b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nEND:VCALENDAR\r\n")
-        (self.ws / "state" / "audit.jsonl").write_text('{"action":"plan","target":"-"}\n', encoding="utf-8")
-        (self.ws / "state" / "events.json").write_text('{"events":[]}\n', encoding="utf-8")
+        db_events_file(self.ws, "audit_events").write_text(
+            '{"action":"plan","target":"-"}\n', encoding="utf-8"
+        )
 
         history = self.ws / "state" / "history.db"
         con = sqlite3.connect(history)
@@ -194,10 +196,13 @@ class BackupLayerCase(unittest.TestCase):
                 "calendar/2026.ics",
                 "state/history.db",
                 "state/tasks.db",
-                "state/audit.jsonl",
-                "state/events.json",
+                "state/rtc.db",
             ):
                 self.assertIn(rel, names, f"{rel} 不在备份里")
+            (target / "rtc.snapshot.db").write_bytes(z.read("state/rtc.db"))
+            rcon = sqlite3.connect(target / "rtc.snapshot.db")
+            self.assertEqual(rcon.execute("SELECT count(*) FROM audit_events").fetchone()[0], 1)
+            rcon.close()
             snapshot = target / "history.snapshot.db"
             snapshot.write_bytes(z.read("state/history.db"))
             tsnapshot = target / "tasks.snapshot.db"

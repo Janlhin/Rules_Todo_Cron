@@ -7,7 +7,6 @@
 
 from __future__ import annotations
 
-import json
 import sys
 import unittest
 from pathlib import Path
@@ -38,10 +37,9 @@ class TestMissedChain(RtcCase):
         self.write_routine(r)
 
     def audit_events(self) -> list[dict]:
-        p = self.ws / "state" / "audit.jsonl"
-        if not p.exists():
-            return []
-        return [json.loads(line) for line in p.read_text(encoding="utf-8").splitlines()]
+        import rtc_db as state_db
+
+        return state_db.read_audit(self.ws)
 
     def test_consecutive_missed_days_keep_next_pending(self):
         days = ["2026-11-10", "2026-11-11", "2026-11-12"]

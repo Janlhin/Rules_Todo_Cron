@@ -38,6 +38,7 @@ import rtc_event_cmd as event_cmd  # noqa: E402
 import rtc_events as events  # noqa: E402
 import rtc_history as hist  # noqa: E402
 import rtc_jscalendar_store as jsc_store  # noqa: E402
+from test_rtc import db_ledger_file  # noqa: E402
 
 RTC = REPO / "code" / "rtc.py"
 REPORT = REPO / "code" / "rtc_report.py"
@@ -128,7 +129,7 @@ class _WorkspaceCase(unittest.TestCase):
         return events.all_events(envelope)[0]["uid"]
 
     def audit_records(self) -> list[dict]:
-        return audit.read_events(self.ws / "state" / "audit.jsonl")
+        return audit.read_events(self.ws)
 
     def create_event(self, *extra: str, title: str = "看牙") -> tuple[int, str, str, str]:
         rc, out, err = self.cli(
@@ -441,7 +442,7 @@ class TestEventCreateFromPhrase(_WorkspaceCase):
         self.assertEqual(catalog[0].get("title") or catalog[0].get("summary"), "交材料")
         rc, _, err = self.cli("plan", "--now", FIXTURE_NOW)
         self.assertEqual(rc, 0, err)
-        state = json.loads((self.ws / "state" / "alarms.json").read_text(encoding="utf-8"))
+        state = json.loads(db_ledger_file(self.ws).read_text(encoding="utf-8"))
         labels = [w["label"] for w in state["windows"]]
         self.assertIn("交材料", labels, "新建的一次性事件必须被 plan 调度")
 

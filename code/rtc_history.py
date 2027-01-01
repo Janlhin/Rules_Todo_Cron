@@ -1,8 +1,7 @@
 """执行历史的唯一真相源：统一账本 ``state/rtc.db``，旧 ``state/history.db`` 为兼容镜像。
 
-现在的历史靠两层：`state/alarms.json` 里 14 天的摘要 + `state/schedule/*.json` 快照。
-删了 schedule 目录，这些天就查不到了；快照还只是「文件在就一定在」的运气。
-这个模块把四张表落进 SQLite：
+现在的历史靠两层：运行账本（``alarm_slots``）里 14 天的摘要 + ``schedule_snapshots``
+每日快照。这个模块把四张表落进 SQLite：
 
     windows    窗口定义（跨天不变）
     daily      每天每个窗口的执行结果
@@ -385,22 +384,22 @@ def stats(
 
 
 def backfill_from_snapshots() -> int:
-    """把已有的 schedule/*.json 灌进 DB——老工作区第一次跑 plan 时用，历史不丢。"""
-    if not core.SCHEDULE_DIR.exists():
+    """把已有的 schedule_snapshots 灌进历史四表（补齐派生索引）。"""
+    days = state_db.schedule_dates(core.WORKSPACE)
+    if not days:
         return 0
     filled = 0
     windows_t = _htab(True, "windows")
     daily_t = _htab(True, "daily")
     con = _connect()
     try:
-        for path in sorted(core.SCHEDULE_DIR.glob("*.json")):
+        for day in days:
             try:
-                snap = core.load_json(path)
+                snap = state_db.read_schedule_snapshot(core.WORKSPACE, day)
             except (ValueError, TypeError, OSError):
                 continue
             if not isinstance(snap, dict):
                 continue
-            day = str(snap.get("date") or path.stem)
             for w in snap.get("windows") or []:
                 con.execute(
                     f"""INSERT INTO {windows_t} (window_id, routine_id, label, start, end,
@@ -446,7 +445,7 @@ def backfill_from_snapshots() -> int:
 
 
 def import_state_history(state: dict[str, Any], routine: dict[str, Any] | None = None) -> None:
-    """`state.alarms.json` 里那 14 天的摘要也进 DB——它是老工作区唯一的历史。"""
+    """运行账本里那 14 天的摘要也进历史表——它是老工作区唯一的历史。"""
     if not state:
         return
     rid = routine_id(routine)
