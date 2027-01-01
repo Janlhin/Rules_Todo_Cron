@@ -1,10 +1,7 @@
 #!/usr/bin/env python3
-"""统一状态账本：``<workspace>/state/rtc.db``（SQLite 多表）。
+"""统一状态账本：``<workspace>/state/rtc.db``（SQLite 多表，唯一状态真相）。
 
-旧工作区把账本拆在多个文件里：``alarms.json``、``alarms.next.json``、
-``intents.json``、``schedule/*.json``、``delivery.log``、``audit.jsonl``、
-``time-read.jsonl``、``jscalendar.json``、``history.db``、``metrics.db``、
-``tasks.db``。这里把它们收进一个 SQLite 库，按领域分表：
+按领域分表：
 
 - ``alarm_slots``：当天 / 次日运行账本（完整 JSON 保真）；
 - ``intents``：取消 / 确认意图；
@@ -15,15 +12,13 @@
 - ``events`` / ``event_aliases``：JSCalendar 对象模型（完整对象保存在 raw_json）；
 - ``tasks``：待办（tasks.md 仍是导出视图）；
 - ``history_*``：执行历史四张表（events 改名 history_events，避免与 JSC 对象表重名）；
-- ``metrics_*``：统计索引；
-- ``legacy_mirrors``：兼容镜像的指纹，用于识别旧文件被外部直接改动。
+- ``metrics_*``：统计索引。
 
-兼容边界（必须保留，旧测试与外部脚本直接读写旧路径）：
+口径（D-030）：
 
-- 旧文件仍是可读 / 可校验的“镜像”，但 **rtc.db 是唯一真相**；写入先落 DB，
-  再同步镜像。读路径在镜像指纹与上次写入一致时读 DB；镜像被外部直接改过
-  （例如旧测试种入坏 JSON、直接往 history.db 插一行）时，本次按旧文件读，
-  不回写、不覆盖——下一次写操作再把外部改动收编进 DB。
+- ``rtc.db`` 是唯一状态真相；``alarms.json`` / ``alarms.next.json`` /
+  ``intents.json`` / ``schedule/*.json`` / ``delivery.log`` / ``audit.jsonl``
+  / ``time-read.jsonl`` 等旧镜像停写停读，不再有镜像指纹与外部改动收编机制。
 - 只读命令不建库、不跑 DDL、不写 WAL sidecar。
 - 数据库用默认 DELETE journal，提交后不留 ``-wal/-shm``，只读连接不会改字节。
 """
@@ -38,26 +33,15 @@ import re
 import sqlite3
 import sys
 import tempfile
-import time
 from collections.abc import Callable, Iterable
 from datetime import date
 from pathlib import Path
 from typing import Any, TypeVar, cast
 
-import rtc_logcontract as logcontract
-
 DB_REL = Path("state") / "rtc.db"
 SCHEMA_VERSION = 1
 
-ALARMS_REL = Path("state") / "alarms.json"
-NEXT_ALARMS_REL = Path("state") / "alarms.next.json"
-INTENTS_REL = Path("state") / "intents.json"
-DELIVERY_REL = Path("state") / "delivery.log"
-AUDIT_REL = Path("state") / "audit.jsonl"
-AUDIT_ARCHIVE_REL = Path("state") / "archive"
-TIME_READ_REL = Path("state") / "time-read.jsonl"
 JSC_REL = Path("state") / "jscalendar.json"
-SCHEDULE_REL = Path("state") / "schedule"
 TASKS_REL = Path("state") / "tasks.db"
 HISTORY_REL = Path("state") / "history.db"
 METRICS_REL = Path("state") / "metrics.db"
@@ -75,18 +59,6 @@ TASKS_COLUMNS = (
     "created_ts",
     "updated_ts",
 )
-
-TASK_DEFAULTS: dict[str, Any] = {
-    "due_date": None,
-    "start_time": None,
-    "end_time": None,
-    "category": "",
-    "status": "open",
-    "done_ts": None,
-    "source": "tasks.md",
-    "created_ts": "",
-    "updated_ts": "",
-}
 
 HISTORY_TABLES = {
     "windows": "history_windows",
@@ -110,10 +82,6 @@ class ConflictError(Exception):
 
 def db_path(workspace: Path) -> Path:
     return workspace / DB_REL
-
-
-def db_exists(workspace: Path) -> bool:
-    return db_path(workspace).is_file()
 
 
 def _state_dir(workspace: Path) -> Path:
@@ -152,12 +120,6 @@ _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS legacy_mirrors (
-    rel TEXT PRIMARY KEY,
-    sig TEXT NOT NULL,
-    updated_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS alarm_slots (
@@ -345,52 +307,6 @@ def _json_text(obj: Any, *, indent: int | None = None) -> str:
     return json.dumps(obj, ensure_ascii=False, indent=indent) + "\n"
 
 
-def _path_sig(path: Path) -> str:
-    """镜像指纹：主文件 + 可能存在的 -wal 的大小与 mtime。"""
-    parts: list[str] = []
-    for suffix in ("", "-wal"):
-        p = Path(str(path) + suffix)
-        try:
-            st = p.stat()
-        except OSError:
-            parts.append("-")
-        else:
-            parts.append(f"{st.st_size}:{st.st_mtime_ns}")
-    return "|".join(parts)
-
-
-def _mark_mirror(con: sqlite3.Connection, rel: Path, path: Path) -> None:
-    con.execute(
-        "INSERT INTO legacy_mirrors(rel, sig, updated_at) VALUES(?,?,?) "
-        "ON CONFLICT(rel) DO UPDATE SET sig=excluded.sig, updated_at=excluded.updated_at",
-        (rel.as_posix(), _path_sig(path), time.strftime("%Y-%m-%dT%H:%M:%S%z")),
-    )
-
-
-def _drop_mirror_mark(con: sqlite3.Connection, rel: Path) -> None:
-    con.execute("DELETE FROM legacy_mirrors WHERE rel=?", (rel.as_posix(),))
-
-
-def _mirror_sig(con: sqlite3.Connection, rel: Path) -> str | None:
-    try:
-        row = con.execute("SELECT sig FROM legacy_mirrors WHERE rel=?", (rel.as_posix(),)).fetchone()
-    except sqlite3.Error:
-        return None
-    return str(row[0]) if row else None
-
-
-def _mirror_changed(con: sqlite3.Connection | None, rel: Path, path: Path) -> bool:
-    """旧镜像是否在程序上次写入后被外部改动过。"""
-    if not path.exists():
-        return False
-    if con is None:
-        return True
-    sig = _mirror_sig(con, rel)
-    if sig is None:
-        return True
-    return sig != _path_sig(path)
-
-
 class _suppress_rollback:
     def __init__(self, con: sqlite3.Connection) -> None:
         self._con = con
@@ -410,30 +326,8 @@ def _tmp_path(path: Path, prefix: str = ".") -> Path:
     return Path(tmp)
 
 
-def _atomic_write_bytes(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = _tmp_path(path, prefix=f".{path.name}.")
-    try:
-        with tmp.open("wb") as fh:
-            fh.write(data)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        if tmp.exists():
-            tmp.unlink()
-        raise
-
-
 def _read_json_file(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
-
-
-def _safe_json_loads(text: str) -> Any:
-    try:
-        return json.loads(text)
-    except (ValueError, TypeError):
-        return None
 
 
 def _is_initialized(con: sqlite3.Connection) -> bool:
@@ -454,14 +348,13 @@ def _mark_initialized(con: sqlite3.Connection) -> None:
 
 
 def prepare_write(workspace: Path) -> sqlite3.Connection:
-    """返回可写连接并确保首次建库时把旧账本迁进来（事务已提交）。"""
+    """返回可写连接并确保首次建库时写好库级元数据（事务已提交）。"""
     con = connect(workspace, write=True)
     if con is None:  # pragma: no cover - write=True 永不返回 None
         raise sqlite3.Error("rtc.db 打不开")
     try:
         con.execute("BEGIN IMMEDIATE")
         if not _is_initialized(con):
-            _import_all_legacy(workspace, con)
             _mark_initialized(con)
         con.execute("COMMIT")
     except BaseException:
@@ -472,46 +365,156 @@ def prepare_write(workspace: Path) -> sqlite3.Connection:
     return con
 
 
+def _set_meta(con: sqlite3.Connection, key: str, value: str) -> None:
+    con.execute(
+        "INSERT INTO meta(key, value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (key, value),
+    )
+
+
+def _get_meta(con: sqlite3.Connection, key: str) -> str | None:
+    try:
+        row = con.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+    except sqlite3.Error:
+        return None
+    return str(row[0]) if row else None
+
+
 # --------------------------------------------------------------------------- #
-# 旧账本 → rtc.db 首次导入
+# 运行账本：alarm_slots（当前 / 次日）
 # --------------------------------------------------------------------------- #
 
 
-def _import_all_legacy(workspace: Path, con: sqlite3.Connection) -> None:
-    _import_alarm_file(workspace, con, "current", workspace / ALARMS_REL)
-    _import_alarm_file(workspace, con, "next", workspace / NEXT_ALARMS_REL)
-    _import_intents_file(workspace, con)
-    _import_schedule_files(workspace, con)
-    _import_jsc_file(workspace, con)
-    _import_audit_file(workspace, con)
-    _import_timeread_file(workspace, con)
-    _import_delivery_file(workspace, con)
-    _import_tasks_db(workspace, con)
-    _import_history_db(workspace, con)
-    _import_metrics_db(workspace, con)
+def _select_alarm_row(con: sqlite3.Connection, slot: str) -> sqlite3.Row | None:
+    row = con.execute("SELECT rev, plan_date, payload FROM alarm_slots WHERE slot=?", (slot,)).fetchone()
+    return cast("sqlite3.Row | None", row)
 
 
-def _import_alarm_file(workspace: Path, con: sqlite3.Connection, slot: str, path: Path) -> None:
-    if not path.is_file():
+def alarm_state_exists(workspace: Path, slot: str = "current") -> bool:
+    """账本是否存在：按 ``alarm_slots`` 行判断，不看旧文件。"""
+    con = connect(workspace)
+    if con is None:
+        return False
+    try:
+        return _select_alarm_row(con, slot) is not None
+    finally:
+        con.close()
+
+
+def read_alarm_state(workspace: Path, slot: str = "current") -> Any:
+    """读账本。库不存在或无对应行返回 None；payload 损坏时抛 ValueError。"""
+    con = connect(workspace)
+    try:
+        if con is None:
+            return None
+        row = _select_alarm_row(con, slot)
+        return json.loads(str(row["payload"])) if row is not None else None
+    finally:
+        if con is not None:
+            con.close()
+
+
+def _alarm_digest(payload_text: str) -> str:
+    formatted = json.dumps(json.loads(payload_text), ensure_ascii=False, indent=2) + "\n"
+    return hashlib.sha256(formatted.encode("utf-8")).hexdigest()
+
+
+def write_alarm_state(
+    workspace: Path,
+    slot: str,
+    data: dict[str, Any],
+    *,
+    expected_rev: int | None = None,
+    expected_digest: str | None = None,
+) -> str:
+    """写账本到 ``alarm_slots``。CAS 口径与 ``core.atomic_write`` 保持一致。"""
+    payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    new_digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    con = prepare_write(workspace)
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        row = _select_alarm_row(con, slot)
+        current_text = str(row["payload"]) if row is not None else None
+        if expected_digest is not None:
+            current_digest = _alarm_digest(current_text) if current_text is not None else None
+            if current_digest != expected_digest:
+                raise ConflictError(f"alarm_slots({slot}) 在读取之后被改动过")
+        if expected_rev is not None and current_text is not None:
+            # 与旧 atomic_write 同口径：畸形对手（[] / 坏 JSON）交给调用方按 partial
+            # 失败处理，绝不覆盖。
+            current = json.loads(current_text)
+            if not isinstance(current, dict):
+                raise ValueError(f"alarm_slots({slot}) 顶层不是对象，无法校验 rev")
+            actual = int(current.get("rev", 0))
+            if actual != expected_rev:
+                raise ConflictError(f"rev 已变：期望 {expected_rev}，实际 {actual}")
+
+        con.execute(
+            "INSERT INTO alarm_slots(slot, rev, plan_date, payload) VALUES(?,?,?,?) "
+            "ON CONFLICT(slot) DO UPDATE SET rev=excluded.rev, plan_date=excluded.plan_date, "
+            "payload=excluded.payload",
+            (
+                slot,
+                int(data["rev"]) if isinstance(data.get("rev"), (int, float)) else None,
+                str(data.get("planDate")) if data.get("planDate") is not None else None,
+                json.dumps(data, ensure_ascii=False),
+            ),
+        )
+        con.execute("COMMIT")
+    except BaseException:
+        with _suppress_rollback(con):
+            con.execute("ROLLBACK")
+        raise
+    finally:
+        con.close()
+    return new_digest
+
+
+def delete_alarm_state(workspace: Path, slot: str = "next") -> None:
+    con = connect(workspace, write=True)
+    if con is None:
         return
     try:
-        data = _read_json_file(path)
-    except (OSError, ValueError, UnicodeDecodeError):
-        return
-    if not isinstance(data, dict):
-        return
-    con.execute(
-        "INSERT INTO alarm_slots(slot, rev, plan_date, payload) VALUES(?,?,?,?) "
-        "ON CONFLICT(slot) DO UPDATE SET rev=excluded.rev, plan_date=excluded.plan_date, "
-        "payload=excluded.payload",
-        (
-            slot,
-            int(data["rev"]) if isinstance(data.get("rev"), (int, float)) else None,
-            str(data.get("planDate")) if data.get("planDate") is not None else None,
-            _json_text(data),
-        ),
-    )
-    _mark_mirror(con, path.relative_to(workspace), path)
+        con.execute("BEGIN IMMEDIATE")
+        con.execute("DELETE FROM alarm_slots WHERE slot=?", (slot,))
+        con.execute("COMMIT")
+    except BaseException:
+        with _suppress_rollback(con):
+            con.execute("ROLLBACK")
+        raise
+    finally:
+        con.close()
+
+
+# --------------------------------------------------------------------------- #
+# 意图 intents
+# --------------------------------------------------------------------------- #
+
+
+def read_intents(workspace: Path) -> dict[str, Any]:
+    """读意图信封；库不存在按空处理，绝不抛栈。"""
+    con = connect(workspace)
+    try:
+        if con is None:
+            return {"intents": []}
+        rows = con.execute("SELECT payload FROM intents ORDER BY seq").fetchall()
+        top_date = _get_meta(con, "intents_date")
+        entries: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                parsed = json.loads(str(r[0]))
+            except ValueError:
+                continue
+            if isinstance(parsed, dict):
+                entries.append(parsed)
+        out: dict[str, Any] = {"intents": entries}
+        if top_date is not None:
+            out["date"] = top_date
+        return out
+    finally:
+        if con is not None:
+            con.close()
 
 
 def _parse_intents_entries(data: Any) -> list[dict[str, Any]]:
@@ -533,511 +536,7 @@ def _replace_intents(con: sqlite3.Connection, entries: Iterable[dict[str, Any]])
         )
 
 
-def _import_intents_file(workspace: Path, con: sqlite3.Connection) -> None:
-    path = workspace / INTENTS_REL
-    if not path.is_file():
-        return
-    try:
-        raw = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        return
-    data = _safe_json_loads(raw)
-    entries = _parse_intents_entries(data)
-    _replace_intents(con, entries)
-    top_date = data.get("date") if isinstance(data, dict) else None
-    if top_date is not None:
-        _set_meta(con, "intents_date", str(top_date))
-    _mark_mirror(con, INTENTS_REL, path)
-
-
-def _import_schedule_files(workspace: Path, con: sqlite3.Connection) -> None:
-    d = workspace / SCHEDULE_REL
-    if not d.is_dir():
-        return
-    for path in sorted(d.glob("*.json")):
-        if not path.is_file():
-            continue
-        try:
-            snap = _read_json_file(path)
-        except (OSError, ValueError, UnicodeDecodeError):
-            continue
-        if not isinstance(snap, dict):
-            continue
-        day = str(snap.get("date") or path.stem)
-        con.execute(
-            "INSERT INTO schedule_snapshots(date, payload) VALUES(?,?) "
-            "ON CONFLICT(date) DO UPDATE SET payload=excluded.payload",
-            (day, _json_text(snap)),
-        )
-        _mark_mirror(con, SCHEDULE_REL / path.name, path)
-
-
-def _import_jsc_file(workspace: Path, con: sqlite3.Connection) -> None:
-    path = workspace / JSC_REL
-    if not path.is_file():
-        return
-    try:
-        env = _read_json_file(path)
-    except (OSError, ValueError, UnicodeDecodeError):
-        return
-    if not isinstance(env, dict):
-        return
-    _replace_jsc_store(con, env)
-    if isinstance(env.get("generatedAt"), str):
-        _set_meta(con, "jsc_generated_at", env["generatedAt"])
-    if isinstance(env.get("version"), (int, str)):
-        _set_meta(con, "jsc_version", str(env["version"]))
-    _set_meta(con, "jsc_initialized", "1")
-    _mark_mirror(con, JSC_REL, path)
-
-
-def _import_jsonl_records(path: Path) -> tuple[list[dict[str, Any]], bool]:
-    raw = path.read_text(encoding="utf-8")
-    rows: list[dict[str, Any]] = []
-    all_valid = True
-    for line in raw.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
-        if not line.strip():
-            continue
-        try:
-            obj = json.loads(line)
-        except ValueError:
-            all_valid = False
-            continue
-        if isinstance(obj, dict):
-            rows.append(obj)
-        else:
-            all_valid = False
-    return rows, all_valid
-
-
-def _audit_shard_paths(workspace: Path) -> list[Path]:
-    d = workspace / AUDIT_ARCHIVE_REL
-    if not d.is_dir():
-        return []
-    return sorted(p for p in d.glob("audit-*.jsonl.gz") if p.is_file())
-
-
-def _audit_source_paths(workspace: Path) -> list[Path]:
-    """旧分片在前、当前 audit.jsonl 在后，按落盘顺序串读。"""
-    return [*_audit_shard_paths(workspace), workspace / AUDIT_REL]
-
-
-def _import_audit_sources(workspace: Path, con: sqlite3.Connection) -> None:
-    """把轮转分片与当前审计文件全量收编到 audit_events。"""
-    con.execute("DELETE FROM audit_events")
-    for path in _audit_source_paths(workspace):
-        if not path.is_file():
-            continue
-        try:
-            rows, all_valid = _import_jsonl_records(path)
-        except (OSError, UnicodeDecodeError, EOFError) as e:
-            print(f"rtc.db: 审计分片 {path.name} 读取失败（{type(e).__name__}: {e}）", file=sys.stderr)
-            continue
-        if path.suffix == ".jsonl" and not all_valid:
-            # 与既有口径一致：当前文件含坏行时整体跳过该文件，坏行留在镜像里。
-            continue
-        for row in rows:
-            _insert_audit_row(con, row)
-    _set_meta(con, "audit_shards_migrated", "1")
-
-
-def _import_audit_file(workspace: Path, con: sqlite3.Connection) -> None:
-    _import_audit_sources(workspace, con)
-    _mark_mirror(con, AUDIT_REL, workspace / AUDIT_REL)
-
-
-def _import_timeread_file(workspace: Path, con: sqlite3.Connection) -> None:
-    path = workspace / TIME_READ_REL
-    con.execute("DELETE FROM time_read_events")
-    if not path.is_file():
-        return
-    try:
-        rows, _ = _import_jsonl_records(path)
-    except (OSError, UnicodeDecodeError):
-        return
-    for row in rows:
-        _insert_time_read_row(con, row)
-    _mark_mirror(con, TIME_READ_REL, path)
-
-
-def _import_delivery_file(workspace: Path, con: sqlite3.Connection) -> None:
-    path = workspace / DELIVERY_REL
-    if not path.is_file():
-        return
-    try:
-        rows, _ = _import_jsonl_records(path)
-    except (OSError, UnicodeDecodeError):
-        return
-    for row in rows:
-        if "result" not in row:
-            continue
-        _insert_delivery_row(con, row)
-    _mark_mirror(con, DELIVERY_REL, path)
-
-
-def _legacy_db_rows(path: Path, table: str) -> tuple[list[dict[str, Any]], list[str]] | None:
-    if not path.is_file():
-        return None
-    try:
-        con = sqlite3.connect(_ro_uri(path), uri=True, timeout=5.0)
-        con.row_factory = sqlite3.Row
-    except sqlite3.Error:
-        return None
-    try:
-        exists = con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
-        if not exists:
-            return [], []
-        cols = [str(r[1]) for r in con.execute(f"PRAGMA table_info({table})").fetchall()]
-        rows = [dict(r) for r in con.execute(f"SELECT * FROM {table}").fetchall()]
-        return rows, cols
-    except sqlite3.Error:
-        return None
-    finally:
-        con.close()
-
-
-def _import_tasks_db(workspace: Path, con: sqlite3.Connection) -> None:
-    path = workspace / TASKS_REL
-    got = _legacy_db_rows(path, "tasks")
-    if got is None:
-        return
-    rows, _cols = got
-    for row in rows:
-        tid = row.get("id")
-        if not tid:
-            continue
-        values = []
-        for col in TASKS_COLUMNS:
-            val = row.get(col, TASK_DEFAULTS.get(col))
-            if col == "title" and val is None:
-                val = ""
-            if col in ("category", "status", "source") and val is None:
-                val = TASK_DEFAULTS[col]
-            if col in ("created_ts", "updated_ts") and val is None:
-                val = ""
-            values.append(val)
-        con.execute(
-            f"INSERT OR REPLACE INTO tasks({','.join(TASKS_COLUMNS)}) "
-            f"VALUES({','.join('?' for _ in TASKS_COLUMNS)})",
-            values,
-        )
-    _mark_mirror(con, TASKS_REL, path)
-
-
-def _import_history_db(workspace: Path, con: sqlite3.Connection) -> None:
-    path = workspace / HISTORY_REL
-    if not path.is_file():
-        return
-    # 任一表读失败就整体跳过本次导入，避免半份历史污染新库。
-    loaded: dict[str, list[dict[str, Any]]] = {}
-    for src, _dst in HISTORY_TABLES.items():
-        got = _legacy_db_rows(path, src)
-        if got is None:
-            return
-        loaded[src], _ = got
-
-    for row in loaded["windows"]:
-        con.execute(
-            "INSERT OR REPLACE INTO history_windows(window_id, routine_id, label, start, end, "
-            "interval_min, one_off, valid_from, valid_until, first_seen, last_seen) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-            (
-                row.get("window_id"),
-                row.get("routine_id") or "default",
-                row.get("label") or row.get("window_id") or "",
-                row.get("start") or "",
-                row.get("end") or "",
-                int(row.get("interval_min") or 1),
-                int(row.get("one_off") or 0),
-                row.get("valid_from"),
-                row.get("valid_until"),
-                row.get("first_seen") or "",
-                row.get("last_seen") or "",
-            ),
-        )
-    for row in loaded["daily"]:
-        con.execute(
-            "INSERT OR REPLACE INTO history_daily(date, window_id, label, type, expect, fired, "
-            "acked_at, missed, state) VALUES(?,?,?,?,?,?,?,?,?)",
-            (
-                row.get("date"),
-                row.get("window_id"),
-                row.get("label") or row.get("window_id") or "",
-                row.get("type"),
-                int(row.get("expect") or 0),
-                int(row.get("fired") or 0),
-                row.get("acked_at"),
-                row.get("missed"),
-                row.get("state") or "pending",
-            ),
-        )
-    for row in loaded["checklist"]:
-        con.execute(
-            "INSERT OR REPLACE INTO history_checklist(date, window_id, item_id, item_label, "
-            "ordinal, checked_at) VALUES(?,?,?,?,?,?)",
-            (
-                row.get("date"),
-                row.get("window_id"),
-                row.get("item_id"),
-                row.get("item_label") or "",
-                int(row.get("ordinal") or 0),
-                row.get("checked_at"),
-            ),
-        )
-    for row in loaded["events"]:
-        con.execute(
-            "INSERT OR REPLACE INTO history_events(id, ts, date, window_id, item_id, kind, "
-            "from_date, to_date, note, actor, source) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-            (
-                row.get("id"),
-                row.get("ts") or "",
-                row.get("date"),
-                row.get("window_id") or "",
-                row.get("item_id"),
-                row.get("kind") or "",
-                row.get("from_date"),
-                row.get("to_date"),
-                row.get("note"),
-                row.get("actor") if row.get("actor") is not None else "system",
-                row.get("source") if row.get("source") is not None else "cli",
-            ),
-        )
-    _mark_mirror(con, HISTORY_REL, path)
-
-
-def _import_metrics_db(workspace: Path, con: sqlite3.Connection) -> None:
-    path = workspace / METRICS_REL
-    if not path.is_file():
-        return
-    got_daily = _legacy_db_rows(path, "daily")
-    got_sched = _legacy_db_rows(path, "schedule")
-    if got_daily is None or got_sched is None:
-        return
-    for row in got_daily[0]:
-        con.execute(
-            "INSERT OR REPLACE INTO metrics_daily(date, window, label, expect, fired, acked_at, missed) "
-            "VALUES(?,?,?,?,?,?,?)",
-            (
-                row.get("date"),
-                row.get("window"),
-                row.get("label"),
-                int(row.get("expect") or 0),
-                int(row.get("fired") or 0),
-                row.get("acked_at"),
-                row.get("missed"),
-            ),
-        )
-    for row in got_sched[0]:
-        con.execute(
-            "INSERT OR REPLACE INTO metrics_schedule(date, window, label, start, end, expect, "
-            "one_off, valid_from, valid_until) VALUES(?,?,?,?,?,?,?,?,?)",
-            (
-                row.get("date"),
-                row.get("window"),
-                row.get("label"),
-                row.get("start"),
-                row.get("end"),
-                int(row.get("expect") or 0),
-                int(row.get("one_off") or 0),
-                row.get("valid_from"),
-                row.get("valid_until"),
-            ),
-        )
-    _mark_mirror(con, METRICS_REL, path)
-
-
-def _set_meta(con: sqlite3.Connection, key: str, value: str) -> None:
-    con.execute(
-        "INSERT INTO meta(key, value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        (key, value),
-    )
-
-
-def _get_meta(con: sqlite3.Connection, key: str) -> str | None:
-    try:
-        row = con.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
-    except sqlite3.Error:
-        return None
-    return str(row[0]) if row else None
-
-
-# --------------------------------------------------------------------------- #
-# 运行账本：alarms.json / alarms.next.json
-# --------------------------------------------------------------------------- #
-
-
-def _alarm_rel(slot: str) -> Path:
-    if slot == "current":
-        return ALARMS_REL
-    if slot == "next":
-        return NEXT_ALARMS_REL
-    raise ValueError(f"未知 alarm slot: {slot}")
-
-
-def _alarm_file(workspace: Path, slot: str) -> Path:
-    return workspace / _alarm_rel(slot)
-
-
-def _select_alarm_row(con: sqlite3.Connection, slot: str) -> sqlite3.Row | None:
-    row = con.execute("SELECT rev, plan_date, payload FROM alarm_slots WHERE slot=?", (slot,)).fetchone()
-    return cast("sqlite3.Row | None", row)
-
-
-def alarm_state_exists(workspace: Path, slot: str = "current") -> bool:
-    """账本是否存在。旧镜像就是可见的存在性契约（删掉 alarms.json = 没账本）。"""
-    return _alarm_file(workspace, slot).exists()
-
-
-def read_alarm_state(workspace: Path, slot: str = "current") -> Any:
-    """读账本。DB 为真相；旧镜像决定存在性，被外部改过时按旧文件读（不回写）。"""
-    path = _alarm_file(workspace, slot)
-    rel = _alarm_rel(slot)
-    con = connect(workspace)
-    try:
-        if con is None:
-            return _read_json_file(path) if path.exists() else None
-        if not path.exists():
-            # 兼容旧语义：删掉 legacy 账本即视为没有账本（旧测试会 unlink STATE）。
-            return None
-        if _mirror_changed(con, rel, path):
-            return _read_json_file(path)
-        row = _select_alarm_row(con, slot)
-        if row is not None:
-            return json.loads(str(row["payload"]))
-        return _read_json_file(path)
-    finally:
-        if con is not None:
-            con.close()
-
-
-def write_alarm_state(
-    workspace: Path,
-    slot: str,
-    data: dict[str, Any],
-    *,
-    expected_rev: int | None = None,
-    expected_digest: str | None = None,
-) -> str:
-    """写账本到 rtc.db 并同步旧镜像。CAS 口径与 ``core.atomic_write`` 保持一致。"""
-    path = _alarm_file(workspace, slot)
-    rel = _alarm_rel(slot)
-    payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-    payload_bytes = payload.encode("utf-8")
-    new_digest = hashlib.sha256(payload_bytes).hexdigest()
-
-    con = prepare_write(workspace)
-    try:
-        con.execute("BEGIN IMMEDIATE")
-        if expected_digest is not None:
-            current_digest = hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
-            if current_digest != expected_digest:
-                raise ConflictError(f"{path.name} 在读取之后被改动过")
-        if expected_rev is not None and path.exists():
-            # 与旧 atomic_write 同口径：CAS 读磁盘镜像；畸形对手（[] / 坏 JSON）
-            # 交给调用方按 partial 失败处理，绝不覆盖。
-            current = _read_json_file(path)
-            if not isinstance(current, dict):
-                raise ValueError(f"{path} 顶层不是对象，无法校验 rev")
-            actual = int(current.get("rev", 0))
-            if actual != expected_rev:
-                raise ConflictError(f"rev 已变：期望 {expected_rev}，实际 {actual}")
-
-        tmp = _tmp_path(path, prefix=f".{path.stem}.")
-        try:
-            with tmp.open("wb") as fh:
-                fh.write(payload_bytes)
-                fh.flush()
-                os.fsync(fh.fileno())
-            con.execute(
-                "INSERT INTO alarm_slots(slot, rev, plan_date, payload) VALUES(?,?,?,?) "
-                "ON CONFLICT(slot) DO UPDATE SET rev=excluded.rev, plan_date=excluded.plan_date, "
-                "payload=excluded.payload",
-                (
-                    slot,
-                    int(data["rev"]) if isinstance(data.get("rev"), (int, float)) else None,
-                    str(data.get("planDate")) if data.get("planDate") is not None else None,
-                    json.dumps(data, ensure_ascii=False),
-                ),
-            )
-            os.replace(tmp, path)
-            _mark_mirror(con, rel, path)
-            con.execute("COMMIT")
-        except BaseException:
-            if tmp.exists():
-                tmp.unlink()
-            raise
-    except BaseException:
-        with _suppress_rollback(con):
-            con.execute("ROLLBACK")
-        raise
-    finally:
-        con.close()
-    return new_digest
-
-
-def delete_alarm_state(workspace: Path, slot: str = "next") -> None:
-    path = _alarm_file(workspace, slot)
-    rel = _alarm_rel(slot)
-    con = connect(workspace, write=True)
-    if con is None:
-        return
-    try:
-        if db_exists(workspace):
-            con.execute("BEGIN IMMEDIATE")
-            con.execute("DELETE FROM alarm_slots WHERE slot=?", (slot,))
-            _drop_mirror_mark(con, rel)
-            con.execute("COMMIT")
-    except BaseException:
-        with _suppress_rollback(con):
-            con.execute("ROLLBACK")
-        raise
-    finally:
-        con.close()
-    with contextlib.suppress(OSError):
-        path.unlink(missing_ok=True)
-
-
-# --------------------------------------------------------------------------- #
-# 意图 intents.json
-# --------------------------------------------------------------------------- #
-
-
-def read_intents(workspace: Path) -> dict[str, Any]:
-    """读意图信封；坏文件 / 坏条目按空处理，绝不抛栈。"""
-    path = workspace / INTENTS_REL
-    con = connect(workspace)
-    try:
-        if con is None:
-            if not path.is_file():
-                return {"intents": []}
-            return _read_intents_legacy(path)
-        if path.is_file() and _mirror_changed(con, INTENTS_REL, path):
-            return _read_intents_legacy(path)
-        rows = con.execute("SELECT payload FROM intents ORDER BY seq").fetchall()
-        top_date = _get_meta(con, "intents_date")
-        out: dict[str, Any] = {"intents": [json.loads(str(r["payload"])) for r in rows]}
-        if top_date is not None:
-            out["date"] = top_date
-        return out
-    finally:
-        if con is not None:
-            con.close()
-
-
-def _read_intents_legacy(path: Path) -> dict[str, Any]:
-    try:
-        data = _read_json_file(path)
-    except (OSError, ValueError, TypeError, UnicodeDecodeError):
-        return {"intents": []}
-    entries = _parse_intents_entries(data)
-    out: dict[str, Any] = {"intents": entries}
-    if isinstance(data, dict) and isinstance(data.get("date"), str):
-        out["date"] = data["date"]
-    return out
-
-
 def write_intents(workspace: Path, envelope: dict[str, Any]) -> None:
-    path = workspace / INTENTS_REL
     entries = _parse_intents_entries(envelope)
     con = prepare_write(workspace)
     try:
@@ -1045,20 +544,7 @@ def write_intents(workspace: Path, envelope: dict[str, Any]) -> None:
         _replace_intents(con, entries)
         if isinstance(envelope.get("date"), str):
             _set_meta(con, "intents_date", envelope["date"])
-        payload = json.dumps(envelope, ensure_ascii=False, indent=2) + "\n"
-        tmp = _tmp_path(path, prefix=".intents.")
-        try:
-            with tmp.open("wb") as fh:
-                fh.write(payload.encode("utf-8"))
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, path)
-            _mark_mirror(con, INTENTS_REL, path)
-            con.execute("COMMIT")
-        except BaseException:
-            if tmp.exists():
-                tmp.unlink()
-            raise
+        con.execute("COMMIT")
     except BaseException:
         with _suppress_rollback(con):
             con.execute("ROLLBACK")
@@ -1068,7 +554,7 @@ def write_intents(workspace: Path, envelope: dict[str, Any]) -> None:
 
 
 # --------------------------------------------------------------------------- #
-# 每日快照 schedule/*.json
+# 每日快照 schedule_snapshots
 # --------------------------------------------------------------------------- #
 
 
@@ -1087,33 +573,22 @@ def _valid_day(day_iso: str) -> str:
     return text
 
 
-def _snapshot_file(workspace: Path, day_iso: str) -> Path:
-    return workspace / SCHEDULE_REL / f"{_valid_day(day_iso)}.json"
-
-
 def schedule_dates(workspace: Path, month: str | None = None) -> list[str]:
-    """快照日期集合：DB 行 ∪ 旧镜像文件名；只读，不建库。"""
-    out: set[str] = set()
-    d = workspace / SCHEDULE_REL
-    if d.is_dir():
-        for p in d.glob("*.json"):
-            if p.is_file():
-                out.add(p.stem)
+    """快照日期集合：只读，不建库。"""
     con = connect(workspace)
-    if con is not None:
-        try:
-            if month:
-                rows = con.execute(
-                    "SELECT date FROM schedule_snapshots WHERE substr(date,1,7)=?", (month,)
-                ).fetchall()
-            else:
-                rows = con.execute("SELECT date FROM schedule_snapshots").fetchall()
-            out.update(str(r[0]) for r in rows)
-        except sqlite3.Error:
-            pass
-        finally:
+    try:
+        if con is None:
+            return []
+        if month:
+            rows = con.execute(
+                "SELECT date FROM schedule_snapshots WHERE substr(date,1,7)=?", (month,)
+            ).fetchall()
+        else:
+            rows = con.execute("SELECT date FROM schedule_snapshots").fetchall()
+        return sorted(str(r[0]) for r in rows)
+    finally:
+        if con is not None:
             con.close()
-    return sorted(x for x in out if not month or x.startswith(month + "-"))
 
 
 def schedule_snapshot_exists(workspace: Path, day_iso: str) -> bool:
@@ -1122,48 +597,33 @@ def schedule_snapshot_exists(workspace: Path, day_iso: str) -> bool:
         day = _valid_day(day_iso)
     except (ValueError, TypeError):
         return False
-    path = _snapshot_file(workspace, day)
     con = connect(workspace)
     try:
         if con is None:
-            return path.exists()
-        row = con.execute("SELECT 1 FROM schedule_snapshots WHERE date=?", (day,)).fetchone()
-        return row is not None or path.exists()
+            return False
+        return con.execute("SELECT 1 FROM schedule_snapshots WHERE date=?", (day,)).fetchone() is not None
     finally:
         if con is not None:
             con.close()
 
 
 def read_schedule_snapshot(workspace: Path, day_iso: str) -> dict[str, Any] | None:
-    """读单日快照；文件损坏时抛出 ValueError（调用方按既有口径处理）。"""
+    """读单日快照；payload 损坏时抛出 ValueError（调用方按既有口径处理）。"""
     day = _valid_day(day_iso)
-    path = _snapshot_file(workspace, day)
-    rel = SCHEDULE_REL / path.name
     con = connect(workspace)
     try:
         if con is None:
-            if not path.exists():
-                return None
-            return cast("dict[str, Any] | None", _read_json_file(path))
+            return None
         row = con.execute("SELECT payload FROM schedule_snapshots WHERE date=?", (day,)).fetchone()
-        if path.exists() and _mirror_changed(con, rel, path):
-            return cast("dict[str, Any] | None", _read_json_file(path))
-        if row is not None:
-            return cast("dict[str, Any]", json.loads(str(row[0])))
-        if path.exists():
-            return cast("dict[str, Any] | None", _read_json_file(path))
-        return None
+        return cast("dict[str, Any] | None", json.loads(str(row[0]))) if row is not None else None
     finally:
         if con is not None:
             con.close()
 
 
-def write_schedule_snapshot(workspace: Path, snap: dict[str, Any]) -> Path:
-    """写快照到 rtc.db + 旧镜像，返回旧镜像路径（供调用方兼容）。"""
+def write_schedule_snapshot(workspace: Path, snap: dict[str, Any]) -> None:
+    """写快照到 ``schedule_snapshots`` 表。永久保留。"""
     day = _valid_day(str(snap.get("date") or ""))
-    path = _snapshot_file(workspace, day)
-    rel = SCHEDULE_REL / path.name
-    path.parent.mkdir(parents=True, exist_ok=True)
     con = prepare_write(workspace)
     try:
         con.execute("BEGIN IMMEDIATE")
@@ -1172,31 +632,17 @@ def write_schedule_snapshot(workspace: Path, snap: dict[str, Any]) -> Path:
             "ON CONFLICT(date) DO UPDATE SET payload=excluded.payload",
             (day, _json_text(snap)),
         )
-        payload = json.dumps(snap, ensure_ascii=False, indent=2) + "\n"
-        tmp = _tmp_path(path, prefix=".schedule.")
-        try:
-            with tmp.open("wb") as fh:
-                fh.write(payload.encode("utf-8"))
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, path)
-            _mark_mirror(con, rel, path)
-            con.execute("COMMIT")
-        except BaseException:
-            if tmp.exists():
-                tmp.unlink()
-            raise
+        con.execute("COMMIT")
     except BaseException:
         with _suppress_rollback(con):
             con.execute("ROLLBACK")
         raise
     finally:
         con.close()
-    return path
 
 
 # --------------------------------------------------------------------------- #
-# 投递回执 delivery.log
+# 投递回执 delivery_receipts
 # --------------------------------------------------------------------------- #
 
 
@@ -1214,78 +660,46 @@ def _insert_delivery_row(con: sqlite3.Connection, row: dict[str, Any]) -> None:
     )
 
 
-def _parse_delivery_legacy(path: Path) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    for line in logcontract.split_lines(path.read_text(encoding="utf-8")):
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            row = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(row, dict) and "result" in row:
-            rows.append(row)
-    return rows
-
-
 def delivery_exists(workspace: Path) -> bool:
-    path = workspace / DELIVERY_REL
     con = connect(workspace)
     try:
         if con is None:
-            return path.exists()
-        row = con.execute("SELECT 1 FROM delivery_receipts LIMIT 1").fetchone()
-        return row is not None or path.exists()
+            return False
+        return con.execute("SELECT 1 FROM delivery_receipts LIMIT 1").fetchone() is not None
     finally:
         if con is not None:
             con.close()
 
 
 def read_delivery(workspace: Path) -> list[dict[str, Any]]:
-    """读回执；坏行跳过，但坏编码 / IO 错误向上抛（与旧口径一致）。"""
-    path = workspace / DELIVERY_REL
+    """读回执；DB 不存在返回空列表。"""
     con = connect(workspace)
     try:
         if con is None:
-            return _parse_delivery_legacy(path) if path.exists() else []
-        if path.exists() and _mirror_changed(con, DELIVERY_REL, path):
-            return _parse_delivery_legacy(path)
+            return []
         rows = con.execute("SELECT payload FROM delivery_receipts ORDER BY id").fetchall()
-        return [json.loads(str(r[0])) for r in rows]
+        out: list[dict[str, Any]] = []
+        for lineno, r in enumerate(rows, start=1):
+            try:
+                parsed = json.loads(str(r[0]))
+            except ValueError as exc:
+                print(f"rtc.db: 投递回执读取失败（第 {lineno} 行：{exc}），已跳过", file=sys.stderr)
+                continue
+            if isinstance(parsed, dict):
+                out.append(parsed)
+        return out
     finally:
         if con is not None:
             con.close()
 
 
 def append_delivery(workspace: Path, row: dict[str, Any], lock_path: Path | None = None) -> None:
-    """追加一条回执（DB + 旧日志镜像）。调用方负责持文件锁。"""
+    """追加一条回执到 ``delivery_receipts``。调用方负责持文件锁。"""
     del lock_path  # 锁由核心层持有，保持统一锁协议
-    path = workspace / DELIVERY_REL
     con = prepare_write(workspace)
     try:
         con.execute("BEGIN IMMEDIATE")
-        override = path.exists() and _mirror_changed(con, DELIVERY_REL, path)
-        if override:
-            rows = _parse_delivery_legacy(path)
-            con.execute("DELETE FROM delivery_receipts")
-            for r in rows:
-                _insert_delivery_row(con, r)
         _insert_delivery_row(con, row)
-        line = (json.dumps(row, ensure_ascii=False, default=str) + "\n").encode("utf-8")
-        if path.exists():
-            with path.open("ab") as fh:
-                fh.write(line)
-                fh.flush()
-                os.fsync(fh.fileno())
-        else:
-            all_rows = con.execute("SELECT payload FROM delivery_receipts ORDER BY id").fetchall()
-            data = b"".join(
-                (json.dumps(json.loads(str(r[0])), ensure_ascii=False, default=str) + "\n").encode("utf-8")
-                for r in all_rows
-            )
-            _atomic_write_bytes(path, data)
-        _mark_mirror(con, DELIVERY_REL, path)
         con.execute("COMMIT")
     except BaseException:
         with _suppress_rollback(con):
@@ -1296,7 +710,7 @@ def append_delivery(workspace: Path, row: dict[str, Any], lock_path: Path | None
 
 
 # --------------------------------------------------------------------------- #
-# 审计流 audit.jsonl
+# 审计流 audit_events
 # --------------------------------------------------------------------------- #
 
 
@@ -1315,51 +729,13 @@ def _insert_audit_row(con: sqlite3.Connection, payload: dict[str, Any]) -> None:
     )
 
 
-def _insert_audit_row_once(con: sqlite3.Connection, payload: dict[str, Any]) -> None:
-    """首次建库时 prepare_write 可能已从 JSONL 收编过同一行，按 payload 幂等去重。"""
-    raw = _json_text(payload)
-    if con.execute("SELECT 1 FROM audit_events WHERE payload=?", (raw,)).fetchone() is None:
-        _insert_audit_row(con, payload)
-
-
-def _parse_audit_legacy(path: Path) -> list[dict[str, Any]]:
-    out: list[dict[str, Any]] = []
-    for lineno, raw in enumerate(logcontract.split_lines(path.read_text(encoding="utf-8")), start=1):
-        if not raw.strip():
-            continue
-        try:
-            obj = json.loads(raw)
-        except json.JSONDecodeError as e:
-            raise ValueError(f"audit.jsonl 第 {lineno} 行不是合法 JSON：{e}") from None
-        out.append(obj)
-    return out
-
-
-def _read_audit_legacy_with_archives(workspace: Path) -> list[dict[str, Any]]:
-    out: list[dict[str, Any]] = []
-    for path in _audit_source_paths(workspace):
-        if not path.exists():
-            continue
-        try:
-            out.extend(_parse_audit_legacy(path))
-        except (OSError, UnicodeDecodeError, EOFError) as e:
-            print(f"rtc.db: 审计分片 {path.name} 读取失败（{type(e).__name__}: {e}）", file=sys.stderr)
-            continue
-        except ValueError:
-            raise
-    return out
-
-
 def read_audit(  # noqa - unified state DB API (CLI/future callers)
     workspace: Path,
 ) -> list[dict[str, Any]]:
-    path = workspace / AUDIT_REL
     con = connect(workspace)
     try:
         if con is None:
-            return _read_audit_legacy_with_archives(workspace)
-        if path.exists() and _mirror_changed(con, AUDIT_REL, path):
-            return _read_audit_legacy_with_archives(workspace)
+            return []
         rows = con.execute("SELECT payload FROM audit_events ORDER BY id").fetchall()
         return [json.loads(str(r[0])) for r in rows]
     finally:
@@ -1368,35 +744,11 @@ def read_audit(  # noqa - unified state DB API (CLI/future callers)
 
 
 def append_audit_event(workspace: Path, payload: dict[str, Any]) -> None:
-    """在 rtc_audit 持有 JSONL 写锁时把同一条事件同步进 rtc.db（不再写 JSONL 镜像）。
-
-    轮转分片与旧库补齐后，``audit_events`` 保留跨轮转的完整事件溯源；
-    ``payload`` 由调用方先追加到 ``audit.jsonl``（故全量收编时不会重复插入）。
-    """
-    path = workspace / AUDIT_REL
+    """在 ``rtc_audit`` 持有写锁时把一条事件写入 ``audit_events``。"""
     con = prepare_write(workspace)
     try:
         con.execute("BEGIN IMMEDIATE")
-        if _mirror_sig(con, AUDIT_REL) is None:
-            _import_audit_sources(workspace, con)
-        elif _get_meta(con, "audit_shards_migrated") != "1":
-            # 老库已有当前文件的行，只需补收编历史轮转分片。
-            for shard in _audit_shard_paths(workspace):
-                try:
-                    rows, _ = _import_jsonl_records(shard)
-                except (OSError, UnicodeDecodeError, EOFError) as e:
-                    print(
-                        f"rtc.db: 审计分片 {shard.name} 读取失败（{type(e).__name__}: {e}）",
-                        file=sys.stderr,
-                    )
-                    continue
-                for row in rows:
-                    _insert_audit_row(con, row)
-            _set_meta(con, "audit_shards_migrated", "1")
-            _insert_audit_row_once(con, payload)
-        else:
-            _insert_audit_row_once(con, payload)
-        _mark_mirror(con, AUDIT_REL, path)
+        _insert_audit_row(con, payload)
         con.execute("COMMIT")
     except BaseException:
         with _suppress_rollback(con):
@@ -1409,47 +761,13 @@ def append_audit_event(workspace: Path, payload: dict[str, Any]) -> None:
 def append_audit(  # noqa - unified state DB API (CLI/future callers)
     workspace: Path, payload: dict[str, Any], lock_path: Path | None = None
 ) -> None:
-    """追加一条审计记录（DB + 旧 JSONL 镜像）。调用方持有 ``lock_path`` 互斥锁。"""
+    """追加一条审计记录。调用方持有 ``lock_path`` 互斥锁。"""
     del lock_path
-    path = workspace / AUDIT_REL
-    con = prepare_write(workspace)
-    try:
-        con.execute("BEGIN IMMEDIATE")
-        if path.exists() and _mirror_changed(con, AUDIT_REL, path):
-            # 外部手改 / 补写：把能解析的旧行收编，坏行留在镜像里（读取仍会报错）。
-            try:
-                old_rows = _parse_audit_legacy(path)
-            except (ValueError, OSError, UnicodeDecodeError):
-                old_rows = []
-            con.execute("DELETE FROM audit_events")
-            for r in old_rows:
-                _insert_audit_row(con, r)
-        _insert_audit_row(con, payload)
-        line = (json.dumps(payload, ensure_ascii=False, default=str) + "\n").encode("utf-8")
-        if path.exists():
-            with path.open("ab") as fh:
-                fh.write(line)
-                fh.flush()
-                os.fsync(fh.fileno())
-        else:
-            all_rows = con.execute("SELECT payload FROM audit_events ORDER BY id").fetchall()
-            data = b"".join(
-                (json.dumps(json.loads(str(r[0])), ensure_ascii=False, default=str) + "\n").encode("utf-8")
-                for r in all_rows
-            )
-            _atomic_write_bytes(path, data)
-        _mark_mirror(con, AUDIT_REL, path)
-        con.execute("COMMIT")
-    except BaseException:
-        with _suppress_rollback(con):
-            con.execute("ROLLBACK")
-        raise
-    finally:
-        con.close()
+    append_audit_event(workspace, payload)
 
 
 # --------------------------------------------------------------------------- #
-# 时基留痕 time-read.jsonl
+# 时基留痕 time_read_events
 # --------------------------------------------------------------------------- #
 
 
@@ -1468,42 +786,23 @@ def _insert_time_read_row(con: sqlite3.Connection, payload: dict[str, Any]) -> N
     )
 
 
-def _insert_time_read_row_once(con: sqlite3.Connection, payload: dict[str, Any]) -> None:
-    raw = _json_text(payload)
-    if con.execute("SELECT 1 FROM time_read_events WHERE payload=?", (raw,)).fetchone() is None:
-        _insert_time_read_row(con, payload)
-
-
-def _parse_timeread_legacy(path: Path) -> list[dict[str, Any]]:
-    out: list[dict[str, Any]] = []
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError:
-        return []
-    for raw in logcontract.split_lines(text):
-        if not raw.strip():
-            continue
-        try:
-            row = json.loads(raw)
-        except ValueError:
-            continue
-        if isinstance(row, dict):
-            out.append(row)
-    return out
-
-
 def read_time_read(  # noqa - unified state DB API (CLI/future callers)
     workspace: Path,
 ) -> list[dict[str, Any]]:
-    path = workspace / TIME_READ_REL
     con = connect(workspace)
     try:
         if con is None:
-            return _parse_timeread_legacy(path) if path.exists() else []
-        if path.exists() and _mirror_changed(con, TIME_READ_REL, path):
-            return _parse_timeread_legacy(path)
+            return []
         rows = con.execute("SELECT payload FROM time_read_events ORDER BY id").fetchall()
-        return [json.loads(str(r[0])) for r in rows]
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            try:
+                parsed = json.loads(str(row[0]))
+            except ValueError:
+                continue
+            if isinstance(parsed, dict):
+                out.append(parsed)
+        return out
     finally:
         if con is not None:
             con.close()
@@ -1513,50 +812,15 @@ def append_time_read(  # noqa - unified state DB API (CLI/future callers)
     workspace: Path, payload: dict[str, Any], lock_path: Path | None = None
 ) -> None:
     del lock_path
-    path = workspace / TIME_READ_REL
-    con = prepare_write(workspace)
-    try:
-        con.execute("BEGIN IMMEDIATE")
-        if path.exists() and _mirror_changed(con, TIME_READ_REL, path):
-            old_rows = _parse_timeread_legacy(path)
-            con.execute("DELETE FROM time_read_events")
-            for r in old_rows:
-                _insert_time_read_row(con, r)
-        _insert_time_read_row(con, payload)
-        line = (json.dumps(payload, ensure_ascii=False, default=str) + "\n").encode("utf-8")
-        if path.exists():
-            with path.open("ab") as fh:
-                fh.write(line)
-                fh.flush()
-                os.fsync(fh.fileno())
-        else:
-            all_rows = con.execute("SELECT payload FROM time_read_events ORDER BY id").fetchall()
-            data = b"".join(
-                (json.dumps(json.loads(str(r[0])), ensure_ascii=False, default=str) + "\n").encode("utf-8")
-                for r in all_rows
-            )
-            _atomic_write_bytes(path, data)
-        _mark_mirror(con, TIME_READ_REL, path)
-        con.execute("COMMIT")
-    except BaseException:
-        with _suppress_rollback(con):
-            con.execute("ROLLBACK")
-        raise
-    finally:
-        con.close()
+    append_time_read_event(workspace, payload)
 
 
 def append_time_read_event(workspace: Path, payload: dict[str, Any]) -> None:
-    """在 rtc_timeread 持有 JSONL 写锁时把同一条记录同步进 time_read_events。"""
-    path = workspace / TIME_READ_REL
+    """在 ``rtc_timeread`` 持有写锁时把一条记录写入 ``time_read_events``。"""
     con = prepare_write(workspace)
     try:
         con.execute("BEGIN IMMEDIATE")
-        if _mirror_sig(con, TIME_READ_REL) is None:
-            _import_timeread_file(workspace, con)
-        else:
-            _insert_time_read_row_once(con, payload)
-        _mark_mirror(con, TIME_READ_REL, path)
+        _insert_time_read_row(con, payload)
         con.execute("COMMIT")
     except BaseException:
         with _suppress_rollback(con):
@@ -1564,11 +828,6 @@ def append_time_read_event(workspace: Path, payload: dict[str, Any]) -> None:
         raise
     finally:
         con.close()
-
-
-# --------------------------------------------------------------------------- #
-# JSCalendar 对象账本 events 表
-# --------------------------------------------------------------------------- #
 
 
 def _replace_jsc_store(con: sqlite3.Connection, envelope: dict[str, Any]) -> None:
@@ -1632,8 +891,6 @@ def jsc_store_exists(workspace: Path) -> bool:
     try:
         if con is None:
             return path.exists()
-        if path.exists() and _mirror_changed(con, JSC_REL, path):
-            return True
         row = con.execute("SELECT 1 FROM events LIMIT 1").fetchone()
         return row is not None or _get_meta(con, "jsc_initialized") == "1"
     finally:
@@ -1661,8 +918,6 @@ def read_jsc_store(workspace: Path) -> dict[str, Any] | None:
         if con is None:
             if not path.is_file():
                 return None
-            return _jsc_from_file(path)
-        if path.is_file() and _mirror_changed(con, JSC_REL, path):
             return _jsc_from_file(path)
         if _get_meta(con, "jsc_initialized") != "1":
             row = con.execute("SELECT 1 FROM events LIMIT 1").fetchone()
@@ -1695,7 +950,6 @@ def write_jsc_store(workspace: Path, envelope: dict[str, Any]) -> None:
                 fh.flush()
                 os.fsync(fh.fileno())
             os.replace(tmp, path)
-            _mark_mirror(con, JSC_REL, path)
             con.execute("COMMIT")
         except BaseException:
             if tmp.exists():
@@ -1715,14 +969,11 @@ def write_jsc_store(workspace: Path, envelope: dict[str, Any]) -> None:
 
 
 def tasks_read_connection(workspace: Path) -> sqlite3.Connection:
-    """读任务的连接：DB 权威时读 rtc.db；旧库被外部改过 / DB 不存在时读 tasks.db。"""
+    """读任务的连接：读 rtc.db；DB 不存在时回退旧 tasks.db（L3b 删除）。"""
     legacy = workspace / TASKS_REL
     con = connect(workspace)
     if con is not None:
-        if legacy.is_file() and _mirror_changed(con, TASKS_REL, legacy):
-            con.close()
-        else:
-            return con
+        return con
     if not legacy.is_file():
         if con is not None:
             con.close()
@@ -1733,33 +984,8 @@ def tasks_read_connection(workspace: Path) -> sqlite3.Connection:
 
 
 def tasks_write_connection(workspace: Path) -> sqlite3.Connection:
-    """返回可写 rtc.db 连接；若旧 tasks.db 被外部改过，先收编其行。"""
-    legacy = workspace / TASKS_REL
-    con = prepare_write(workspace)
-    if legacy.is_file() and _mirror_changed(con, TASKS_REL, legacy):
-        got = _legacy_db_rows(legacy, "tasks")
-        if got is not None:
-            con.execute("BEGIN IMMEDIATE")
-            con.execute("DELETE FROM tasks")
-            for row in got[0]:
-                if not row.get("id"):
-                    continue
-                vals = []
-                for col in TASKS_COLUMNS:
-                    val = row.get(col, TASK_DEFAULTS.get(col))
-                    if col in ("category", "status", "source") and val is None:
-                        val = TASK_DEFAULTS[col]
-                    if col in ("created_ts", "updated_ts") and val is None:
-                        val = ""
-                    vals.append(val)
-                con.execute(
-                    f"INSERT OR REPLACE INTO tasks({','.join(TASKS_COLUMNS)}) "
-                    f"VALUES({','.join('?' for _ in TASKS_COLUMNS)})",
-                    vals,
-                )
-            _drop_mirror_mark(con, TASKS_REL)
-            con.execute("COMMIT")
-    return con
+    """返回可写 rtc.db 连接。"""
+    return prepare_write(workspace)
 
 
 def _sqlite_mirror_write(path: Path, builder: Any) -> None:
@@ -1777,7 +1003,6 @@ def _sqlite_mirror_write(path: Path, builder: Any) -> None:
 
 def _mirror_under_write_lock(
     workspace: Path,
-    rel: Path,
     path: Path,
     reader: Callable[[sqlite3.Connection], _T],
     builder: Callable[[_T, sqlite3.Connection], None],
@@ -1792,7 +1017,6 @@ def _mirror_under_write_lock(
         con.execute("BEGIN IMMEDIATE")
         data = reader(con)
         _sqlite_mirror_write(path, lambda mcon: builder(data, mcon))
-        _mark_mirror(con, rel, path)
         con.execute("COMMIT")
     except BaseException:
         with _suppress_rollback(con):
@@ -1826,7 +1050,7 @@ def mirror_tasks(workspace: Path) -> None:
                 [r.get(c) for c in TASKS_COLUMNS],
             )
 
-    _mirror_under_write_lock(workspace, TASKS_REL, path, reader, build)
+    _mirror_under_write_lock(workspace, path, reader, build)
 
 
 # --------------------------------------------------------------------------- #
@@ -1839,10 +1063,7 @@ def history_read_connection(workspace: Path) -> tuple[sqlite3.Connection | None,
     legacy = workspace / HISTORY_REL
     con = connect(workspace)
     if con is not None:
-        if legacy.is_file() and _mirror_changed(con, HISTORY_REL, legacy):
-            con.close()
-        else:
-            return con, True
+        return con, True
     if not legacy.is_file():
         return None, False
     lcon = sqlite3.connect(_ro_uri(legacy), uri=True, timeout=5.0)
@@ -1855,86 +1076,8 @@ def history_table(unified: bool, name: str) -> str:
 
 
 def history_write_connection(workspace: Path) -> sqlite3.Connection:
-    """统一库写连接；旧 history.db 被外部改过时先把四张表收编进来。"""
-    legacy = workspace / HISTORY_REL
-    con = prepare_write(workspace)
-    if legacy.is_file() and _mirror_changed(con, HISTORY_REL, legacy):
-        loaded: dict[str, list[dict[str, Any]]] = {}
-        ok = True
-        for src in HISTORY_TABLES:
-            got = _legacy_db_rows(legacy, src)
-            if got is None:
-                ok = False
-                break
-            loaded[src] = got[0]
-        if ok:
-            con.execute("BEGIN IMMEDIATE")
-            for dst in HISTORY_TABLES.values():
-                con.execute(f"DELETE FROM {dst}")
-            for row in loaded["windows"]:
-                con.execute(
-                    "INSERT OR REPLACE INTO history_windows VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                    (
-                        row.get("window_id"),
-                        row.get("routine_id") or "default",
-                        row.get("label") or row.get("window_id") or "",
-                        row.get("start") or "",
-                        row.get("end") or "",
-                        int(row.get("interval_min") or 1),
-                        int(row.get("one_off") or 0),
-                        row.get("valid_from"),
-                        row.get("valid_until"),
-                        row.get("first_seen") or "",
-                        row.get("last_seen") or "",
-                    ),
-                )
-            for row in loaded["daily"]:
-                con.execute(
-                    "INSERT OR REPLACE INTO history_daily VALUES(?,?,?,?,?,?,?,?,?)",
-                    (
-                        row.get("date"),
-                        row.get("window_id"),
-                        row.get("label") or row.get("window_id") or "",
-                        row.get("type"),
-                        int(row.get("expect") or 0),
-                        int(row.get("fired") or 0),
-                        row.get("acked_at"),
-                        row.get("missed"),
-                        row.get("state") or "pending",
-                    ),
-                )
-            for row in loaded["checklist"]:
-                con.execute(
-                    "INSERT OR REPLACE INTO history_checklist VALUES(?,?,?,?,?,?)",
-                    (
-                        row.get("date"),
-                        row.get("window_id"),
-                        row.get("item_id"),
-                        row.get("item_label") or "",
-                        int(row.get("ordinal") or 0),
-                        row.get("checked_at"),
-                    ),
-                )
-            for row in loaded["events"]:
-                con.execute(
-                    "INSERT OR REPLACE INTO history_events VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                    (
-                        row.get("id"),
-                        row.get("ts") or "",
-                        row.get("date"),
-                        row.get("window_id") or "",
-                        row.get("item_id"),
-                        row.get("kind") or "",
-                        row.get("from_date"),
-                        row.get("to_date"),
-                        row.get("note"),
-                        row.get("actor") if row.get("actor") is not None else "system",
-                        row.get("source") if row.get("source") is not None else "cli",
-                    ),
-                )
-            _drop_mirror_mark(con, HISTORY_REL)
-            con.execute("COMMIT")
-    return con
+    """统一库写连接。"""
+    return prepare_write(workspace)
 
 
 def mirror_history(workspace: Path) -> None:
@@ -2039,7 +1182,7 @@ def mirror_history(workspace: Path) -> None:
                 ],
             )
 
-    _mirror_under_write_lock(workspace, HISTORY_REL, path, reader, build)
+    _mirror_under_write_lock(workspace, path, reader, build)
 
 
 # --------------------------------------------------------------------------- #
@@ -2051,10 +1194,7 @@ def metrics_read_connection(workspace: Path) -> tuple[sqlite3.Connection | None,
     legacy = workspace / METRICS_REL
     con = connect(workspace)
     if con is not None:
-        if legacy.is_file() and _mirror_changed(con, METRICS_REL, legacy):
-            con.close()
-        else:
-            return con, True
+        return con, True
     if not legacy.is_file():
         return None, False
     lcon = sqlite3.connect(_ro_uri(legacy), uri=True, timeout=5.0)
@@ -2067,46 +1207,8 @@ def metrics_table(unified: bool, name: str) -> str:
 
 
 def metrics_write_connection(workspace: Path) -> sqlite3.Connection:
-    legacy = workspace / METRICS_REL
-    con = prepare_write(workspace)
-    if legacy.is_file() and _mirror_changed(con, METRICS_REL, legacy):
-        got_d = _legacy_db_rows(legacy, "daily")
-        got_s = _legacy_db_rows(legacy, "schedule")
-        if got_d is not None and got_s is not None:
-            con.execute("BEGIN IMMEDIATE")
-            con.execute("DELETE FROM metrics_daily")
-            con.execute("DELETE FROM metrics_schedule")
-            for row in got_d[0]:
-                con.execute(
-                    "INSERT OR REPLACE INTO metrics_daily VALUES(?,?,?,?,?,?,?)",
-                    [
-                        row.get("date"),
-                        row.get("window"),
-                        row.get("label"),
-                        int(row.get("expect") or 0),
-                        int(row.get("fired") or 0),
-                        row.get("acked_at"),
-                        row.get("missed"),
-                    ],
-                )
-            for row in got_s[0]:
-                con.execute(
-                    "INSERT OR REPLACE INTO metrics_schedule VALUES(?,?,?,?,?,?,?,?,?)",
-                    [
-                        row.get("date"),
-                        row.get("window"),
-                        row.get("label"),
-                        row.get("start"),
-                        row.get("end"),
-                        int(row.get("expect") or 0),
-                        int(row.get("one_off") or 0),
-                        row.get("valid_from"),
-                        row.get("valid_until"),
-                    ],
-                )
-            _drop_mirror_mark(con, METRICS_REL)
-            con.execute("COMMIT")
-    return con
+    """统一库写连接。"""
+    return prepare_write(workspace)
 
 
 def mirror_metrics(workspace: Path) -> None:
@@ -2163,4 +1265,4 @@ def mirror_metrics(workspace: Path) -> None:
                 ],
             )
 
-    _mirror_under_write_lock(workspace, METRICS_REL, path, reader, build)
+    _mirror_under_write_lock(workspace, path, reader, build)
