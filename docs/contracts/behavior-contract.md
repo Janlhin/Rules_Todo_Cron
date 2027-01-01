@@ -397,6 +397,7 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 - 每个写命令成功后落一条审计（`action` + `target` + `old` / `new` + `actor` + `source`），并写一条 history 事件；审计 / history 失败不阻断主流程，只在 stderr 打一行（沿用 #110 口径）。
 - 并发守卫：读账本时记内容摘要，写盘前在排他锁内复核摘要；被别人改过就抛 `Conflict`（退出 `2`），磁盘内容不被静默覆盖。`events.json` 写临时文件后原子替换，半写 / 坏写可由加载层兜底识别。
 - 审计动作名：`create` / `edit` / `complete` / `cancel` / `cancel-undo`；`source` 前缀 `event:`。
+- 契约校验降级必须可见（#446）：解释器缺 `jsonschema`（仅 dev 依赖）时跳过事件契约校验，但向 stderr 打一行 `contract validation skipped: jsonschema unavailable`，退出码不变；仓库自带的 `contract/event.schema.json` 不可读或不是合法 JSON 属部署损坏，按校验失败拒绝写入（退出 `3`），不跳过。
 
 ### 5d.3 撤销（undo）口径
 
