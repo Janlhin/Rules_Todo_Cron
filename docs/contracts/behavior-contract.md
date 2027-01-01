@@ -135,8 +135,8 @@ tick 之间，`now <= end` 精确比较**必然**失败，窗口永不投递并�
 
 ### 3.1 时区口径（#91）
 
-- 时刻表时区以 `timezone`（IANA 名）为准；缺省回退旧格式 `tzOffset` 固定偏移，再缺省回退 `+08:00`。回退链与 Windows 缺 tzdata 的限制见 `docs/timezone.md`。
-- 运行时只用标准库 `zoneinfo`；`tzdata` 只在 dev/test 与 CI 测试层，不进运行时依赖。
+- 时刻表时区以 `timezone`（IANA 名）为准；缺省回退旧格式 `tzOffset` 固定偏移，再缺省回退 `+08:00`。回退链与 Windows 缺 tzdata 的限制见 `docs/contracts/timezone.md`。
+- 运行时时区计算只用标准库 `zoneinfo`；时区数据 `tzdata` 在 Windows 上是运行时必需（安装器强制校验、运行时 `tzdata_version` 读其版本写入 `tzdbVersion`），Linux / macOS 可选（用系统 tzdb）。分层口径与版本登记见 `docs/contracts/timezone.md` §2（#461）。
 - `.ics` 导出必须带时区：UTC 瞬时用 `Z` 后缀，本地事件用 `TZID` + `VTIMEZONE`，**不允许浮动时间**。
 - `schedule --json` 仍是纯 JSON 到 stdout；退出码语义（0 / 3 / 4 等）不变。
 

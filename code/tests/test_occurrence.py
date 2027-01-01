@@ -2,7 +2,7 @@
 """L2 P3 下半段：recurring 事件 occurrence 接入 plan/due/ack 的 E2E 回归。
 
 每个用例在临时工作区里用真实 CLI 调 ``code/rtc.py``；事件账本 ``state/events.json``
-按 P1 契约手写。零外部依赖（tzdata 仅测试层补 Windows 时区库）。
+按 P1 契约手写。零外部依赖（Windows 上 tzdata 为运行时必需、其他平台可选，见 docs/contracts/timezone.md §2）。
 
 覆盖：每周事件跨 3 天各响一次、重复 tick 不重响、ack 只确认当次、COUNT 用尽
 静默、UNTIL 边界、跨年、DST 秋切、状态/类型过滤、坏 RRULE 降级、同键去重、

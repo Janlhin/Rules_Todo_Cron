@@ -14,7 +14,10 @@ dev = [
     "coverage==7.17.3",
     "vulture==2.16",
     "pylint==4.2.1",
-    # 仅测试层：Windows 上补 IANA 时区库；运行时不依赖它（见 docs/timezone.md §2）
+    # 时区数据（IANA tzdb 的 Python 打包，不是时区算法库）：Windows 上为运行时必需——
+    # 安装器 ensure_tzdata 强制校验，运行时 tzdata_version() 读其版本写入 tzdbVersion；
+    # 其他平台可选（有系统 tzdb，未装时报 system）。登记在 dev extras 只为按 H5 精确锁
+    # 版本并与 lock / MANIFEST 三处一致，不代表仅测试层（见 docs/contracts/timezone.md §2）
     "tzdata==2026.6",
 ]
 
