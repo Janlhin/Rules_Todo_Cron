@@ -31,6 +31,7 @@ from zoneinfo import ZoneInfo
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "code"))
 import rtc  # noqa: E402  (回滚竞态测试直接调 cmd_postpone)
+import rtc_db as state_db  # noqa: E402
 
 RTC = REPO / "code" / "rtc.py"
 SCHEMA = REPO / "contract" / "routine.schema.json"
@@ -39,6 +40,328 @@ ENV = dict(os.environ, PYTHONIOENCODING="utf-8", RTC_TEST="1")
 # 时钟层在 state/ 落的基础设施文件（NTP 缓存 / 健康台账），不算业务账本；
 # 只读命令的「不写盘」断言比对时要把它们剔除。
 _CLOCK_STATE_FILES = {"ntp-cache.json", "ntp-health.json"}
+
+
+# --------------------------------------------------------------------------- #
+# rtc.db 断言 / 夹具助手（L3a：六组旧镜像停写停读后统一查表）
+# --------------------------------------------------------------------------- #
+
+
+def db_path(ws: Path) -> Path:
+    return ws / "state" / "rtc.db"
+
+
+def db_connect(ws: Path) -> sqlite3.Connection:
+    return sqlite3.connect(db_path(ws))
+
+
+def db_rows(ws: Path, table: str, *, payload: bool = True) -> list:
+    if not db_path(ws).is_file():
+        return []
+    con = db_connect(ws)
+    con.row_factory = sqlite3.Row
+    try:
+        try:
+            cur = con.execute(f"SELECT * FROM {table} ORDER BY rowid")
+        except sqlite3.OperationalError:
+            return []
+        cols = [c[0] for c in cur.description]
+        rows = cur.fetchall()
+        if payload and "payload" in cols:
+            return [json.loads(str(r["payload"])) for r in rows]
+        return [dict(zip(cols, r, strict=False)) for r in rows]
+    finally:
+        con.close()
+
+
+def db_state(ws: Path, slot: str = "current") -> dict:
+    """读 alarm_slots 槽位的账本；无行返回空 dict。"""
+    if not db_path(ws).is_file():
+        return {}
+    con = db_connect(ws)
+    try:
+        try:
+            row = con.execute("SELECT payload FROM alarm_slots WHERE slot=?", (slot,)).fetchone()
+        except sqlite3.OperationalError:
+            return {}
+        return json.loads(str(row[0])) if row else {}
+    finally:
+        con.close()
+
+
+def db_write_state(ws: Path, data: dict, slot: str = "current") -> None:
+    """在测试夹具里直接写 alarm_slots 槽位（跳过 CLI）。"""
+    import rtc_db as state_db
+
+    state_db.prepare_write(ws).close()
+    con = db_connect(ws)
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        con.execute(
+            "INSERT INTO alarm_slots(slot, rev, plan_date, payload) VALUES(?,?,?,?) "
+            "ON CONFLICT(slot) DO UPDATE SET rev=excluded.rev, plan_date=excluded.plan_date, "
+            "payload=excluded.payload",
+            (
+                slot,
+                int(data["rev"]) if isinstance(data.get("rev"), (int, float)) else None,
+                str(data.get("planDate")) if data.get("planDate") is not None else None,
+                json.dumps(data, ensure_ascii=False),
+            ),
+        )
+        con.execute("COMMIT")
+    finally:
+        con.close()
+
+
+def db_delete_state(ws: Path, slot: str = "current") -> None:
+    if not db_path(ws).is_file():
+        return
+    con = db_connect(ws)
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        con.execute("DELETE FROM alarm_slots WHERE slot=?", (slot,))
+        con.execute("COMMIT")
+    finally:
+        con.close()
+
+
+def db_snapshot(ws: Path, day: str) -> dict | None:
+    if not db_path(ws).is_file():
+        return None
+    con = db_connect(ws)
+    try:
+        try:
+            row = con.execute("SELECT payload FROM schedule_snapshots WHERE date=?", (day,)).fetchone()
+        except sqlite3.OperationalError:
+            return None
+        return json.loads(str(row[0])) if row else None
+    finally:
+        con.close()
+
+
+def db_write_snapshot(ws: Path, snap: dict) -> None:
+    import rtc_db as state_db
+
+    state_db.prepare_write(ws).close()
+    con = db_connect(ws)
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        con.execute(
+            "INSERT INTO schedule_snapshots(date, payload) VALUES(?,?) "
+            "ON CONFLICT(date) DO UPDATE SET payload=excluded.payload",
+            (str(snap["date"]), json.dumps(snap, ensure_ascii=False)),
+        )
+        con.execute("COMMIT")
+    finally:
+        con.close()
+
+
+class DbSlotFile:
+    """测试夹具：把旧账本文件读写映射成 ``rtc.db`` 表读写（非镜像文件）。
+
+    仅用于把既有回归断言迁到唯一真相源，断言对象仍是真实的 DB 行内容；
+    支持写入非法 JSON 载荷以复现损坏账本的容错路径。
+    """
+
+    def __init__(self, ws: Path, kind: str, key: str = "") -> None:
+        self.ws = Path(ws)
+        self.kind = kind  # "alarm" | "snapshot" | "events" | "intents"
+        self.key = key
+
+    def _raw_payloads(self) -> list[str]:
+        import rtc_db as state_db
+
+        con = db_connect(self.ws)
+        try:
+            if self.kind == "alarm":
+                row = con.execute("SELECT payload FROM alarm_slots WHERE slot=?", (self.key,)).fetchone()
+                return [str(row[0])] if row else []
+            if self.kind == "snapshot":
+                row = con.execute(
+                    "SELECT payload FROM schedule_snapshots WHERE date=?", (self.key,)
+                ).fetchone()
+                return [str(row[0])] if row else []
+            if self.kind == "intents":
+                env = state_db.read_intents(self.ws)
+                if not env.get("intents") and "date" not in env:
+                    return []
+                return [json.dumps(env, ensure_ascii=False, indent=2)]
+            return [str(r[0]) for r in con.execute(f"SELECT payload FROM {self.key} ORDER BY id")]
+        except sqlite3.Error:
+            return []
+        finally:
+            con.close()
+
+    def read_text(self, encoding: str = "utf-8") -> str:
+        assert encoding == "utf-8"
+        if self.kind == "events":
+            return "".join(p if p.endswith("\n") else p + "\n" for p in self._raw_payloads())
+        return "".join(self._raw_payloads())
+
+    def is_relative_to(self, other: Path) -> bool:
+        return self.ws.is_relative_to(other)
+
+    def read_bytes(self) -> bytes:
+        return self.read_text().encode("utf-8")
+
+    def exists(self) -> bool:
+        return bool(self._raw_payloads())
+
+    def is_file(self) -> bool:
+        return self.exists()
+
+    def unlink(self, missing_ok: bool = False) -> None:
+        import rtc_db as state_db
+
+        state_db.prepare_write(self.ws).close()
+        con = db_connect(self.ws)
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            if self.kind == "alarm":
+                con.execute("DELETE FROM alarm_slots WHERE slot=?", (self.key,))
+            elif self.kind == "snapshot":
+                con.execute("DELETE FROM schedule_snapshots WHERE date=?", (self.key,))
+            else:
+                con.execute(f"DELETE FROM {self.key}")
+            con.execute("COMMIT")
+        finally:
+            con.close()
+
+    def write_text(self, text: str, encoding: str = "utf-8") -> None:
+        import rtc_db as state_db
+
+        assert encoding == "utf-8"
+        raw = text.rstrip("\n")
+        state_db.prepare_write(self.ws).close()
+        con = db_connect(self.ws)
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            if self.kind in ("alarm", "snapshot"):
+                try:
+                    data = json.loads(raw)
+                except ValueError:
+                    data = {}
+                if not isinstance(data, dict):
+                    data = {}
+                if self.kind == "alarm":
+                    con.execute(
+                        "INSERT INTO alarm_slots(slot, rev, plan_date, payload) VALUES(?,?,?,?) "
+                        "ON CONFLICT(slot) DO UPDATE SET rev=excluded.rev, "
+                        "plan_date=excluded.plan_date, payload=excluded.payload",
+                        (
+                            self.key,
+                            int(data["rev"]) if isinstance(data.get("rev"), (int, float)) else None,
+                            str(data.get("planDate")) if data.get("planDate") is not None else None,
+                            raw,
+                        ),
+                    )
+                else:
+                    day = str(data.get("date") or self.key)
+                    con.execute(
+                        "INSERT INTO schedule_snapshots(date, payload) VALUES(?,?) "
+                        "ON CONFLICT(date) DO UPDATE SET payload=excluded.payload",
+                        (day, raw),
+                    )
+            elif self.kind == "intents":
+                con.execute("COMMIT")
+                con.close()
+                state_db.write_intents(self.ws, json.loads(raw))
+                return
+            else:
+                con.execute(f"DELETE FROM {self.key}")
+                cols = {
+                    "audit_events": ("ts", "action", "target", "actor", "source", "reason"),
+                    "time_read_events": ("at", "source", "value", "stale_ms", "caller"),
+                    "delivery_receipts": ("at", "window", "target", "result", "error"),
+                }[self.key]
+                for line in text.splitlines():
+                    if not line.strip():
+                        continue
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        row = {}
+                    vals = [row.get(c) if isinstance(row, dict) else None for c in cols]
+                    col_sql = ",".join(cols)
+                    placeholders = ",".join("?" for _ in range(len(cols) + 1))
+                    con.execute(
+                        f"INSERT INTO {self.key}({col_sql}, payload) VALUES({placeholders})",
+                        [*vals, line],
+                    )
+            con.execute("COMMIT")
+        finally:
+            con.close()
+
+    def write_bytes(self, data: bytes) -> None:
+        if self.kind == "events":
+            import rtc_db as state_db
+
+            state_db.prepare_write(self.ws).close()
+            con = db_connect(self.ws)
+            try:
+                con.execute("BEGIN IMMEDIATE")
+                con.execute(f"DELETE FROM {self.key}")
+                con.execute(
+                    f"INSERT INTO {self.key}(payload) VALUES(?)",
+                    (data.decode("utf-8", errors="replace"),),
+                )
+                con.execute("COMMIT")
+            finally:
+                con.close()
+            return
+        self.write_text(data.decode("utf-8"))
+
+
+def db_ledger_file(ws: Path, slot: str = "current") -> DbSlotFile:
+    return DbSlotFile(ws, "alarm", slot)
+
+
+def db_snapshot_file(ws: Path, day: str) -> DbSlotFile:
+    return DbSlotFile(ws, "snapshot", day)
+
+
+def db_events_file(ws: Path, table: str) -> DbSlotFile:
+    return DbSlotFile(ws, "events", table)
+
+
+def db_intents_file(ws: Path) -> DbSlotFile:
+    return DbSlotFile(ws, "intents")
+
+
+def db_insert_events(ws: Path, table: str, rows: list[dict]) -> None:
+    """把原始事件 dict 直接插进审计 / 时基 / 投递表（供读取与校验测试种数据）。"""
+    import rtc_db as state_db
+
+    state_db.prepare_write(ws).close()
+    cols = {
+        "audit_events": ("ts", "action", "target", "actor", "source", "reason", "payload"),
+        "time_read_events": ("at", "source", "value", "stale_ms", "caller", "payload"),
+        "delivery_receipts": ("at", "window", "target", "result", "error", "payload"),
+    }[table]
+    con = db_connect(ws)
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        for row in rows:
+            payload = json.dumps(row, ensure_ascii=False)
+            values = []
+            for col in cols:
+                if col == "payload":
+                    values.append(payload)
+                elif table == "audit_events":
+                    values.append(row.get(col))
+                elif table == "time_read_events":
+                    val = row.get(col)
+                    values.append(int(val) if col == "stale_ms" and isinstance(val, (int, float)) else val)
+                else:
+                    values.append(row.get(col))
+            con.execute(
+                f"INSERT INTO {table}({','.join(cols)}) VALUES({','.join('?' for _ in cols)})",
+                values,
+            )
+        con.execute("COMMIT")
+    finally:
+        con.close()
+
 
 try:
     import jsonschema  # noqa: F401
@@ -94,8 +417,7 @@ class RtcCase(unittest.TestCase):
         return p.returncode, p.stdout, p.stderr
 
     def state(self) -> dict:
-        p = self.ws / "state" / "alarms.json"
-        return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+        return db_state(self.ws)
 
     def window(self, wid: str) -> dict:
         for w in self.state().get("windows", []):
@@ -464,8 +786,8 @@ class TestScheduleArchive(RtcCase):
         r["weeklyChores"] = [{"dayOfWeek": 6, "label": "洗衣服", "attachToRollcallHour": 14}]
         self.write_routine(r)
 
-    def snapshot(self, day: str) -> Path:
-        return self.ws / "state" / "schedule" / f"{day}.json"
+    def snapshot(self, day: str) -> DbSlotFile:
+        return db_snapshot_file(self.ws, day)
 
     def test_snapshot_written_into_workspace(self):
         self.cli("plan", now="2026-12-15T06:00:00+08:00")
@@ -652,7 +974,7 @@ class TestCountdown(RtcCase):
 
     def test_snapshot_records_due_date(self):
         self.cli("plan", now="2026-05-08T06:00:00+08:00")
-        snap = json.loads((self.ws / "state" / "schedule" / "2026-05-08.json").read_text(encoding="utf-8"))
+        snap = state_db.read_schedule_snapshot(self.ws, "2026-05-08")
         self.assertEqual(snap["windows"][0]["dueDate"], "2026-05-10")
 
 
@@ -1108,9 +1430,7 @@ class TestAckAutoPick(RtcCase):
         for w in state["windows"]:
             if w["id"] == wid:
                 w.update(patch)
-        (self.ws / "state" / "alarms.json").write_text(
-            json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        db_ledger_file(self.ws).write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
 
     def test_ringing_picks_most_recent_last_fired(self):
         self._two_windows()
@@ -1875,8 +2195,7 @@ class TestExecutionArchive(RtcCase):
         self.write_routine(r)
 
     def snapshot(self, day: str) -> dict:
-        p = self.ws / "state" / "schedule" / f"{day}.json"
-        return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+        return db_snapshot(self.ws, day) or {}
 
     def make_day(self):
         """跑出四种结局：推迟 / 取消 / 未完成 / 正常。"""
@@ -1950,7 +2269,7 @@ class TestExecutionArchive(RtcCase):
         snap = self.snapshot("2026-11-13")
         self.assertIn("results", snap)
         # state 的 history 只有 14 天，但快照一直在
-        self.assertTrue((self.ws / "state" / "schedule" / "2026-11-13.json").exists())
+        self.assertIsNotNone(db_snapshot(self.ws, "2026-11-13"))
 
     def test_metrics_label_and_reason_are_real(self):
         """metrics.daily 的 label 要是真实名字，missed 要是真实原因。"""
@@ -2031,6 +2350,7 @@ class TestPostponeRollbackPreservesConcurrentEdit(RtcCase):
 
         calls = {"n": 0}
         orig = rtc.atomic_write
+        orig_slot = rtc.write_alarm_slot
 
         def fake(path, data, expected_rev=None, expected_digest=None):
             calls["n"] += 1
@@ -2043,14 +2363,17 @@ class TestPostponeRollbackPreservesConcurrentEdit(RtcCase):
                         x["start"] = "15:00"
                 rtc.ROUTINE.write_text(json.dumps(rb, ensure_ascii=False, indent=2), encoding="utf-8")
                 return res
-            if path == rtc.STATE:
-                # 第 2 步：强制状态写入冲突 -> 触发回滚分支
-                raise rtc.Conflict("injected: state changed concurrently")
             # 第 3 步（回滚写时刻表）：交给真实代码，由 fix 决定成败
             return orig(path, data, expected_rev, expected_digest)
 
+        def conflicting(slot, data, **kwargs):
+            # 第 2 步：强制状态写入冲突 -> 触发回滚分支
+            raise rtc.Conflict("injected: state changed concurrently")
+
         rtc.atomic_write = fake
+        rtc.write_alarm_slot = conflicting
         self.addCleanup(lambda: setattr(rtc, "atomic_write", orig))
+        self.addCleanup(lambda: setattr(rtc, "write_alarm_slot", orig_slot))
 
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
@@ -2077,21 +2400,16 @@ class TestPostponeRollbackPreservesConcurrentEdit(RtcCase):
         摘要必然不匹配 -> 回滚被拒却被吞掉 -> 报『已回滚』而推迟残留。
         """
         self.cli("plan", now="2026-05-10T06:00:00+08:00")
-        state_before = json.loads(rtc.STATE.read_text(encoding="utf-8"))
+        state_before = json.loads(db_ledger_file(self.ws).read_text(encoding="utf-8"))
 
-        calls = {"n": 0}
-        orig = rtc.atomic_write
+        real_slot = rtc.write_alarm_slot
 
-        def fake(path, data, expected_rev=None, expected_digest=None):
-            calls["n"] += 1
-            if calls["n"] == 1:
-                return orig(path, data, expected_rev, expected_digest)
-            if path == rtc.STATE:
-                raise rtc.Conflict("injected: state changed concurrently")
-            return orig(path, data, expected_rev, expected_digest)
+        def fake(slot, data, *, expected_rev=None, expected_digest=None, on_published=None):
+            # 账本写入走 rtc.db 后，这里第一次 current 写入即注入冲突。
+            raise rtc.Conflict("injected: state changed concurrently")
 
-        rtc.atomic_write = fake
-        self.addCleanup(lambda: setattr(rtc, "atomic_write", orig))
+        rtc.write_alarm_slot = fake
+        self.addCleanup(lambda: setattr(rtc, "write_alarm_slot", real_slot))
 
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
@@ -2107,7 +2425,9 @@ class TestPostponeRollbackPreservesConcurrentEdit(RtcCase):
         wake = next(x for x in rb["alarmWindows"] if x["id"] == "wake")
         self.assertNotIn("skipDates", wake, "推迟必须被撤销，不能残留")
         self.assertEqual(
-            json.loads(rtc.STATE.read_text(encoding="utf-8")), state_before, "今日状态不应被改动"
+            json.loads(db_ledger_file(self.ws).read_text(encoding="utf-8")),
+            state_before,
+            "今日状态不应被改动",
         )
 
     def test_cas_rejects_edit_between_check_and_replace(self):
@@ -2149,7 +2469,7 @@ class TestPostponeRollbackPreservesConcurrentEdit(RtcCase):
 
 @unittest.skipUnless(os.name == "nt", "只有 Windows 的强制共享模式会让读写互相挡住")
 class TestLedgerSharingViolation(unittest.TestCase):
-    """别的进程正好开着 alarms.json 时，读写要等它放手，不能让整次 due 崩掉。
+    """别的进程正好开着 atomic_write 的目标文件时，读写要等它放手，不能让写入崩掉。
 
     Windows 上 Python 打开的文件不允许被替换：`os.replace` 报 WinError 5；替换进行
     的瞬间去读则报 EACCES。两者都只持续几毫秒。等的只是这一次文件操作，不重新判定，
@@ -2159,7 +2479,7 @@ class TestLedgerSharingViolation(unittest.TestCase):
     def setUp(self):
         d = tempfile.mkdtemp(prefix="rtc-share-")
         self.addCleanup(shutil.rmtree, d, True)
-        self.path = Path(d) / "alarms.json"
+        self.path = Path(d) / "ledger.json"
         self.path.write_text('{"rev": 1}', encoding="utf-8")
 
     def _release_later(self, release, delay=0.2):
@@ -2407,8 +2727,8 @@ class TestLockOwnership(unittest.TestCase):
         # 冲突重试只是环境兜底：正常情况下几乎不应触发，确保我们测的是锁本身
         self.assertLessEqual(conflicts["n"], n_threads * per, "冲突次数异常偏高，锁可能未正常串行化")
 
-    def test_dual_process_concurrent_write_same_alarms_json(self):
-        """T-012 实机验收：两个进程持同一基线并发写真实 state/alarms.json，一成一败且无静默丢写。"""
+    def test_dual_process_concurrent_write_same_alarm_slots(self):
+        """T-012 实机验收：两个进程持同一基线并发写 alarm_slots，一成一败且无静默丢写。"""
         import time
 
         d = tempfile.mkdtemp(prefix="rtc-lock-alarms-")
@@ -2427,9 +2747,8 @@ class TestLockOwnership(unittest.TestCase):
             env=ENV,
         )
         self.assertEqual(plan.returncode, 0, plan.stderr)
-        alarms = ws / "state" / "alarms.json"
-        sidecar = ws / "state" / "alarms.json.lock"
-        base_rev = int(json.loads(alarms.read_text(encoding="utf-8"))["rev"])
+        sidecar = ws / "state" / "rtc.db.lock"
+        base_rev = int(db_state(ws)["rev"])
 
         child = Path(d) / "writer.py"
         child.write_text(
@@ -2437,8 +2756,9 @@ class TestLockOwnership(unittest.TestCase):
             "from pathlib import Path\n"
             "sys.path.insert(0, sys.argv[1])\n"
             "import rtc_core as core\n"
-            "alarms, tag, ready, go = Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4]), Path(sys.argv[5])\n"
-            "base = json.loads(alarms.read_text(encoding='utf-8'))\n"
+            "ws_arg, tag, ready, go = Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4]), Path(sys.argv[5])\n"
+            "core.set_workspace(ws_arg)\n"
+            "base = core.load_state()\n"
             "rev = int(base['rev'])\n"
             "ready.write_text(str(os.getpid()), encoding='utf-8')\n"
             "while not go.exists():\n"
@@ -2446,7 +2766,7 @@ class TestLockOwnership(unittest.TestCase):
             "base['rev'] = rev + 1\n"
             "base['writerTag'] = tag\n"
             "try:\n"
-            "    core.atomic_write(alarms, base, expected_rev=rev)\n"
+            "    core.write_alarm_slot('current', base, expected_rev=rev)\n"
             "except core.Conflict as exc:\n"
             "    print(f'CONFLICT {tag}: {exc}', flush=True)\n"
             "    raise SystemExit(2)\n"
@@ -2457,7 +2777,7 @@ class TestLockOwnership(unittest.TestCase):
         go = Path(d) / "go"
         procs = [
             subprocess.Popen(
-                [sys.executable, str(child), str(RTC.parent), str(alarms), tag, str(r), str(go)],
+                [sys.executable, str(child), str(RTC.parent), str(ws), tag, str(r), str(go)],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -2485,7 +2805,7 @@ class TestLockOwnership(unittest.TestCase):
         outputs = [proc.communicate(timeout=30) for proc in procs]
         self.assertEqual(sorted(p.returncode for p in procs), [0, 2], f"未出现一成一败：{outputs}")
         self.assertTrue(any("CONFLICT" in out for out, _ in outputs), "失败方必须显式报冲突，不得静默丢写")
-        final = json.loads(alarms.read_text(encoding="utf-8"))
+        final = db_state(ws)
         self.assertEqual(final["rev"], base_rev + 1, "两次并发写只能落地一次 rev 递增")
         self.assertIn(final.get("writerTag"), ("A", "B"), "最终内容必须是某一方完整写入，不能是覆盖混合")
         self.assertTrue(sidecar.exists(), "持久 sidecar 不得在释放后删除")
@@ -2561,18 +2881,24 @@ class TestDueConflictSilent(RtcCase):
 
     def test_due_conflict_is_silent(self):
         self.cli("plan", now="2026-05-10T06:00:00+08:00")
-        orig = rtc.atomic_write
+        orig = rtc.write_alarm_slot
 
-        def fake(path, data, expected_rev=None, expected_digest=None):
+        def fake(slot, data, *, expected_rev=None, expected_digest=None, on_published=None):
             # 只在「本次 fire 写入」上注入冲突：有窗口处于 ringing/delivered 即视为 fire
-            if path == rtc.STATE and any(
+            if slot == "current" and any(
                 w.get("state") in ("ringing", "delivered") for w in data.get("windows", [])
             ):
                 raise rtc.Conflict("injected: due state conflict")
-            return orig(path, data, expected_rev, expected_digest)
+            return orig(
+                slot,
+                data,
+                expected_rev=expected_rev,
+                expected_digest=expected_digest,
+                on_published=on_published,
+            )
 
-        rtc.atomic_write = fake
-        self.addCleanup(lambda: setattr(rtc, "atomic_write", orig))
+        rtc.write_alarm_slot = fake
+        self.addCleanup(lambda: setattr(rtc, "write_alarm_slot", orig))
 
         out = io.StringIO()
         err = io.StringIO()
@@ -2583,24 +2909,24 @@ class TestDueConflictSilent(RtcCase):
         self.assertIn("写入冲突", err.getvalue(), "诊断必须留在 stderr")
 
         # 状态未被本次写入破坏：fireCount 仍为 0（下一次 due 会重试并成功）
-        st = json.loads(rtc.STATE.read_text(encoding="utf-8"))
+        st = json.loads(db_ledger_file(self.ws).read_text(encoding="utf-8"))
         wake = next(w for w in st["windows"] if w["id"] == "wake")
         self.assertEqual(wake["fireCount"], 0, "冲突那次不得记录 fire")
 
     def test_rollover_plan_conflict_is_silent(self):
         """跨日没有预排账本时 due 会现场 plan；这次写入撞锁同样按 due 口径静默退 0。"""
         self.cli("plan", now="2026-05-10T06:00:00+08:00")
-        (self.ws / "state" / "alarms.next.json").unlink()
-        before = rtc.STATE.read_bytes()
-        orig = rtc.atomic_write
+        db_ledger_file(self.ws, "next").unlink()
+        before = db_ledger_file(self.ws).read_bytes()
+        orig = rtc.write_alarm_slot
 
-        def fake(path, data, *args, **kwargs):
-            if path == rtc.STATE and data.get("planDate") == "2026-05-11":
+        def fake(slot, data, *args, **kwargs):
+            if slot == "current" and data.get("planDate") == "2026-05-11":
                 raise rtc.Conflict("injected: rollover conflict")
-            return orig(path, data, *args, **kwargs)
+            return orig(slot, data, *args, **kwargs)
 
-        rtc.atomic_write = fake
-        self.addCleanup(lambda: setattr(rtc, "atomic_write", orig))
+        rtc.write_alarm_slot = fake
+        self.addCleanup(lambda: setattr(rtc, "write_alarm_slot", orig))
 
         out = io.StringIO()
         err = io.StringIO()
@@ -2609,7 +2935,7 @@ class TestDueConflictSilent(RtcCase):
         self.assertEqual(rc, 0, "due 冲突应退出 0")
         self.assertEqual(out.getvalue(), "", "due 冲突必须空 stdout（不投递）")
         self.assertIn("写入冲突", err.getvalue(), "诊断必须留在 stderr")
-        self.assertEqual(rtc.STATE.read_bytes(), before, "旧账本原样保留，下一 tick 重试")
+        self.assertEqual(db_ledger_file(self.ws).read_bytes(), before, "旧账本原样保留，下一 tick 重试")
 
 
 class TestPlanConflictSilent(RtcCase):
@@ -2621,15 +2947,21 @@ class TestPlanConflictSilent(RtcCase):
         rtc.set_workspace(self.ws)
 
     def test_plan_conflict_is_silent(self):
-        orig = rtc.atomic_write
+        orig = rtc.write_alarm_slot
 
-        def fake(path, data, expected_rev=None, expected_digest=None):
-            if path == rtc.STATE:
+        def fake(slot, data, *, expected_rev=None, expected_digest=None, on_published=None):
+            if slot == "current":
                 raise rtc.Conflict("injected: plan state conflict")
-            return orig(path, data, expected_rev, expected_digest)
+            return orig(
+                slot,
+                data,
+                expected_rev=expected_rev,
+                expected_digest=expected_digest,
+                on_published=on_published,
+            )
 
-        rtc.atomic_write = fake
-        self.addCleanup(lambda: setattr(rtc, "atomic_write", orig))
+        rtc.write_alarm_slot = fake
+        self.addCleanup(lambda: setattr(rtc, "write_alarm_slot", orig))
 
         out = io.StringIO()
         err = io.StringIO()
@@ -2642,7 +2974,7 @@ class TestPlanConflictSilent(RtcCase):
         self.assertEqual(rc, 0, "plan 冲突应退出 0，不能触发失败投递")
         self.assertEqual(out.getvalue(), "", "plan 冲突必须空 stdout")
         self.assertIn("写入冲突", err.getvalue(), "诊断必须留在 stderr")
-        self.assertFalse(rtc.STATE.exists(), "冲突那次不得落盘账本")
+        self.assertFalse(db_ledger_file(self.ws).exists(), "冲突那次不得落盘账本")
 
 
 class TestSetTime(RtcCase):
@@ -2929,10 +3261,9 @@ class TestAckSnooze(RtcCase):
         self.write_routine(r)
 
     def audit_events(self) -> list[dict]:
-        p = self.ws / "state" / "audit.jsonl"
-        if not p.exists():
-            return []
-        return [json.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
+        import rtc_db as state_db
+
+        return state_db.read_audit(self.ws)
 
     def snooze_events(self) -> list[tuple]:
         con = sqlite3.connect(self.ws / "state" / "history.db")
@@ -3571,16 +3902,16 @@ class TestStateCorruption(RtcCase):
 
     def test_corrupt_state_status_is_readable_error(self):
         self.write_routine(base_routine())
-        (self.ws / "state" / "alarms.json").write_text("{oops", encoding="utf-8")
+        db_ledger_file(self.ws).write_text("{oops", encoding="utf-8")
         rc, out, err = self.cli("status", "--json")
         self.assertEqual(rc, 3, f"应退 3（校验失败），实际 {rc}")
         self.assertNotIn("Traceback", err, "不该抛 Traceback")
         self.assertIn("不是合法 JSON", err)
-        self.assertIn("alarms.json", err)
+        self.assertIn("rtc.db", err)
 
     def test_corrupt_state_due_keeps_silent_and_file_intact(self):
         self.write_routine(base_routine())
-        p = self.ws / "state" / "alarms.json"
+        p = db_ledger_file(self.ws)
         p.write_text("{oops", encoding="utf-8")
         rc, out, err = self.cli("due", now="2026-11-10T07:00:00+08:00")
         self.assertEqual(rc, 3)
@@ -4092,32 +4423,21 @@ class TestWeeklyReport(RtcCase):
     """
 
     def seed(self, days: list[str], per_day: list[str], acked_every: int = 0, missed_every: int = 0):
-        db = self.ws / "state" / "metrics.db"
-        con = sqlite3.connect(db)
-        con.execute(
-            """CREATE TABLE IF NOT EXISTS daily (
-                 date TEXT NOT NULL, window TEXT NOT NULL, label TEXT,
-                 expect INTEGER NOT NULL, fired INTEGER NOT NULL,
-                 acked_at TEXT, missed TEXT, PRIMARY KEY (date, window))"""
-        )
-        con.execute(
-            """CREATE TABLE IF NOT EXISTS schedule (
-                 date TEXT NOT NULL, window TEXT NOT NULL, label TEXT,
-                 start TEXT, end TEXT, expect INTEGER NOT NULL,
-                 one_off INTEGER NOT NULL DEFAULT 0,
-                 valid_from TEXT, valid_until TEXT, PRIMARY KEY (date, window))"""
-        )
+        import rtc_db as state_db
+
+        state_db.prepare_write(self.ws).close()
+        con = sqlite3.connect(self.ws / "state" / "rtc.db")
         n = 0
         for day in days:
             for wid, label in per_day:
                 acked = f"{day}T08:00:00+08:00" if acked_every and n % acked_every == 0 else None
                 missed = "user_ack_timeout" if missed_every and n % missed_every == 0 else None
                 con.execute(
-                    "INSERT INTO daily VALUES (?,?,?,?,?,?,?)",
+                    "INSERT INTO metrics_daily VALUES (?,?,?,?,?,?,?)",
                     (day, wid, label, 6, 6, acked, missed),
                 )
                 con.execute(
-                    "INSERT INTO schedule (date, window, label, start, end, expect, one_off)"
+                    "INSERT INTO metrics_schedule (date, window, label, start, end, expect, one_off)"
                     " VALUES (?,?,?,?,?,?,0)",
                     (day, wid, label, f"{day}T07:00:00+08:00", f"{day}T07:25:00+08:00", 6),
                 )
@@ -4142,13 +4462,12 @@ class TestWeeklyReport(RtcCase):
             missed_every=9,
         )
         # 再单独给 9 条确认，凑出 9/42 的确认率
-        db = self.ws / "state" / "metrics.db"
-        con = sqlite3.connect(db)
+        con = sqlite3.connect(self.ws / "state" / "rtc.db")
         for i in range(9):
             day = f"2026-11-{9 + i % 7:02d}"
             wid = labels[i % 3][0]
             con.execute(
-                "UPDATE daily SET acked_at=? WHERE date=? AND window=?",
+                "UPDATE metrics_daily SET acked_at=? WHERE date=? AND window=?",
                 (f"{day}T08:00:00+08:00", day, wid),
             )
         con.commit()
@@ -4519,7 +4838,7 @@ class TestDeliveryReceipt(RtcCase):
         self.assertIn("ok / fail", err)
 
     def test_broken_line_does_not_break_the_rest(self):
-        path = self.ws / "state" / "delivery.log"
+        path = db_events_file(self.ws, "delivery_receipts")
         path.write_text(
             '{"at":"2026-11-17T07:00:00+08:00","window":"wake","target":"x","result":"ok"}\n'
             "不是 json 的一行\n"
@@ -4662,7 +4981,7 @@ class TestDigestWindow(RtcCase):
 class TestHistoryDB(RtcCase):
     """#9 Phase 1：state/history.db 是执行历史的唯一真相源。
 
-    快照（state/schedule/*.json）继续生成，但它只是一份人读的副本；
+    快照（schedule_snapshots 表）继续生成，但它只是一份历史视图；
     删掉整个目录，历史照样查得到——这条是 issue #9 §4 的验收条款 1。
     """
 
@@ -4769,30 +5088,23 @@ class TestHistoryDB(RtcCase):
         self.assertIn("2026-11-17", out)
 
     def test_backfill_pulls_old_snapshots_into_db(self):
-        snap = self.ws / "state" / "schedule"
-        snap.mkdir(parents=True)
-        (snap / "2026-11-16.json").write_text(
-            json.dumps(
-                {
-                    "date": "2026-11-16",
-                    "planKind": "workday",
-                    "results": {
-                        "wake": {"state": "acked", "fires": 2, "ackedAt": "2026-11-16T07:01:00+08:00"}
-                    },
-                    "windows": [
-                        {
-                            "id": "wake",
-                            "label": "起床",
-                            "start": "2026-11-16T07:00:00+08:00",
-                            "end": "2026-11-16T07:25:00+08:00",
-                            "intervalMin": 5,
-                            "expectFires": 6,
-                        }
-                    ],
-                },
-                ensure_ascii=False,
-            ),
-            encoding="utf-8",
+        db_write_snapshot(
+            self.ws,
+            {
+                "date": "2026-11-16",
+                "planKind": "workday",
+                "results": {"wake": {"state": "acked", "fires": 2, "ackedAt": "2026-11-16T07:01:00+08:00"}},
+                "windows": [
+                    {
+                        "id": "wake",
+                        "label": "起床",
+                        "start": "2026-11-16T07:00:00+08:00",
+                        "end": "2026-11-16T07:25:00+08:00",
+                        "intervalMin": 5,
+                        "expectFires": 6,
+                    }
+                ],
+            },
         )
         rc, _, err = self.cli("plan", now="2026-11-17T06:00:00+08:00")
         self.assertEqual(rc, 0, err)
@@ -4900,8 +5212,7 @@ class TestQueryFilters(RtcCase):
             self.assertEqual(json.loads(out), [], f"查询 {q!r} 不应被当成通配符")
 
     def test_history_filter_does_not_resurrect_snapshot_only_result(self):
-        path = self.ws / "state" / "schedule" / "2026-11-17.json"
-        snap = json.loads(path.read_text(encoding="utf-8"))
+        snap = db_snapshot(self.ws, "2026-11-17") or {}
         snap["windows"].append({"id": "ghost", "label": "幽灵"})
         snap["results"]["ghost"] = {
             "state": "acked",
@@ -4910,7 +5221,7 @@ class TestQueryFilters(RtcCase):
             "missedReason": None,
             "label": "幽灵",
         }
-        path.write_text(json.dumps(snap, ensure_ascii=False), encoding="utf-8")
+        db_write_snapshot(self.ws, snap)
 
         rc, out, err = self.cli("history", "2026-11-17", "--q", "幽灵", "--json")
         self.assertEqual(rc, 0, err)
@@ -5295,8 +5606,7 @@ class TestBackup(RtcCase):
             with zipfile.ZipFile(target / zips[0]) as z:
                 names = z.namelist()
                 self.assertIn("rules/routines.json", names)
-                self.assertIn("state/alarms.json", names)
-                self.assertTrue(any(n.startswith("state/schedule/") for n in names), "每日快照必须进备份")
+                self.assertIn("state/rtc.db", names)
 
             # 同一天再跑一次：不重写（否则每天都在覆盖，滚动保留就失效了）
             before = (target / zips[0]).stat().st_mtime_ns
@@ -5560,7 +5870,7 @@ class TestGitArchive(RtcCase):
             encoding="utf-8",
         )
         self.assertIn("rules/routines.json", tree.stdout)
-        self.assertIn("state/alarms.json", tree.stdout)
+        self.assertIn("state/rtc.db", tree.stdout)
         self.assertIn("calendar/2026.ics", tree.stdout)
         self.assertIn("state/history.db", tree.stdout)
 
@@ -5699,18 +6009,18 @@ class TestHeartbeatOk(RtcCase):
 
         self.write_routine(base_routine())
         self.cli("plan", now="2026-11-16T06:00:00+08:00")
-        real = rtcmod.atomic_write
+        real = rtcmod.write_alarm_slot
 
         def boom(*a, **k):
             raise rtcmod.Conflict("test conflict")
 
-        rtcmod.atomic_write = boom
+        rtcmod.write_alarm_slot = boom
         try:
             # 进程级调用替换不到，改用同进程直接调 cmd_due
             rtcmod.set_workspace(self.ws)
             rc = rtcmod.cmd_due(argparse.Namespace(now="2026-11-16T07:02:00+08:00"))
         finally:
-            rtcmod.atomic_write = real
+            rtcmod.write_alarm_slot = real
         self.assertEqual(rc, 0)
         self.assertEqual(self.hb()["lastOkAt"], "2026-11-16T07:02:00+08:00")
 
@@ -5721,7 +6031,7 @@ class TestHeartbeatOk(RtcCase):
         self.cli("due", now="2026-11-16T07:02:00+08:00")  # 先留一个成功的 lastOkAt
         good = self.hb()["lastOkAt"]
 
-        (self.ws / "state" / "alarms.json").write_text("{坏掉的 JSON", encoding="utf-8")
+        db_ledger_file(self.ws).write_text("{坏掉的 JSON", encoding="utf-8")
         rc, _, err = self.cli("due", now="2026-11-16T07:07:00+08:00")
         self.assertEqual(rc, 3, err)
         hb = self.hb()
@@ -5980,7 +6290,7 @@ class TestMorningFallback(RtcCase):
         rc, out, err = self.cli("due", now="2026-11-17T09:11:00+08:00")
         self.assertEqual(rc, 0, err)
         self.assertIn("模型写的", out, "没回执就必须补发，内容用模型写的正文")
-        self.assertFalse((self.ws / "state" / "delivery.log").exists())
+        self.assertFalse(db_events_file(self.ws, "delivery_receipts").exists())
 
     def test_fallback_static_when_nothing_written(self):
         """模型没写 → 静态汇报，保证有声音。"""
@@ -6044,7 +6354,7 @@ class TestMorningFallback(RtcCase):
             },
         ]
         self.write_routine(r)
-        (self.ws / "state" / "delivery.log").write_bytes(b"\xff\xfe\x00broken")
+        db_events_file(self.ws, "delivery_receipts").write_bytes(b"\xff\xfe\x00broken")
         self.cli("plan", now="2026-11-17T06:00:00+08:00")
 
         rc, out, err = self.cli("due", now="2026-11-17T09:11:00+08:00")
@@ -6302,7 +6612,7 @@ class TestSchedulerGuard(RtcCase):
         # 那种已在 #75 里降级为跳过 + 告警）
         r["alarmWindows"][0]["dateTypes"] = ["holiday"]
         self.write_routine(r)
-        (self.ws / "state" / "alarms.json").write_text(
+        db_ledger_file(self.ws).write_text(
             json.dumps(
                 {
                     "version": 1,
@@ -6443,15 +6753,21 @@ class TestStateTrustReview(RtcCase):
         )
         self.write_routine(r)
 
-        orig = rtc.atomic_write
+        orig = rtc.write_alarm_slot
 
-        def conflict_write(path, data, expected_rev=None, expected_digest=None):
-            if path == rtc.STATE:
+        def conflict_write(slot, data, *, expected_rev=None, expected_digest=None, on_published=None):
+            if slot == "current":
                 raise rtc.Conflict("injected: state changed concurrently")
-            return orig(path, data, expected_rev, expected_digest)
+            return orig(
+                slot,
+                data,
+                expected_rev=expected_rev,
+                expected_digest=expected_digest,
+                on_published=on_published,
+            )
 
-        rtc.atomic_write = conflict_write
-        self.addCleanup(lambda: setattr(rtc, "atomic_write", orig))
+        rtc.write_alarm_slot = conflict_write
+        self.addCleanup(lambda: setattr(rtc, "write_alarm_slot", orig))
 
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -6475,15 +6791,21 @@ class TestStateTrustReview(RtcCase):
         hb = self.ws / "state" / "heartbeat.json"
         hb.write_text(json.dumps({"attemptAt": stale, "lastOkAt": stale, "at": stale}), encoding="utf-8")
 
-        orig = rtc.atomic_write
+        orig = rtc.write_alarm_slot
 
-        def conflict_write(path, data, expected_rev=None, expected_digest=None):
-            if path == rtc.STATE:
+        def conflict_write(slot, data, *, expected_rev=None, expected_digest=None, on_published=None):
+            if slot == "current":
                 raise rtc.Conflict("injected: state changed concurrently")
-            return orig(path, data, expected_rev, expected_digest)
+            return orig(
+                slot,
+                data,
+                expected_rev=expected_rev,
+                expected_digest=expected_digest,
+                on_published=on_published,
+            )
 
-        rtc.atomic_write = conflict_write
-        self.addCleanup(lambda: setattr(rtc, "atomic_write", orig))
+        rtc.write_alarm_slot = conflict_write
+        self.addCleanup(lambda: setattr(rtc, "write_alarm_slot", orig))
 
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -7031,8 +7353,9 @@ class TestIntentGuard(RtcCase):
         rtc.set_workspace(self.ws)
 
     def intents(self) -> dict:
-        p = self.ws / "state" / "intents.json"
-        return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+        import rtc_db as state_db
+
+        return state_db.read_intents(self.ws)
 
     def _register(self, window: str, day: str, at: str) -> None:
         rtc.register_cancel_intent(window, day, datetime.fromisoformat(at))
@@ -7061,7 +7384,16 @@ class TestIntentGuard(RtcCase):
         self.assertEqual(dates, ["2026-11-13", "2026-11-14"], "跨日同窗口另记一条")
 
     def test_register_tolerates_corrupt_file(self):
-        (self.ws / "state" / "intents.json").write_text("{坏 json", encoding="utf-8")
+        import rtc_db as state_db
+
+        state_db.prepare_write(self.ws).close()
+        con = db_connect(self.ws)
+        con.execute(
+            "INSERT INTO intents(kind, window_id, date, payload) VALUES(?,?,?,?)",
+            ("cancel", "bad", self.ws.name, "{坏 json"),
+        )
+        con.commit()
+        con.close()
         self._register("tea", "2026-11-13", "2026-11-13T08:00:00+08:00")
         entries = self.intents()["intents"]
         self.assertEqual(len(entries), 1, "坏文件清空后重记一条，不崩")
@@ -7107,13 +7439,11 @@ class TestIntentGuard(RtcCase):
         for w in state["windows"]:
             if w["id"] == "tea":
                 w["state"] = "acked"
-        (self.ws / "state" / "alarms.json").write_text(
-            json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        db_ledger_file(self.ws).write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
         self.assertEqual(rtc.pending_intents(self.state(), "2026-11-13", ("cancel",)), [])
 
     def test_load_intents_filters_kind_and_window(self):
-        (self.ws / "state" / "intents.json").write_text(
+        db_intents_file(self.ws).write_text(
             json.dumps(
                 {
                     "date": "2026-11-13",
@@ -7129,7 +7459,7 @@ class TestIntentGuard(RtcCase):
         self.assertEqual([i["window"] for i in rtc.load_intents("2026-11-13", ("cancel",))], ["tea"])
 
     def test_load_intents_rejects_non_string_window(self):
-        (self.ws / "state" / "intents.json").write_text(
+        db_intents_file(self.ws).write_text(
             json.dumps(
                 {
                     "date": "2026-11-13",
@@ -7200,26 +7530,24 @@ rtc.register_cancel_intent(
         self.assertEqual(len(self.intents()["intents"]), 1)
 
     def test_register_and_clear_tolerate_write_oserror(self):
-        orig = rtc.atomic_write
+        orig = rtc.write_intents_envelope
 
-        def oserror_write(path, data, expected_rev=None, expected_digest=None):
-            if path == rtc.intents_path():
-                raise OSError("injected: disk full")
-            return orig(path, data, expected_rev, expected_digest)
+        def oserror_write(envelope):
+            raise OSError("injected: disk full")
 
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
-            rtc.atomic_write = oserror_write
+            rtc.write_intents_envelope = oserror_write
             rtc.register_cancel_intent(
                 "tea", "2026-11-13", datetime.fromisoformat("2026-11-13T08:00:00+08:00")
             )
-            rtc.atomic_write = orig
+            rtc.write_intents_envelope = orig
             rtc.register_cancel_intent(
                 "tea", "2026-11-13", datetime.fromisoformat("2026-11-13T08:00:00+08:00")
             )
-            rtc.atomic_write = oserror_write
+            rtc.write_intents_envelope = oserror_write
             rtc.clear_cancel_intent("tea", "2026-11-13")
-        self.addCleanup(lambda: setattr(rtc, "atomic_write", orig))
+        self.addCleanup(lambda: setattr(rtc, "write_intents_envelope", orig))
         self.assertIn("意图", err.getvalue())
 
     def test_status_lists_unlanded_intent(self):
@@ -7229,7 +7557,7 @@ rtc.register_cancel_intent(
         state = self.state()
         self.assertEqual([w["id"] for w in state["windows"]], ["tea"])
         state["windows"][0]["state"] = "pending"
-        (self.ws / "state" / "alarms.json").write_text(json.dumps(state), encoding="utf-8")
+        db_ledger_file(self.ws).write_text(json.dumps(state), encoding="utf-8")
         # 当天以时刻表时区的账本日期为准（runner 时区可能与时刻表不同，
         # 不能用宿主机 date.today()，否则跨时区夜里会错位）。
         today = self.state()["planDate"]
@@ -7251,7 +7579,7 @@ rtc.register_cancel_intent(
     def test_cancel_unknown_window_leaves_no_intent(self):
         rc, _, _ = self.cli("cancel", "--window", "nope", now="2026-11-13T08:00:00+08:00")
         self.assertEqual(rc, 4)
-        self.assertFalse((self.ws / "state" / "intents.json").exists(), "无匹配窗口不落意图")
+        self.assertFalse(db_intents_file(self.ws).exists(), "无匹配窗口不落意图")
 
     def test_cancel_success_clears_intent(self):
         self.cli("plan", now="2026-11-13T06:00:00+08:00")
@@ -7261,15 +7589,21 @@ rtc.register_cancel_intent(
     def test_cancel_conflict_keeps_intent(self):
         """状态写冲突（rc=2）时意图必须保留——这正是 #83 要留下的证据。"""
         self.cli("plan", now="2026-11-13T06:00:00+08:00")
-        orig = rtc.atomic_write
+        orig = rtc.write_alarm_slot
 
-        def conflict_write(path, data, expected_rev=None, expected_digest=None):
-            if path == rtc.STATE:
+        def conflict_write(slot, data, *, expected_rev=None, expected_digest=None, on_published=None):
+            if slot == "current":
                 raise rtc.Conflict("injected: state changed concurrently")
-            return orig(path, data, expected_rev, expected_digest)
+            return orig(
+                slot,
+                data,
+                expected_rev=expected_rev,
+                expected_digest=expected_digest,
+                on_published=on_published,
+            )
 
-        rtc.atomic_write = conflict_write
-        self.addCleanup(lambda: setattr(rtc, "atomic_write", orig))
+        rtc.write_alarm_slot = conflict_write
+        self.addCleanup(lambda: setattr(rtc, "write_alarm_slot", orig))
 
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -7314,15 +7648,21 @@ rtc.register_cancel_intent(
     def test_ack_conflict_keeps_intent(self):
         """ack 写冲突（rc=2）时确认意图必须保留——这是 #83 要留下的证据。"""
         self.cli("plan", now="2026-11-13T06:00:00+08:00")
-        orig = rtc.atomic_write
+        orig = rtc.write_alarm_slot
 
-        def conflict_write(path, data, expected_rev=None, expected_digest=None):
-            if path == rtc.STATE:
+        def conflict_write(slot, data, *, expected_rev=None, expected_digest=None, on_published=None):
+            if slot == "current":
                 raise rtc.Conflict("injected: state changed concurrently")
-            return orig(path, data, expected_rev, expected_digest)
+            return orig(
+                slot,
+                data,
+                expected_rev=expected_rev,
+                expected_digest=expected_digest,
+                on_published=on_published,
+            )
 
-        rtc.atomic_write = conflict_write
-        self.addCleanup(lambda: setattr(rtc, "atomic_write", orig))
+        rtc.write_alarm_slot = conflict_write
+        self.addCleanup(lambda: setattr(rtc, "write_alarm_slot", orig))
 
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -7347,7 +7687,7 @@ rtc.register_cancel_intent(
         self.cli("plan", now="2026-11-13T06:00:00+08:00")
         rc, _, _ = self.cli("ack", "--window", "ghost", now="2026-11-13T15:00:00+08:00")
         self.assertEqual(rc, 4)
-        self.assertFalse((self.ws / "state" / "intents.json").exists(), "无匹配窗口不落意图")
+        self.assertFalse(db_intents_file(self.ws).exists(), "无匹配窗口不落意图")
 
     def test_due_skips_window_with_unlanded_ack_intent(self):
         """未落地确认意图 → due 不响（rc=0、零提醒正文），只投一条人工确认告警。"""
@@ -7386,7 +7726,7 @@ rtc.register_cancel_intent(
         self.cli("plan")
         state = self.state()
         state["windows"][0]["state"] = "pending"
-        (self.ws / "state" / "alarms.json").write_text(json.dumps(state), encoding="utf-8")
+        db_ledger_file(self.ws).write_text(json.dumps(state), encoding="utf-8")
         today = self.state()["planDate"]
         self._register_ack("tea", today, f"{today}T08:00:00+08:00")
         rc, out, _ = self.cli("status")
@@ -7408,7 +7748,16 @@ rtc.register_cancel_intent(
         )
 
     def test_pending_intents_tolerates_corrupt_file(self):
-        (self.ws / "state" / "intents.json").write_text("{坏 json", encoding="utf-8")
+        import rtc_db as state_db
+
+        state_db.prepare_write(self.ws).close()
+        con = db_connect(self.ws)
+        con.execute(
+            "INSERT INTO intents(kind, window_id, date, payload) VALUES(?,?,?,?)",
+            ("cancel", "bad", self.ws.name, "{坏 json"),
+        )
+        con.commit()
+        con.close()
         self.assertEqual(rtc.pending_intents({"windows": []}, "2026-11-13"), [])
 
 
@@ -7433,10 +7782,9 @@ class TestPreRemind(RtcCase):
         self.write_routine(r)
 
     def audit(self) -> list[dict]:
-        p = self.ws / "state" / "audit.jsonl"
-        if not p.exists():
-            return []
-        return [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines() if x.strip()]
+        import rtc_db as state_db
+
+        return state_db.read_audit(self.ws)
 
     def test_pre_remind_fires_once_then_normal_fire(self):
         self.cli("plan", now="2026-11-10T06:00:00+08:00")
@@ -7520,10 +7868,9 @@ class TestPreRemindSameTick(RtcCase):
         self.write_routine(r)
 
     def audit(self) -> list[dict]:
-        p = self.ws / "state" / "audit.jsonl"
-        if not p.exists():
-            return []
-        return [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines() if x.strip()]
+        import rtc_db as state_db
+
+        return state_db.read_audit(self.ws)
 
     def test_pre_remind_and_normal_hit_same_tick(self):
         self._routine()
@@ -7601,10 +7948,9 @@ class TestDdlLadder(RtcCase):
         self.write_routine(r)
 
     def audit(self) -> list[dict]:
-        p = self.ws / "state" / "audit.jsonl"
-        if not p.exists():
-            return []
-        return [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines() if x.strip()]
+        import rtc_db as state_db
+
+        return state_db.read_audit(self.ws)
 
     def test_non_overlapping_36h_ladder_does_not_consume_regular_slot(self):
         # 截止 12-02 20:00 的 36h 点 = 12-01 08:00，与当天 20:00 常规槽不重叠。
@@ -7787,7 +8133,7 @@ class TestNowContext(RtcCase):
         self.assertIn("2026-12-05T09:00:00+08:00", out)
 
     def test_context_with_corrupt_ledger_still_answers_time(self):
-        bad = self.ws / "state" / "alarms.json"
+        bad = db_ledger_file(self.ws)
         bad.write_text("{ broken", encoding="utf-8")
         rc, out, err = self.cli("status", "--context", now="2026-12-05T09:00:00+08:00")
         self.assertEqual(rc, 0, err)
@@ -7797,9 +8143,9 @@ class TestNowContext(RtcCase):
 
     def test_context_is_read_only(self):
         self.cli("plan", now="2026-12-05T06:00:00+08:00")
-        before = (self.ws / "state" / "alarms.json").read_text(encoding="utf-8")
+        before = db_ledger_file(self.ws).read_text(encoding="utf-8")
         self.cli("status", "--context", now="2026-12-05T23:59:00+08:00")
-        after = (self.ws / "state" / "alarms.json").read_text(encoding="utf-8")
+        after = db_ledger_file(self.ws).read_text(encoding="utf-8")
         self.assertEqual(before, after, "每轮都要跑的命令，绝不能写账本")
 
     def test_context_and_json_are_mutually_exclusive(self):
@@ -7923,14 +8269,14 @@ class TestCoreBlockingFixes(RtcCase):
         return rc, out.getvalue(), err.getvalue()
 
     def audit_events(self) -> list[dict]:
-        p = self.ws / "state" / "audit.jsonl"
-        if not p.exists():
-            return []
-        return [json.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
+        import rtc_db as state_db
+
+        return state_db.read_audit(self.ws)
 
     def intents(self) -> dict:
-        p = self.ws / "state" / "intents.json"
-        return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+        import rtc_db as state_db
+
+        return state_db.read_intents(self.ws)
 
     # ---- #362 ----
 
@@ -7939,14 +8285,14 @@ class TestCoreBlockingFixes(RtcCase):
         self.write_routine(base_routine())
         self.cli("plan", now="2026-11-15T06:00:00+08:00")
         # 去掉预排账本，强制 _due_eval 现场调用 cmd_plan
-        (self.ws / "state" / "alarms.next.json").unlink(missing_ok=True)
+        db_ledger_file(self.ws, "next").unlink(missing_ok=True)
         # 昨天窗口标成 acked，避免 due 自检按 #180 正常投递「昨天没响过」告警，
         # 让本用例只检验 cmd_plan 的诊断没有混进投递通道。
         state = self.state()
         for w in state.get("windows", []):
             w["state"] = "acked"
             w["ackedAt"] = "2026-11-15T07:05:00+08:00"
-        (self.ws / "state" / "alarms.json").write_text(
+        db_ledger_file(self.ws).write_text(
             json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )
         rc, out, err = self.cli("due", now="2026-11-16T00:02:00+08:00")
@@ -7974,18 +8320,24 @@ class TestCoreBlockingFixes(RtcCase):
         """#363：瞬时写冲突重读重试后成功，确认不丢。"""
         self._write_tea_routine()
         self.cli("plan", now="2026-11-13T06:00:00+08:00")
-        orig = rtc.atomic_write
+        orig = rtc.write_alarm_slot
         calls: list[int] = []
 
-        def flaky(path, data, expected_rev=None, expected_digest=None):
-            if path == rtc.STATE:
+        def flaky(slot, data, *, expected_rev=None, expected_digest=None, on_published=None):
+            if slot == "current":
                 calls.append(int(expected_rev or 0))
                 if len(calls) <= 2:
                     raise rtc.Conflict("injected transient conflict")
-            return orig(path, data, expected_rev, expected_digest)
+            return orig(
+                slot,
+                data,
+                expected_rev=expected_rev,
+                expected_digest=expected_digest,
+                on_published=on_published,
+            )
 
-        rtc.atomic_write = flaky
-        self.addCleanup(lambda: setattr(rtc, "atomic_write", orig))
+        rtc.write_alarm_slot = flaky
+        self.addCleanup(lambda: setattr(rtc, "write_alarm_slot", orig))
         rc, out, err = self._call_ack(window="tea")
         self.assertEqual(rc, 0, err)
         self.assertEqual(out, "")
@@ -7998,11 +8350,11 @@ class TestCoreBlockingFixes(RtcCase):
         """#363：重试时目标已 acked → 幂等退 0，不 bump rev、不留第二条 history。"""
         self._write_tea_routine()
         self.cli("plan", now="2026-11-13T06:00:00+08:00")
-        orig = rtc.atomic_write
+        orig = rtc.write_alarm_slot
         calls: list[int] = []
 
-        def concurrent(path, data, expected_rev=None, expected_digest=None):
-            if path == rtc.STATE:
+        def concurrent(slot, data, *, expected_rev=None, expected_digest=None, on_published=None):
+            if slot == "current":
                 calls.append(int(expected_rev or 0))
                 if len(calls) == 1:
                     landed = rtc.load_state()
@@ -8012,12 +8364,18 @@ class TestCoreBlockingFixes(RtcCase):
                             w["state"] = "acked"
                             w["ackedAt"] = "2026-11-13T15:05:00+08:00"
                     landed["rev"] = int(landed["rev"]) + 1
-                    orig(path, landed, expected_rev=expected_rev)
+                    orig("current", landed, expected_rev=expected_rev)
                     raise rtc.Conflict("rev 已变：期望 1，实际 2")
-            return orig(path, data, expected_rev, expected_digest)
+            return orig(
+                slot,
+                data,
+                expected_rev=expected_rev,
+                expected_digest=expected_digest,
+                on_published=on_published,
+            )
 
-        rtc.atomic_write = concurrent
-        self.addCleanup(lambda: setattr(rtc, "atomic_write", orig))
+        rtc.write_alarm_slot = concurrent
+        self.addCleanup(lambda: setattr(rtc, "write_alarm_slot", orig))
         rc, out, err = self._call_ack(window="tea")
         self.assertEqual(rc, 0, err)
         self.assertEqual(out, "")
@@ -8030,17 +8388,23 @@ class TestCoreBlockingFixes(RtcCase):
         """#363：3 次有界重试耗尽 → 退 2，stderr 给尝试次数与最后的 rev，意图保留。"""
         self._write_tea_routine()
         self.cli("plan", now="2026-11-13T06:00:00+08:00")
-        orig = rtc.atomic_write
+        orig = rtc.write_alarm_slot
         calls: list[int] = []
 
-        def always_conflict(path, data, expected_rev=None, expected_digest=None):
-            if path == rtc.STATE:
+        def always_conflict(slot, data, *, expected_rev=None, expected_digest=None, on_published=None):
+            if slot == "current":
                 calls.append(int(expected_rev or 0))
                 raise rtc.Conflict("injected permanent conflict")
-            return orig(path, data, expected_rev, expected_digest)
+            return orig(
+                slot,
+                data,
+                expected_rev=expected_rev,
+                expected_digest=expected_digest,
+                on_published=on_published,
+            )
 
-        rtc.atomic_write = always_conflict
-        self.addCleanup(lambda: setattr(rtc, "atomic_write", orig))
+        rtc.write_alarm_slot = always_conflict
+        self.addCleanup(lambda: setattr(rtc, "write_alarm_slot", orig))
         rc, out, err = self._call_ack(window="tea")
         self.assertEqual(rc, 2)
         self.assertEqual(out, "")
@@ -8075,11 +8439,11 @@ class TestCoreBlockingFixes(RtcCase):
         self.write_routine(r)
         self.cli("plan", now="2026-11-13T06:00:00+08:00")
         self.cli("due", now="2026-11-13T15:00:00+08:00")
-        orig = rtc.atomic_write
+        orig = rtc.write_alarm_slot
         calls: list[int] = []
 
-        def shift_rank(path, data, expected_rev=None, expected_digest=None):
-            if path == rtc.STATE:
+        def shift_rank(slot, data, *, expected_rev=None, expected_digest=None, on_published=None):
+            if slot == "current":
                 calls.append(int(expected_rev or 0))
                 if len(calls) == 1:
                     landed = rtc.load_state()
@@ -8087,12 +8451,18 @@ class TestCoreBlockingFixes(RtcCase):
                     for w in landed["windows"]:
                         if w["id"] == "coffee":
                             w["lastFiredAt"] = "2026-11-13T15:04:00+08:00"
-                    orig(path, landed, expected_rev=expected_rev)
+                    orig("current", landed, expected_rev=expected_rev)
                     raise rtc.Conflict("injected transient conflict")
-            return orig(path, data, expected_rev, expected_digest)
+            return orig(
+                slot,
+                data,
+                expected_rev=expected_rev,
+                expected_digest=expected_digest,
+                on_published=on_published,
+            )
 
-        rtc.atomic_write = shift_rank
-        self.addCleanup(lambda: setattr(rtc, "atomic_write", orig))
+        rtc.write_alarm_slot = shift_rank
+        self.addCleanup(lambda: setattr(rtc, "write_alarm_slot", orig))
         rc, _, err = self._call_ack()  # 自动挑选，首次选中 tea
         self.assertEqual(rc, 0, err)
         self.assertEqual(self.window("tea")["state"], "acked", "重试仍应确认首次选中的 tea")
@@ -8118,15 +8488,14 @@ class TestCoreBlockingFixes(RtcCase):
         self.cli("plan", now="2026-11-10T06:00:00+08:00")
         self.cli("due", now="2026-11-10T12:30:00+08:00")
         self.assertEqual(self.window("wake")["state"], "never_fired")
-        ledger = (self.ws / "state" / "alarms.json").read_bytes()
-        intents = self.ws / "state" / "intents.json"
-        self.assertFalse(intents.exists())
+        ledger = db_ledger_file(self.ws).read_bytes()
+        self.assertEqual(db_rows(self.ws, "intents"), [])
 
         rc, out, err = self.cli("ack", "--window", "wake", "--snooze", "30", now="2026-11-10T13:00:00+08:00")
         self.assertEqual(rc, 3, err)
         self.assertEqual(out, "")
-        self.assertEqual((self.ws / "state" / "alarms.json").read_bytes(), ledger, "拒绝时账本一字未改")
-        self.assertFalse(intents.exists(), "拒绝时不得登记确认意图")
+        self.assertEqual(db_ledger_file(self.ws).read_bytes(), ledger, "拒绝时账本一字未改")
+        self.assertFalse(db_intents_file(self.ws).exists(), "拒绝时不得登记确认意图")
         self.assertFalse(any(e["action"] == "snooze" for e in self.audit_events()))
 
     def test_snooze_accepts_slot_still_covering_future_tick(self):
