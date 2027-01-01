@@ -195,24 +195,28 @@ def _remove_stale_year_files(workspace: Path, written: list[Path]) -> None:
             stale.unlink()
 
 
-def sync_envelope_to_ics(workspace: Path, envelope: dict[str, Any]) -> int:
+def sync_envelope_to_ics(
+    workspace: Path,
+    envelope: dict[str, Any],
+    *,
+    changed_uids: set[str] | None = None,
+) -> int:
     """事件命令落账后刷新派生索引；返回事件定义条数。
 
     已迁移（#182 P4）后 JSC 账本是事件定义真相，``.ics`` 只是按需再生成的出口，
-    运行时不再双写真相层；这里从 JSC 账本重建日历索引（派生缓存），不写 ``.ics``。
-    未迁移工作区沿用旧口径：把信封合并进 ``.ics`` 真相层再重建索引。
+    运行时不再双写真相层；直接复用调用方已读的 ``envelope`` 增量刷新日历索引，
+    不再为取条数重读整库，也不写 ``.ics``。未迁移工作区沿用旧口径：把信封合并进
+    ``.ics`` 真相层再按变更集刷新索引。
     """
     if store.is_migrated(workspace):
-        catalog = store.load_catalog(workspace)
-        _calindex().rebuild(workspace)
-        return len(catalog)
+        return int(_calindex().refresh(workspace, events.all_events(envelope), changed_uids=changed_uids))
     existing, snapshot = ics.load_all_events_with_snapshot(workspace)
     by_uid = {str(e["uid"]): e for e in existing}
     merged = [_shadow_to_ics(ev, by_uid.get(str(ev["uid"]))) for ev in events.all_events(envelope)]
     written = ics.write_events(workspace, merged, expected_snapshot=snapshot)
     _remove_stale_year_files(workspace, written)
-    _calindex().rebuild(workspace)
-    return len(merged)
+    # 索引以 .ics 回读口径为准（UTC 瞬时 + 扩展字段），与 diff_with_source 保持逐字段一致。
+    return int(_calindex().refresh(workspace, ics.load_all_events(workspace), changed_uids=changed_uids))
 
 
 def _routine_events(

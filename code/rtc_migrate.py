@@ -76,6 +76,7 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+from collections.abc import Iterable
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -98,6 +99,7 @@ __all__ = [
     "INDEX_NAME",
     "index_path",
     "rebuild",
+    "refresh",
     "all_events",
     "get_event",
     "events_for_year",
@@ -767,6 +769,30 @@ def _source_events(workspace: Path) -> list[dict[str, Any]]:
     return ics.load_all_events(workspace)
 
 
+def _event_row(ev: dict[str, Any]) -> tuple[Any, ...]:
+    """事件定义 → ``calendar_events`` 一行（增量与全量共用，保证列口径一致）。"""
+    uid = str(ev["uid"])
+    return (
+        uid,
+        ev.get("kind"),
+        str(ev["start"]),
+        str(ev.get("end") or ""),
+        ev.get("rrule"),
+        ev.get("owner"),
+        ev.get("deadline"),
+        ev.get("status"),
+        ev.get("summary"),
+        json.dumps(ev.get("categories") or [], ensure_ascii=False),
+        json.dumps(ev.get("aliases") or [], ensure_ascii=False),
+        ev.get("tzid"),
+        ev.get("dtstamp"),
+        str(ev.get("rev")) if ev.get("rev") is not None else None,
+        str(ev.get("crossYear")) if ev.get("crossYear") else None,
+        json.dumps(ev, ensure_ascii=False),
+        _year_of(str(ev["start"])),
+    )
+
+
 def rebuild(workspace: Path) -> int:
     """从零扫描全部事件定义重建索引，返回灌入的事件条数。
 
@@ -780,36 +806,17 @@ def rebuild(workspace: Path) -> int:
         con.execute("DELETE FROM calendar_events")
         con.execute("DELETE FROM calendar_aliases")
         for ev in events_list:
-            uid = str(ev["uid"])
             con.execute(
                 """INSERT INTO calendar_events
                    (uid, kind, start, end, rrule, owner, deadline, status, summary,
                     categories, aliases, tzid, dtstamp, rev, cross_year, raw_json, source_year)
                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (
-                    uid,
-                    ev.get("kind"),
-                    str(ev["start"]),
-                    str(ev.get("end") or ""),
-                    ev.get("rrule"),
-                    ev.get("owner"),
-                    ev.get("deadline"),
-                    ev.get("status"),
-                    ev.get("summary"),
-                    json.dumps(ev.get("categories") or [], ensure_ascii=False),
-                    json.dumps(ev.get("aliases") or [], ensure_ascii=False),
-                    ev.get("tzid"),
-                    ev.get("dtstamp"),
-                    str(ev.get("rev")) if ev.get("rev") is not None else None,
-                    str(ev.get("crossYear")) if ev.get("crossYear") else None,
-                    json.dumps(ev, ensure_ascii=False),
-                    _year_of(str(ev["start"])),
-                ),
+                _event_row(ev),
             )
             for alias in ev.get("aliases") or []:
                 con.execute(
                     "INSERT OR IGNORE INTO calendar_aliases (alias, uid) VALUES (?,?)",
-                    (str(alias), uid),
+                    (str(alias), str(ev["uid"])),
                 )
         con.execute("COMMIT")
     except BaseException:
@@ -818,6 +825,57 @@ def rebuild(workspace: Path) -> int:
     finally:
         con.close()
     state_db.mirror_calendar_index(workspace)
+    return len(events_list)
+
+
+def refresh(
+    workspace: Path,
+    events_list: list[dict[str, Any]],
+    *,
+    changed_uids: Iterable[str] | None = None,
+) -> int:
+    """按变更集增量刷新派生索引，返回当前事件定义条数。
+
+    ``events_list`` 是调用方已读到的权威事件全集（复用同一次读取，不再重读整库）；
+    ``changed_uids`` 是发生增 / 删 / 改的 uid。省略时从现索引 ``raw_json`` 比对
+    得出变更集，同样只写入真正变化的 uid。索引缺失 / 镜像失效时退回 ``rebuild``。
+    """
+    by_uid = {str(ev["uid"]): ev for ev in events_list}
+    if changed_uids is None:
+        con = state_db.calendar_write_connection(workspace)
+        try:
+            existing = {
+                str(row["uid"]): row["raw_json"]
+                for row in con.execute("SELECT uid, raw_json FROM calendar_events")
+            }
+        except sqlite3.Error:
+            con.close()
+            return rebuild(workspace)
+        con.close()
+        changed = {uid for uid in existing if uid not in by_uid}
+        changed.update(
+            uid for uid, ev in by_uid.items() if existing.get(uid) != json.dumps(ev, ensure_ascii=False)
+        )
+        require_existing = False
+    else:
+        changed = {str(uid) for uid in changed_uids}
+        require_existing = True
+
+    upserts: list[tuple[Any, ...]] = []
+    aliases: list[tuple[str, str]] = []
+    for uid in changed:
+        ev = by_uid.get(uid)
+        if ev is not None:
+            upserts.append(_event_row(ev))
+            aliases.extend((str(alias), uid) for alias in ev.get("aliases") or [])
+    if state_db.apply_calendar_index_delta(
+        workspace,
+        upserts=upserts,
+        aliases=aliases,
+        deletes=sorted(changed),
+        require_existing=require_existing,
+    ):
+        return rebuild(workspace)
     return len(events_list)
 
 

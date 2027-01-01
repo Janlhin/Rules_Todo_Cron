@@ -2321,6 +2321,94 @@ def mirror_calendar_index(workspace: Path) -> None:
     _mirror_under_write_lock(workspace, CALINDEX_REL, path, reader, build)
 
 
+def _apply_calendar_delta(
+    con: sqlite3.Connection,
+    *,
+    upserts: list[tuple[Any, ...]],
+    aliases: list[tuple[str, str]],
+    deletes: list[str],
+    events_table: str,
+    aliases_table: str,
+) -> None:
+    """在统一库或镜像上只更新变更 uid 对应的行，不整表重写。"""
+    for i in range(0, len(deletes), 400):
+        chunk = deletes[i : i + 400]
+        marks = ",".join("?" for _ in chunk)
+        con.execute(f"DELETE FROM {events_table} WHERE uid IN ({marks})", chunk)
+        con.execute(f"DELETE FROM {aliases_table} WHERE uid IN ({marks})", chunk)
+    if upserts:
+        con.executemany(
+            f"""INSERT OR REPLACE INTO {events_table}(uid, kind, start, end, rrule, owner,
+                   deadline, status, summary, categories, aliases, tzid, dtstamp, rev,
+                   cross_year, raw_json, source_year)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            upserts,
+        )
+    if aliases:
+        con.executemany(f"INSERT OR IGNORE INTO {aliases_table}(alias, uid) VALUES(?,?)", aliases)
+
+
+def apply_calendar_index_delta(
+    workspace: Path,
+    *,
+    upserts: list[tuple[Any, ...]],
+    aliases: list[tuple[str, str]],
+    deletes: list[str],
+    require_existing: bool = False,
+) -> bool:
+    """把变更 uid 增量同步到统一库与兼容镜像；返回 True 表示需调用方退回全量重建。
+
+    镜像缺失或签名不匹配时按既有指纹口径重建镜像（不重复扫描两张表做增量写）。
+    """
+    path = workspace / CALINDEX_REL
+    con = prepare_write(workspace)
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        if require_existing and con.execute("SELECT 1 FROM calendar_events LIMIT 1").fetchone() is None:
+            con.execute("ROLLBACK")
+            return True
+        if upserts or deletes:
+            _apply_calendar_delta(
+                con,
+                upserts=upserts,
+                aliases=aliases,
+                deletes=deletes,
+                events_table="calendar_events",
+                aliases_table="calendar_aliases",
+            )
+            if not path.is_file() or _mirror_changed(con, CALINDEX_REL, path):
+                con.execute("ROLLBACK")
+                con.close()
+                mirror_calendar_index(workspace)
+                return False
+            mcon = sqlite3.connect(path, timeout=10.0)
+            try:
+                mcon.execute("BEGIN IMMEDIATE")
+                _apply_calendar_delta(
+                    mcon,
+                    upserts=upserts,
+                    aliases=aliases,
+                    deletes=deletes,
+                    events_table="events",
+                    aliases_table="aliases",
+                )
+                mcon.execute("COMMIT")
+            except BaseException:
+                mcon.rollback()
+                raise
+            finally:
+                mcon.close()
+            _mark_mirror(con, CALINDEX_REL, path)
+        con.execute("COMMIT")
+        return False
+    except BaseException:
+        with _suppress_rollback(con):
+            con.execute("ROLLBACK")
+        raise
+    finally:
+        con.close()
+
+
 def clear_calendar_index(workspace: Path) -> None:
     """清空派生索引并删掉兼容镜像（迁移回滚用）。"""
     con = connect(workspace, write=True)

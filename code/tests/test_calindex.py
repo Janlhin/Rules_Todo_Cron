@@ -8,13 +8,16 @@
 from __future__ import annotations
 
 import shutil
+import sqlite3
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "code"))
+import rtc_db as state_db  # noqa: E402
 import rtc_ics as ics  # noqa: E402
 import rtc_migrate as calindex  # noqa: E402
 
@@ -128,6 +131,98 @@ class CalindexCase(unittest.TestCase):
         with self.assertRaisesRegex(ics.IcsError, "2026.ics"):
             calindex.rebuild(self.ws)
         self.assertEqual(calindex.all_events(self.ws), before)
+
+    def _assert_mirror_matches_unified(self):
+        """兼容镜像与统一库逐表一致、且签名有效。"""
+        mirror = self.ws / state_db.CALINDEX_REL
+        con = state_db.connect(self.ws)
+        assert con is not None
+        try:
+            self.assertFalse(state_db._mirror_changed(con, state_db.CALINDEX_REL, mirror))
+            unified_events = [dict(r) for r in con.execute("SELECT * FROM calendar_events ORDER BY uid")]
+            unified_aliases = [
+                dict(r) for r in con.execute("SELECT * FROM calendar_aliases ORDER BY alias, uid")
+            ]
+        finally:
+            con.close()
+        mcon = sqlite3.connect(mirror)
+        mcon.row_factory = sqlite3.Row
+        try:
+            self.assertEqual(
+                [dict(r) for r in mcon.execute("SELECT * FROM events ORDER BY uid")],
+                unified_events,
+            )
+            self.assertEqual(
+                [dict(r) for r in mcon.execute("SELECT * FROM aliases ORDER BY alias, uid")],
+                unified_aliases,
+            )
+        finally:
+            mcon.close()
+
+    def test_refresh_incremental_only_touches_changed_uid(self):
+        """#430：按变更集刷新只改目标 uid，不整表 DELETE/INSERT，也不全量重建镜像。"""
+        calindex.rebuild(self.ws)
+        self._assert_mirror_matches_unified()
+        changed = {**self.events[0], "summary": "改名", "aliases": ["新别名"]}
+        updated = [changed, *self.events[1:]]
+        seen_sql: list[str] = []
+        real_prepare_write = state_db.prepare_write
+
+        class TrackingConnection:
+            def __init__(self, inner: sqlite3.Connection):
+                self._inner = inner
+
+            def execute(self, sql: str, *args: object, **kwargs: object):
+                seen_sql.append(sql.strip())
+                return self._inner.execute(sql, *args, **kwargs)
+
+            def executemany(self, sql: str, *args: object, **kwargs: object):
+                seen_sql.append(sql.strip())
+                return self._inner.executemany(sql, *args, **kwargs)
+
+            def __getattr__(self, name: str):
+                return getattr(self._inner, name)
+
+        with (
+            mock.patch.object(
+                state_db, "prepare_write", side_effect=lambda ws: TrackingConnection(real_prepare_write(ws))
+            ),
+            mock.patch.object(
+                state_db, "mirror_calendar_index", side_effect=AssertionError("不应全量重建镜像")
+            ),
+        ):
+            self.assertEqual(
+                calindex.refresh(self.ws, updated, changed_uids={str(changed["uid"])}),
+                len(updated),
+            )
+        self.assertEqual(calindex.get_event(self.ws, changed["uid"])["summary"], "改名")
+        self.assertEqual(calindex.find_uid(self.ws, "新别名"), changed["uid"])
+        self.assertIsNone(calindex.find_uid(self.ws, self.events[0]["aliases"][0]))
+        self.assertFalse(any("DELETE FROM calendar_events" in s and "WHERE" not in s for s in seen_sql))
+        self.assertFalse(any("DELETE FROM calendar_aliases" in s and "WHERE" not in s for s in seen_sql))
+        self._assert_mirror_matches_unified()
+
+    def test_refresh_without_changed_uids_detects_updates_and_deletes(self):
+        """未传变更集时按 raw_json 比对，同样只落真实差异。"""
+        calindex.rebuild(self.ws)
+        remaining = [{**self.events[2], "summary": "跨年改名"}]
+        ics.write_events(self.ws, remaining)
+        source = ics.load_all_events(self.ws)
+        self.assertEqual(calindex.refresh(self.ws, source), 1)
+        self.assertEqual(calindex.diff_with_source(self.ws), [])
+        self.assertEqual([e["uid"] for e in calindex.all_events(self.ws)], [source[0]["uid"]])
+        self._assert_mirror_matches_unified()
+
+    def test_refresh_rebuilds_missing_mirror(self):
+        """镜像被删或外部改动时退回全量同步镜像，签名与内容仍一致。"""
+        calindex.rebuild(self.ws)
+        for side in calindex.index_path(self.ws).parent.glob("calendar-index.db*"):
+            side.unlink()
+        changed = {**self.events[0], "summary": "改名"}
+        updated = [changed, *self.events[1:]]
+        self.assertEqual(calindex.refresh(self.ws, updated, changed_uids={str(changed["uid"])}), len(updated))
+        self.assertEqual(calindex.diff_with_source(self.ws), [])
+        self._assert_mirror_matches_unified()
 
 
 if __name__ == "__main__":
