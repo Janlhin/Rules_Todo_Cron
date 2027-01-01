@@ -36,6 +36,7 @@
 
 ### Fixed
 
+- 2027-01-02：只读命令（`now` / `status` / `status --context` / `checkup` / `report`）不再每次进程启动都全量重打 NTP（#459）：`set_persist_cache(False)` 只禁止写 `state/ntp-cache.json` / `state/ntp-health.json`，盘上已有缓存与健康台账照常可读（未显式设工作区时仍不读盘）；写命令同步落盘后 `cacheTtlSec=60` 内只读路径直接命中磁盘缓存、零网络探测，且不写盘（#372 语义不回退）；`now --json` / `status --json` / `checkup --json` 的 `clock` 块新增 `cache` 字段（bool，与 `clock` 子命令的 `cache` 同义，`cache == (source == "cache")`，见 `docs/contracts/ntp-clock.md` §6）；离线且缓存过期仍按只读降级口径返回 `calibrated=false`、不抛异常；补时钟层单测 4 例与 CLI 级只读命中回归 1 例。
 - 2026-12-31：任务导出视图迁出工作区根，改落在只读缓存 `state/export/tasks.md` 并置只读（#384 第 5 条）：安装器不再在工作区根部署 `tasks.md`；`rtc tasks migrate` 导入旧工作区根 `tasks.md` 后归档到 `state/legacy/`（重名加时间戳），旧文件仍在时导出在 stderr 提示去处；同步文档、技能与测试。
 - 2026-12-31：告警升级措辞区分「已响未确认」与「漏响（未响过）」（#384）：`escalation_notices` 把 `missed`（响过但没人确认 → 「已响未确认超过 30 分钟」）与 `never_fired`（整窗一次没响 → 「漏响（未响过）超过 30 分钟」，旧账本 `missed` 且 `fireCount == 0` 同义兼容）分开计数、分开成句，不再把响过的提醒说成「漏响」；`never_fired` 此前不进升级链，现在同样每轮提醒直到处理。
 - 2026-12-31：alarm-clock 技能 §1 明确「起了 / 起床了」的判定规则（#384）：正在响（`ringing`）或当天已过期未确认（`missed`）时说 = `ack`；窗口还没到点（`pending`）时说 = `cancel --window <id>`（只取消今天，不是 ack）；拿不准先 `rtc.py status --context`，取消错了当天可 `cancel --undo`。

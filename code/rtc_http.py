@@ -36,6 +36,8 @@
   其中 `now` 的 data.clock.calibrated 是强制字段（bool，必含，不缺省）：
     true  = 外部 NTP 校准正常；
     false = 外部 NTP 不可用，已降级本机墙钟（只读降级口径见 docs/ntp-clock.md §6）。
+  同块可选字段 data.clock.cache（bool，#459）：true = 本次读数来自缓存锚点推进
+  （含只读命令 TTL 内命中磁盘缓存），false = 非缓存；旧消费方可忽略。
   消费方（OpenPrism#266 /api/tzinfo）对缺失按 null 容错，缺字段不视为契约破坏；
   新增字段属向后兼容变更，不动 contractVersion 主版本。
 
