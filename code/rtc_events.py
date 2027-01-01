@@ -32,14 +32,11 @@ import rtc_clock
 UID_DOMAIN = "rtc-kit"
 DEFAULT_OWNER = "self"
 DEFAULT_OFFSET = "+08:00"
-EVENTS_RELATIVE = Path("state") / "events.json"
 
 __all__ = [
     "UID_DOMAIN",
     "DEFAULT_OWNER",
     "DEFAULT_OFFSET",
-    "EVENTS_RELATIVE",
-    "events_path",
     "new_uid",
     "compose_local_iso",
     "resolve_tz",
@@ -76,11 +73,6 @@ _DATE_TYPE_DAYS: dict[str, list[str]] = {
 }
 
 _ALL_WEEK = {"MO", "TU", "WE", "TH", "FR", "SA", "SU"}
-
-
-def events_path(workspace: Path) -> Path:
-    """旧影子账本路径：``<workspace>/state/events.json``（已不读写，仅供备份/迁移引用）。"""
-    return workspace / EVENTS_RELATIVE
 
 
 def new_uid() -> str:

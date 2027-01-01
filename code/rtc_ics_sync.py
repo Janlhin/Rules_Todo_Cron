@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
-"""rtc_ics_sync.py — 写路径与日历真相层同步。
+"""rtc_ics_sync.py — 窗口 → JSC 事件投影。
 
 D-030（L1 #414）起事件定义唯一真相是 JSCalendar 对象账本（``rtc.db`` 的
 ``events`` / ``event_aliases`` 表）：窗口级时刻表命令把 ``rules/routines.json``
 的窗口投影进 JSC 账本（``list`` / ``show`` / ``export`` 依赖它看到窗口）。
 
-- 默认路径不再读写 ``state/events.json`` 影子账本，也不再双写 ``calendar/*.ics``；
-  ``.ics`` 只是按需再生成的导出出口（``export --ics``）。旧 ``.ics`` 同步分支与
-  ``rebuild-ics`` 的重建逻辑待 L2b 删净。
+- 只投影窗口，不读写 ``state/events.json`` 影子账本，也不写 ``calendar/*.ics``；
+  ``.ics`` 只是按需再生成的导出出口（``export --ics``）。
 - 窗口投影按旧 id 别名命中已有 JSC 记录，沿用原 uid；时刻表里已消失的旧投影
   记录从账本摘掉；CLI 手建事件原样保留。
 - 同步失败不回滚已落账的事件账本 / 时刻表：下一次写命令重读后自愈。
@@ -46,69 +45,6 @@ def _ledger_index(state: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
         if isinstance(w, dict) and w.get("id"):
             out[str(w["id"])] = w
     return out
-
-
-def load_view(workspace: Path) -> list[dict[str, Any]]:
-    """list / export 共用读路径：只读 JSCalendar 对象账本（空库返回空列表）。"""
-    return store.load_catalog(workspace)
-
-
-def diff_shadow_vs_ics(workspace: Path) -> list[str]:
-    """旧影子账本 ↔ ``.ics`` 对账入口：JSC 账本是唯一真相，运行时不再对账。
-
-    ``.ics`` 只是导出出口，不再作为真相层参与对账，恒返回空清单；调用方（``export``）
-    的旧对账分支随 L2b 一起删除。
-    """
-    return []
-
-
-def _shadow_to_ics(ev: dict[str, Any], existing: dict[str, Any] | None) -> dict[str, Any]:
-    """影子事件 → ``.ics`` 真相层字典；已有记录保留身份与扩展字段。"""
-    prior = existing or {}
-    summary = ev.get("title") or ev.get("summary") or prior.get("summary")
-    out: dict[str, Any] = {
-        "uid": str(ev["uid"]),
-        "kind": ev.get("kind") or "once",
-        "start": str(ev["start"]),
-        "end": str(ev.get("end") or ev["start"]),
-        "rrule": ev.get("rrule"),
-        "owner": ev.get("owner") or "self",
-        "deadline": ev.get("deadline"),
-        "status": ev.get("status") or "scheduled",
-        "reminderPolicy": ev.get("reminderPolicy"),
-        "aliases": list(ev.get("aliases") or []),
-        "summary": summary,
-        "categories": list(prior.get("categories") or []),
-        "tzid": prior.get("tzid") or ev.get("tzid"),
-        "tzOffset": prior.get("tzOffset") or ev.get("tzOffset"),
-        "dtstamp": prior.get("dtstamp") or ev.get("updatedAt") or ev.get("createdAt"),
-        "unknown": list(prior.get("unknown") or []),
-        "rev": prior.get("rev", 0),
-    }
-    cross = prior.get("crossYear")
-    if cross:
-        out["crossYear"] = cross
-    return out
-
-
-def _remove_stale_year_files(workspace: Path, written: list[Path]) -> None:
-    """完整事件集合写回后，清掉不再有任何事件的旧年份 .ics，避免幽灵事件残留。"""
-    written_names = {p.name for p in written}
-    cal = ics.calendar_dir(workspace)
-    if not cal.exists():
-        return
-    for stale in cal.glob("*.ics"):
-        if stale.name not in written_names:
-            stale.unlink()
-
-
-def sync_envelope_to_ics(workspace: Path, envelope: dict[str, Any]) -> int:
-    """事件命令落账后返回 JSCalendar 账本的事件定义条数。
-
-    JSC 账本是事件定义唯一真相，``.ics`` 只是按需再生成的导出出口，运行时不再
-    双写 ``calendar/*.ics``，也不再维护派生日历索引。
-    """
-    return len(store.load_catalog(workspace))
 
 
 def _routine_events(
@@ -200,49 +136,10 @@ def _sync_routine_to_jsc(workspace: Path, routine: dict[str, Any], ref_day: date
         return len(envelope["events"])
 
 
-def _backfill_titles(envelope: dict[str, Any], truth_by_uid: dict[str, dict[str, Any]]) -> int:
-    """把 ``.ics`` 的 SUMMARY 回填进 legacy 影子事件的 ``title``；返回回填条数。
-
-    12-05 之前的影子账本不存标题，标题只在 ``.ics`` 的 SUMMARY 里。不同步回来，
-    ``list`` 会长期空白，标题对账也没得比。只补空标题，已有标题一律不动。
-    """
-    filled = 0
-    for ev in events.all_events(envelope):
-        if ev.get("title") or ev.get("summary"):
-            continue
-        prior = truth_by_uid.get(str(ev.get("uid") or ""))
-        summary = str((prior or {}).get("summary") or "").strip()
-        if summary:
-            ev["title"] = summary
-            filled += 1
-    return filled
-
-
-def rebuild_ics_from_shadow(workspace: Path) -> int:
-    """幂等：从影子账本整份重建 ``calendar/<YYYY>.ics``，清掉没有事件的陈旧年份文件。
-
-    - 沿用既有 ``uid`` / 别名 / 扩展字段（按 uid 命中旧记录保留身份），不重生。
-    - 序列化仍走 ``write_events``：临时文件 + ``os.replace`` + 快照 CAS；中途失败
-      不留半截 ``.ics``。
-    - 连跑两次产出的年份文件字节完全一致。
-    """
-    envelope = events.load_events(workspace, strict=True)
-    existing, snapshot = ics.load_all_events_with_snapshot(workspace)
-    by_uid = {str(e["uid"]): e for e in existing}
-    backfilled = _backfill_titles(envelope, by_uid)
-    if backfilled:
-        events.save_events(workspace, envelope)
-    merged = [_shadow_to_ics(ev, by_uid.get(str(ev["uid"]))) for ev in events.all_events(envelope)]
-    written = ics.write_events(workspace, merged, expected_snapshot=snapshot)
-    _remove_stale_year_files(workspace, written)
-    return len(merged)
-
-
 def sync_routine_windows_to_ics(workspace: Path, *, as_of: date | None = None) -> int:
     """窗口级时刻表改动后，把窗口投影同步进 JSCalendar 账本；返回事件条数。
 
-    全新空工作区从空信封起步直接投影，不报错、不写 stderr 噪声；旧 ``.ics`` 同步
-    分支已在 L1（#414）停用，待 L2b 删净。
+    全新空工作区从空信封起步直接投影，不报错、不写 stderr 噪声。
     """
     routine = _read_json(workspace / ROUTINE_REL)
     if not routine:
