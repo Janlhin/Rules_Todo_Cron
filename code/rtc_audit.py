@@ -42,6 +42,7 @@ import rtc_clock
 import rtc_core as core
 import rtc_db as state_db
 import rtc_logcontract as logcontract
+import rtc_profile as profile
 
 __all__ = [
     "AUDIT_NAME",
@@ -213,6 +214,7 @@ def record(
     reason: str | None = None,
     ts: datetime | None = None,
     strict: bool = False,
+    elapsed_ms: int | None = None,
 ) -> None:
     """追加一条审计记录。默认任何失败都只打 stderr，不阻断主操作；``strict=True`` 时上抛。
 
@@ -223,12 +225,17 @@ def record(
     ``target``：逻辑作用对象（窗口 id；账本级事件用 ``"-"``）。
     ``old`` / ``new``：变更前后的关键值（窗口定义 / 窗口运行时字段 / 账本摘要）。
     ``reason``：可空备注（如撤销打勾、冲突回滚），不写投递正文与个人信息。
+    ``elapsed_ms``：可选耗时；未传时取当前命令计时器的 elapsed_ms（无计时上下文则省略）。
 
     新记录走统一信封（见 ``docs/logging-contract.md``）：域字段落在 ``attributes``，
     同时投影到旧顶层键；既有读取路径不受影响。
     """
     try:
         stamp = ts or rtc_clock.now().astimezone()
+        if elapsed_ms is None:
+            timing = profile.current_timing()
+            if timing is not None:
+                elapsed_ms = timing.elapsed_ms()
         attributes: dict[str, Any] = {
             "target": target,
             "actor": _normalize_actor(actor),
@@ -237,6 +244,8 @@ def record(
             "new": deepcopy(new),
             "reason": reason,
         }
+        if elapsed_ms is not None:
+            attributes["elapsed_ms"] = elapsed_ms
         payload = logcontract.build_record(
             component=logcontract.COMPONENT_AUDIT,
             body=action,
@@ -248,6 +257,8 @@ def record(
         payload.update(logcontract.project_legacy(payload["component"], payload["attributes"]))
         payload["action"] = action
         payload["ts"] = payload["timestamp"]
+        if elapsed_ms is not None:
+            payload["elapsed_ms"] = elapsed_ms
         _append_line(payload)
     except (OSError, ValueError, TypeError, sqlite3.Error, core.Conflict) as e:
         if strict:

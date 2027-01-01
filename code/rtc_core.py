@@ -49,6 +49,7 @@ import rtc_ics_sync as ics_sync
 import rtc_logcontract as logcontract
 import rtc_metrics as metrics
 import rtc_occurrence as occurrence
+import rtc_profile as profile
 import rtc_query as query
 import rtc_recovery as recovery
 import rtc_remote_sync as remote_sync
@@ -589,6 +590,19 @@ def atomic_write(
     *,
     on_published: Callable[[], None] | None = None,
 ) -> str:
+    """CAS 写入入口；分阶段计时把这一整个锁内提交记为「CAS 写」。"""
+    with profile.phase(profile.PHASE_CAS):
+        return _atomic_write_impl(path, data, expected_rev, expected_digest, on_published=on_published)
+
+
+def _atomic_write_impl(
+    path: Path,
+    data: dict[str, Any],
+    expected_rev: int | None,
+    expected_digest: str | None = None,
+    *,
+    on_published: Callable[[], None] | None = None,
+) -> str:
     """写入前比对 rev 与内容摘要；不一致则抛 Conflict，绝不覆盖别人的写入。
 
     rev 适合程序自己写的账本；摘要适合人会手改的配置文件（时刻表）。
@@ -863,18 +877,19 @@ def load_routine(read_only: bool = False) -> dict[str, Any]:
     契约违规（未知字段）不触发自愈：那不是文件损坏，拿底稿覆盖只会把用户
     刚写下的意图一起抹掉，而用户还以为自己已经关掉了提醒。
     """
-    try:
-        return _validate_routine()
-    except ContractViolation:
-        raise
-    except Validation:
-        if read_only:
+    with profile.phase(profile.PHASE_LOAD):
+        try:
+            return _validate_routine()
+        except ContractViolation:
             raise
-        notice = _restore_from_last_backup()
-        if not notice:
-            raise
-        NOTICES.append(notice)
-        return _validate_routine()
+        except Validation:
+            if read_only:
+                raise
+            notice = _restore_from_last_backup()
+            if not notice:
+                raise
+            NOTICES.append(notice)
+            return _validate_routine()
 
 
 def _validate_routine() -> dict[str, Any]:
@@ -975,17 +990,18 @@ def _load_alarm_slot(slot: str, path: Path) -> Any:
 
 
 def load_state() -> dict[str, Any] | None:
-    if not _state_exists("current"):
-        return None
-    state = _load_alarm_slot("current", STATE)
-    if not isinstance(state, dict):
-        raise Validation(
-            f"{STATE} 顶层应是对象（{{…}}），实际是 {type(state).__name__}；"
-            f"该文件未被改动，请从 state 备份恢复"
-        )
-    if not isinstance(state.get("windows") or [], list):
-        raise Validation(f"{STATE} 的 windows 应是数组；该文件未被改动")
-    return state
+    with profile.phase(profile.PHASE_LOAD):
+        if not _state_exists("current"):
+            return None
+        state = _load_alarm_slot("current", STATE)
+        if not isinstance(state, dict):
+            raise Validation(
+                f"{STATE} 顶层应是对象（{{…}}），实际是 {type(state).__name__}；"
+                f"该文件未被改动，请从 state 备份恢复"
+            )
+        if not isinstance(state.get("windows") or [], list):
+            raise Validation(f"{STATE} 的 windows 应是数组；该文件未被改动")
+        return state
 
 
 def _state_exists(slot: str) -> bool:
@@ -5834,7 +5850,8 @@ def _sync_routine_truth_if_writer(func: Callable[..., int], args: argparse.Names
     if func in (cmd_cancel, cmd_complete) and (getattr(args, "uid", None) or getattr(args, "alias", None)):
         return
     try:
-        ics_sync.sync_routine_windows_to_ics(WORKSPACE)
+        with profile.phase(profile.PHASE_INDEX):
+            ics_sync.sync_routine_windows_to_ics(WORKSPACE)
     except (ics.IcsError, ics.IcsConflict, Conflict, OSError) as e:
         print(f"routine: .ics 同步失败（{type(e).__name__}: {e}），下次写命令自愈", file=sys.stderr)
 
@@ -5852,6 +5869,11 @@ def _add_force_handedit_flag(parser: argparse.ArgumentParser) -> None:
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="rtc", description="Rules_Todo_Cron 确定性核心")
     p.add_argument("--workspace", default=None)
+    p.add_argument(
+        "--timing",
+        action="store_true",
+        help="向 stderr 输出分阶段耗时（等同环境变量 RTC_PROFILE=1；默认关闭）",
+    )
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sp = sub.add_parser("plan", help="生成今天账本；默认顺手预排明天")
@@ -6322,6 +6344,17 @@ def main(argv: list[str] | None = None) -> int:
     sr.add_argument("--status", action="store_true", help="看上次同步结果（state/.remote-sync-last.json）")
     sr.set_defaults(func=remote_sync.cmd_remote_sync)
 
+    # 允许 --timing 出现在子命令之后（rtc.py create --timing）；顶层 --timing 同样有效。
+    # 用独立 dest + default=None，避免子命令缺省值覆盖顶层开关。
+    for parser in sub.choices.values():
+        parser.add_argument(
+            "--timing",
+            dest="timing_cmd",
+            action="store_true",
+            default=None,
+            help="向 stderr 输出分阶段耗时（等同 RTC_PROFILE=1）",
+        )
+
     args = p.parse_args(argv)
     prev_test_now: datetime | None = None
     froze_test_now = False
@@ -6339,16 +6372,17 @@ def main(argv: list[str] | None = None) -> int:
             prev_test_now = rtc_clock._TEST_NOW
             rtc_clock.set_test_now(args.now, force=True)
             froze_test_now = True
-        try:
-            rc = cast(int, args.func(args))
-            if rc == 0 and not getattr(args, "dry_run", False):
-                _sync_routine_truth_if_writer(args.func, args)
-            return rc
-        finally:
-            # --now 只作用于本次进程内调用；进程内连续跑多个命令/测试时不能污染后续调用。
-            if froze_test_now:
-                prev_iso = prev_test_now.isoformat() if prev_test_now is not None else None
-                rtc_clock.set_test_now(prev_iso, force=True)
+        with profile.timing_context(emit=profile.enabled(args)):
+            try:
+                rc = cast(int, args.func(args))
+                if rc == 0 and not getattr(args, "dry_run", False):
+                    _sync_routine_truth_if_writer(args.func, args)
+                return rc
+            finally:
+                # --now 只作用于本次进程内调用；进程内连续跑多个命令/测试时不能污染后续调用。
+                if froze_test_now:
+                    prev_iso = prev_test_now.isoformat() if prev_test_now is not None else None
+                    rtc_clock.set_test_now(prev_iso, force=True)
     except Validation as e:
         print(f"校验失败：{e}", file=sys.stderr)
         return 3
