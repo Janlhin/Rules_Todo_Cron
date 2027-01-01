@@ -25,7 +25,6 @@ os.environ.setdefault("RTC_TEST", "1")
 import rtc_audit as audit  # noqa: E402
 import rtc_channel as channel  # noqa: E402
 import rtc_core as core  # noqa: E402
-import rtc_db as state_db  # noqa: E402
 import rtc_due_wake as due_wake  # noqa: E402
 import rtc_logcontract as contract  # noqa: E402
 
@@ -78,16 +77,15 @@ class AuditJsonlCase(unittest.TestCase):
 
     def test_verify_stream_does_not_report_false_half_line(self):
         audit.record("ack", "wake", actor="user", source="ack", reason=SEPS_TEXT, strict=True)
-        report = contract.verify_stream(audit.audit_path(), contract.COMPONENT_AUDIT)
+        rows = [json.dumps(e, ensure_ascii=False) for e in audit.read_events()]
+        report = contract.verify_stream(rows, contract.COMPONENT_AUDIT)
         self.assertTrue(report.ok, [d.message for d in report.defects])
         self.assertEqual(report.records, 1)
 
     def test_verify_stream_blank_lines_do_not_produce_entries(self):
         audit.record("ack", "wake", actor="user", source="ack", reason="ok", strict=True)
-        path = audit.audit_path()
-        with path.open("a", encoding="utf-8") as fh:
-            fh.write("\n\n\n")
-        report = contract.verify_stream(path, contract.COMPONENT_AUDIT)
+        rows = ["", *[json.dumps(e, ensure_ascii=False) for e in audit.read_events()], "", "   "]
+        report = contract.verify_stream(rows, contract.COMPONENT_AUDIT)
         self.assertTrue(report.ok, [d.message for d in report.defects])
         self.assertEqual(report.records, 1, "连续空行不能算成空记录")
 
@@ -127,44 +125,6 @@ class DueWakeLogCase(unittest.TestCase):
             logs = due_wake._read_logs(ws)
             self.assertEqual(len(logs), 1)
             self.assertEqual(logs[0]["note"], SEPS_TEXT)
-
-
-class DbLegacyParserCase(unittest.TestCase):
-    def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="rtc-381-db-"))
-
-    def tearDown(self):
-        shutil.rmtree(self.tmp, ignore_errors=True)
-
-    def test_parse_delivery_legacy(self):
-        path = self.tmp / "delivery.log"
-        path.write_text(
-            json.dumps({"result": "ok", "detail": SEPS_TEXT}, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
-        rows = state_db._parse_delivery_legacy(path)
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["detail"], SEPS_TEXT)
-
-    def test_parse_audit_legacy(self):
-        path = self.tmp / "audit.jsonl"
-        path.write_text(
-            json.dumps({"action": "ack", "target": "wake", "reason": SEPS_TEXT}, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
-        rows = state_db._parse_audit_legacy(path)
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["reason"], SEPS_TEXT)
-
-    def test_parse_timeread_legacy(self):
-        path = self.tmp / "time-read.jsonl"
-        path.write_text(
-            json.dumps({"source": "ntp", "note": SEPS_TEXT}, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
-        rows = state_db._parse_timeread_legacy(path)
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["note"], SEPS_TEXT)
 
 
 if __name__ == "__main__":

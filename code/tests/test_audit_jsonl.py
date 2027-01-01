@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""audit.jsonl 写入层回归测试：字段、不可变、并发追加、失败不阻断。
+"""rtc.db 审计表写入层回归测试：字段、不可变、并发追加、失败不阻断。
 
 回放重建用例见本文件后半段（replay 相关）。
 
@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import hashlib
 import io
 import json
 import os
@@ -46,11 +45,8 @@ class AuditWriterCase(unittest.TestCase):
         audit.core.WORKSPACE = self.old_ws
         shutil.rmtree(self.ws, ignore_errors=True)
 
-    def read_lines(self) -> list[str]:
-        p = audit.audit_path()
-        if not p.exists():
-            return []
-        return p.read_text(encoding="utf-8").splitlines()
+    def read_events(self) -> list[dict]:
+        return audit.read_events()
 
     def test_record_writes_one_line_with_required_fields(self):
         audit.record(
@@ -72,12 +68,13 @@ class AuditWriterCase(unittest.TestCase):
         self.assertEqual(e["old"]["fireCount"], 2)
         self.assertEqual(e["new"]["state"], "acked")
         self.assertEqual(e["reason"], "用户确认")
-        # timestamp 必须带时区偏移，可被契约解析器解析回 datetime
         ts = lc.parse_timestamp(e["timestamp"])
         self.assertIsNotNone(ts.tzinfo)
         self.assertEqual(e["ts"], e["timestamp"])
 
-    def test_old_lines_are_byte_immutable(self):
+    def test_appended_rows_keep_prior_rows_immutable(self):
+        import rtc_db as state_db
+
         audit.record("add", "wake", actor=audit.ACTOR_USER, source="add-window", new={"id": "wake"})
         audit.record(
             "set-time",
@@ -87,68 +84,11 @@ class AuditWriterCase(unittest.TestCase):
             old={"start": "07:00"},
             new={"start": "07:10"},
         )
-        before = self.read_lines()
-        prefix_hash = hashlib.sha256("\n".join(before).encode("utf-8")).hexdigest()
-
+        before = state_db.read_audit(self.ws)
         audit.record("ack", "wake", actor=audit.ACTOR_USER, source="ack", new={"state": "acked"})
-        after = self.read_lines()
+        after = state_db.read_audit(self.ws)
         self.assertEqual(len(after), 3)
-        # 前两行逐字节不变：追加只动文件尾部，不重写既有行。
-        self.assertEqual(after[:2], before)
-        self.assertEqual(hashlib.sha256("\n".join(after[:2]).encode("utf-8")).hexdigest(), prefix_hash)
-
-    def test_rotation_compresses_and_read_events_spans_archives(self):
-        old = os.environ.get("RTC_AUDIT_MAX_BYTES")
-        os.environ["RTC_AUDIT_MAX_BYTES"] = "1"
-        try:
-            stamps = [
-                datetime.fromisoformat("2026-12-01T10:00:00+08:00"),
-                datetime.fromisoformat("2026-12-01T10:01:00+08:00"),
-                datetime.fromisoformat("2026-12-01T10:02:00+08:00"),
-            ]
-            for i, tag in enumerate(("first", "second", "third")):
-                audit.record(
-                    "plan",
-                    "-",
-                    actor=audit.ACTOR_PROGRAM,
-                    source="plan",
-                    new={"tag": tag},
-                    ts=stamps[i],
-                )
-            archives = audit.archive_paths()
-            self.assertEqual(len(archives), 2, "前两条应各触发一次压缩轮转")
-            self.assertTrue(all(p.suffix == ".gz" for p in archives))
-            self.assertEqual(len(self.read_lines()), 1, "当前文件只留最后一条")
-            events = audit.read_events()
-            self.assertEqual([e["new"]["tag"] for e in events], ["first", "second", "third"])
-            with open(archives[0], "rb") as fh:
-                self.assertEqual(fh.read(2), b"\x1f\x8b", "必须是 gzip 压缩分片")
-        finally:
-            if old is None:
-                os.environ.pop("RTC_AUDIT_MAX_BYTES", None)
-            else:
-                os.environ["RTC_AUDIT_MAX_BYTES"] = old
-
-    def test_rotation_failure_keeps_writing_current_file(self):
-        old = os.environ.get("RTC_AUDIT_MAX_BYTES")
-        os.environ["RTC_AUDIT_MAX_BYTES"] = "1"
-        real_rotate = audit._rotate_locked
-
-        def broken(_p, _stamp):
-            raise OSError("disk full")
-
-        audit._rotate_locked = broken
-        try:
-            audit.record("plan", "-", actor=audit.ACTOR_PROGRAM, source="plan", new={"n": 1})
-            audit.record("plan", "-", actor=audit.ACTOR_PROGRAM, source="plan", new={"n": 2})
-            self.assertEqual(len(self.read_lines()), 2, "轮转失败不能丢当前文件的行")
-            self.assertEqual(audit.archive_paths(), [])
-        finally:
-            audit._rotate_locked = real_rotate
-            if old is None:
-                os.environ.pop("RTC_AUDIT_MAX_BYTES", None)
-            else:
-                os.environ["RTC_AUDIT_MAX_BYTES"] = old
+        self.assertEqual(after[:2], before, "既有行不得被重写")
 
     def test_unknown_actor_normalized_not_raised(self):
         audit.record("plan", "-", actor="external", source="plan", new={"rev": 1})
@@ -156,27 +96,26 @@ class AuditWriterCase(unittest.TestCase):
         self.assertEqual(e["actor"], "program")
 
     def test_write_failure_does_not_block_main_operation(self):
-        # 把 state 路径压成一个普通文件：parent.mkdir 会失败，追加抛 OSError。
         blocker = self.ws / "state"
         shutil.rmtree(blocker)
         blocker.write_text("not-a-directory", encoding="utf-8")
-        # record 必须自己接住异常，不向上抛。
         audit.record("plan", "-", actor=audit.ACTOR_PROGRAM, source="plan", new={"rev": 1})
-        self.assertFalse(audit.audit_path().exists())
+        self.assertFalse((blocker / "rtc.db").exists())
 
     def test_lock_conflict_does_not_block_main_operation(self):
-        """审计锁冲突也必须止步于审计边界，不能把主操作带崩。"""
-        real_lock = core._exclusive_file_lock
+        import rtc_db as state_db
 
-        def conflicting_lock(_path):
+        real_append = state_db.append_audit_event
+
+        def conflicted(_ws, _payload):
             raise core.Conflict("审计锁被并发占用")
 
-        core._exclusive_file_lock = conflicting_lock
+        state_db.append_audit_event = conflicted
         try:
             audit.record("due", "wake", actor=audit.ACTOR_PROGRAM, source="due", new={"rev": 1})
         finally:
-            core._exclusive_file_lock = real_lock
-        self.assertEqual(self.read_lines(), [])
+            state_db.append_audit_event = real_append
+        self.assertEqual(audit.read_events(), [])
 
     def test_concurrent_multiprocess_append_no_torn_lines(self):
         env = dict(os.environ, RTC_WORKSPACE=str(self.ws), PYTHONIOENCODING="utf-8", RTC_TEST="1")
@@ -200,15 +139,14 @@ class AuditWriterCase(unittest.TestCase):
                     errors="replace",
                 )
             )
-        for p in procs:
-            p.wait()
-            self.assertEqual(p.returncode, 0, p.stderr or p.stdout)
-            p.stdout.close()
-            p.stderr.close()
+        for proc in procs:
+            proc.wait()
+            self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+            proc.stdout.close()
+            proc.stderr.close()
 
         events = audit.read_events()
         self.assertEqual(len(events), CONCURRENCY_PROCS * CONCURRENCY_PER_PROC)
-        # 100% 可解析：read_events 已逐行 json.loads；再断言每条关键字段齐全。
         seen: set[tuple[int, int]] = set()
         for e in events:
             self.assertIn(e["action"], {"probe"})
@@ -218,8 +156,10 @@ class AuditWriterCase(unittest.TestCase):
         self.assertEqual(len(seen), CONCURRENCY_PROCS * CONCURRENCY_PER_PROC)
 
     def test_no_absolute_path_or_token_in_record(self):
+        import rtc_db as state_db
+
         audit.record("add", "wake", actor=audit.ACTOR_USER, source="add-window", new={"id": "wake"})
-        raw = audit.audit_path().read_text(encoding="utf-8")
+        raw = json.dumps(state_db.read_audit(self.ws), ensure_ascii=False)
         self.assertNotIn("C:\\", raw)
         self.assertNotIn("/home/", raw)
         self.assertNotIn("token", raw.lower())
@@ -285,8 +225,9 @@ class AuditReplayCase(unittest.TestCase):
         return p.returncode, p.stdout, p.stderr
 
     def read_state(self) -> dict:
-        p = self.ws / "state" / "alarms.json"
-        return json.loads(p.read_text(encoding="utf-8"))
+        import rtc_db as state_db
+
+        return state_db.read_alarm_state(self.ws, "current") or {}
 
     def read_routine(self) -> dict:
         p = self.ws / "rules" / "routines.json"
@@ -607,20 +548,26 @@ class AuditExpiryOnPreRemindTickCase(unittest.TestCase):
         old_ws = core.WORKSPACE
         core.set_workspace(self.ws)
         self.addCleanup(core.set_workspace, old_ws)
-        orig = core.atomic_write
+        orig = core.write_alarm_slot
 
-        def conflicting(path, data, expected_rev=None, expected_digest=None):
-            if path == core.STATE:
+        def conflicting(slot, data, *, expected_rev=None, expected_digest=None, on_published=None):
+            if slot == "current":
                 raise core.Conflict("injected: pre-remind tick conflict")
-            return orig(path, data, expected_rev, expected_digest)
+            return orig(
+                slot,
+                data,
+                expected_rev=expected_rev,
+                expected_digest=expected_digest,
+                on_published=on_published,
+            )
 
-        core.atomic_write = conflicting
+        core.write_alarm_slot = conflicting
         try:
             out, err = io.StringIO(), io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 rc = core.cmd_due(argparse.Namespace(now=tick))
         finally:
-            core.atomic_write = orig
+            core.write_alarm_slot = orig
         self.assertEqual(rc, 0)
         self.assertEqual(out.getvalue(), "", "冲突 tick 不得投递")
         self.assertIn("写入冲突", err.getvalue())
@@ -750,20 +697,26 @@ class AuditExpiryOnLadderTickCase(unittest.TestCase):
         old_ws = core.WORKSPACE
         core.set_workspace(self.ws)
         self.addCleanup(core.set_workspace, old_ws)
-        orig = core.atomic_write
+        orig = core.write_alarm_slot
 
-        def conflicting(path, data, expected_rev=None, expected_digest=None):
-            if path == core.STATE:
+        def conflicting(slot, data, *, expected_rev=None, expected_digest=None, on_published=None):
+            if slot == "current":
                 raise core.Conflict("injected: ladder tick conflict")
-            return orig(path, data, expected_rev, expected_digest)
+            return orig(
+                slot,
+                data,
+                expected_rev=expected_rev,
+                expected_digest=expected_digest,
+                on_published=on_published,
+            )
 
-        core.atomic_write = conflicting
+        core.write_alarm_slot = conflicting
         try:
             out, err = io.StringIO(), io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 rc = core.cmd_due(argparse.Namespace(now=self.TICK))
         finally:
-            core.atomic_write = orig
+            core.write_alarm_slot = orig
         self.assertEqual(rc, 0)
         self.assertEqual(out.getvalue(), "", "冲突 tick 不得投递阶梯提醒")
         self.assertIn("写入冲突", err.getvalue())
@@ -786,8 +739,8 @@ class AuditExpiryOnLadderTickCase(unittest.TestCase):
         self.assertNotIn("ladderFired", self.window(actual, "draft"))
 
 
-class TestArchiveAndTimestampRegression(unittest.TestCase):
-    """#367 轮转分片接线 / 备份 / 校验，#370 RFC 9557 时间戳回放。"""
+class TestAuditTableRegression(unittest.TestCase):
+    """#370 RFC 9557 时间戳回放 + 审计表结构校验。"""
 
     def setUp(self):
         import rtc_core as core
@@ -802,56 +755,28 @@ class TestArchiveAndTimestampRegression(unittest.TestCase):
         self.core.WORKSPACE = self.old_ws
         shutil.rmtree(self.ws, ignore_errors=True)
 
-    def read_lines(self) -> list[str]:
-        p = audit.audit_path()
-        return p.read_text(encoding="utf-8").splitlines() if p.exists() else []
-
-    def test_rotation_syncs_to_rtc_db_backup_and_verify(self):
-        import rtc_archive as archive
+    def test_audit_table_rows_verify_clean_and_no_gz_shards(self):
         import rtc_db as state_db
 
-        old = os.environ.get("RTC_AUDIT_MAX_BYTES")
-        os.environ["RTC_AUDIT_MAX_BYTES"] = "1"
-        try:
-            stamps = [datetime.fromisoformat(f"2026-12-01T10:0{i}:00+08:00") for i in (0, 1, 2)]
-            for i, tag in enumerate(("first", "second", "third")):
-                audit.record(
-                    "plan", "-", actor=audit.ACTOR_PROGRAM, source="plan", new={"tag": tag}, ts=stamps[i]
-                )
-            shards = audit.archive_paths()
-            self.assertEqual(len(shards), 2)
-            self.assertNotEqual(shards[0].name, shards[1].name, "同秒多次轮转也不能撞名")
-            self.assertRegex(shards[0].name, r"audit-\d{8}T\d{6}-\d{6}-[0-9a-f]{8}\.jsonl\.gz")
-            self.assertEqual(
-                [r["new"]["tag"] for r in state_db.read_audit(self.ws)], ["first", "second", "third"]
+        stamps = [datetime.fromisoformat(f"2026-12-01T10:0{i}:00+08:00") for i in (0, 1, 2)]
+        for i, tag in enumerate(("first", "second", "third")):
+            audit.record(
+                "plan", "-", actor=audit.ACTOR_PROGRAM, source="plan", new={"tag": tag}, ts=stamps[i]
             )
-            self.assertEqual([e["new"]["tag"] for e in audit.read_events()], ["first", "second", "third"])
-            member_rels = {rel for _, rel in archive._regular_members()}
-            for shard in shards:
-                self.assertIn(f"state/archive/{shard.name}", member_rels)
-            report = lc.verify_stream(audit.audit_path(), lc.COMPONENT_AUDIT)
-            self.assertTrue(report.ok, [d.message for d in report.defects])
-            self.assertEqual(report.records, 3)
-        finally:
-            if old is None:
-                os.environ.pop("RTC_AUDIT_MAX_BYTES", None)
-            else:
-                os.environ["RTC_AUDIT_MAX_BYTES"] = old
-
-    def test_bad_gzip_shard_tolerated_by_read_events_and_verify(self):
-        audit.record("plan", "-", actor=audit.ACTOR_PROGRAM, source="plan", new={"tag": "alive"})
-        archive_dir = self.ws / "state" / "archive"
-        archive_dir.mkdir(parents=True, exist_ok=True)
-        (archive_dir / "audit-20261201T100000-000009-deadbeef.jsonl.gz").write_bytes(b"not gzip")
-        with contextlib.redirect_stderr(io.StringIO()) as err:
-            events = audit.read_events()
-            report = lc.verify_stream(audit.audit_path(), lc.COMPONENT_AUDIT)
-        self.assertEqual([e["new"]["tag"] for e in events], ["alive"])
-        self.assertIn("archive-gzip", {d.code for d in report.defects})
-        self.assertIn("分片", err.getvalue())
+        self.assertEqual(
+            [r["new"]["tag"] for r in state_db.read_audit(self.ws)], ["first", "second", "third"]
+        )
+        self.assertEqual([e["new"]["tag"] for e in audit.read_events()], ["first", "second", "third"])
+        rows = [json.dumps(r, ensure_ascii=False) for r in state_db.read_audit(self.ws)]
+        report = lc.verify_stream(rows, lc.COMPONENT_AUDIT)
+        self.assertTrue(report.ok, [d.message for d in report.defects])
+        self.assertEqual(report.records, 3)
+        self.assertFalse((self.ws / "state" / "archive").exists())
 
     def test_real_record_rfc9557_replay_and_diagnostic(self):
         from zoneinfo import ZoneInfo
+
+        import rtc_db as state_db
 
         at = datetime(2026, 12, 21, 8, 0, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
         audit.record(
@@ -862,10 +787,10 @@ class TestArchiveAndTimestampRegression(unittest.TestCase):
             new={"version": 1, "rev": 3, "windows": [{"id": "wake", "state": "pending"}]},
             ts=at,
         )
-        self.assertIn("[Asia/Shanghai]", self.read_lines()[0])
+        raw = json.dumps(state_db.read_audit(self.ws)[0], ensure_ascii=False)
+        self.assertIn("[Asia/Shanghai]", raw)
         events = audit.read_events()
         self.assertEqual(len(events), 1)
-        # 用真实 record() 写出的 [IANA] 信封按时点回放，不得丢事件。
         rebuilt = audit.replay_state(events, at=at.isoformat())
         self.assertEqual(rebuilt["rev"], 3)
         self.assertEqual(rebuilt["windows"][0]["id"], "wake")
