@@ -1758,11 +1758,13 @@ def write_jsc_store(workspace: Path, envelope: dict[str, Any]) -> None:
         if isinstance(envelope.get("version"), (int, str)):
             _set_meta(con, "jsc_version", str(envelope["version"]))
         _set_meta(con, "jsc_initialized", "1")
-        payload = json.dumps(envelope, ensure_ascii=False, indent=2) + "\n"
         tmp = _tmp_path(path, prefix=".jsc.")
         try:
-            with tmp.open("wb") as fh:
-                fh.write(payload.encode("utf-8"))
+            # 流式写出 indent JSON：不把整份信封同时驻留为 str + bytes + 对象树（#438）。
+            # 与 json.dumps(..., ensure_ascii=False, indent=2) + "\n" 字节级等价。
+            with tmp.open("w", encoding="utf-8", newline="\n") as fh:
+                json.dump(envelope, fh, ensure_ascii=False, indent=2)
+                fh.write("\n")
                 fh.flush()
                 os.fsync(fh.fileno())
             os.replace(tmp, path)
