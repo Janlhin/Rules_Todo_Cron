@@ -1,6 +1,6 @@
 # 治理与工具链决策
 
-仓库治理规则与工程工具链（根目录白名单、静态检查、覆盖率、死代码与重复代码门禁、锁协议）的决策条目：D-001 ~ D-011、D-026、D-027。完整决策索引见根目录 [DECISIONS.md](../../DECISIONS.md)。条目追加式、只增不改。
+仓库治理规则与工程工具链（根目录白名单、静态检查、覆盖率、死代码与重复代码门禁、锁协议、分支保护管理员豁免）的决策条目：D-001 ~ D-011、D-026、D-027、D-029、D-030。完整决策索引见根目录 [DECISIONS.md](../../DECISIONS.md)。条目追加式、只增不改。
 
 ## D-001 根目录实行白名单
 
@@ -141,3 +141,17 @@
 - **被否决**：① 归并 `rtc_core.py` 等热路径大模块——开放 PR 正在改、且拆分本身仍是正确边界；② 为归并引入兼容 shim 再导出——vulture 死代码门禁会命中，直接更新 importer 更干净。
 - **影响**：`code/` 模块数 39 → 36；`code/README.md` 模块表、相关测试导入与 `docs/runbooks/RESTORE.md` 命令同步；Hermes `rtc-due` / one-shot script 重装后生效。
 - **复审条件**：热路径禁区模块的开放 PR 全部合入后，若 `rtc_core.py` 仍持续膨胀，再评估按域二次拆分。
+
+## D-030 单人维护期间有意豁免管理员受 main 分支保护约束（#450）
+
+- **日期**：2027-01-02
+- **事实**：main 分支保护已启用必需 1 个 approving review、dismiss stale reviews、禁 force push 与禁删除；但 `enforce_admins.enabled = false`（Include administrators 未开启）。仓库唯一写入者即管理员，因此必需评审对实际会推送 main 的账号不生效，保护实际依赖作者自觉维持（抽查 main 最近 60 条非 merge 提交，全部可经 `commits/{sha}/pulls` 关联到已合并 PR）。
+- **决策**：单人维护期间有意豁免管理员受 main 分支保护的必需评审约束（不启用 `enforce_admins`），以「PR 纪律 + CI push 触发门禁 + 直推 main 事后审计清单」三层替代约束兜底。其余保护项（必需 1 approve、dismiss stale reviews、禁 force push / 删除）保持不变，不放宽任何本地钩子、CI 与校验通道（沿用 AGENTS.md「校验冗余只增不减」）。
+- **理由**：单人维护没有第二个可自评 approve 的账号；开启 `enforce_admins` 后，管理员身份的常规维护与紧急修复将无法推送，形成事实阻塞。与其配置一条必然被绕过的强制规则，不如显式登记豁免并用可检查的替代约束兜底。
+- **替代约束**：
+  1. **变更默认来自 PR**：以 PR 为默认合并路径；管理员确需直推 main 时，事后按第 3 条逐项审计并留痕，不得把直推常态化。
+  2. **CI push 触发门禁**：`.github/workflows/tests.yml` 在 `push`（main）与 `pull_request` 两条触发上均执行 `static`（`scripts/verify.ps1 -Fast`）与 `test` 矩阵（`scripts/verify.ps1 -SkipStatic`）；本地提交由 `.husky` 经 `scripts/hooks/*.ps1` 转发 `verify.ps1 -Fast`。任何推送都同时受本地钩子与 CI 静态/测试门禁约束。
+  3. **直推 main 事后审计清单**：每次直推后逐项核对 ① 推送者、时间与目标 sha；② 是否关联已合并 PR（无 PR 时写明原因并补登记）；③ CI `static` 与 `test` 是否全绿；④ 变更内容与预期是否一致。发现未过 CI、无 PR 且无说明或内容异常时，立即在 main 上提交修复/回退并留痕，不得静默放过。
+- **被否决**：① 直接开启 `enforce_admins`——单人维护无第二审批者，会阻塞全部推送，且易诱导为过门禁而共享/借用账号；② 沉默维持现状——不登记豁免会让保护缺口被误认为配置已生效，正是 issue #450 指出的风险；③ 用事后审计替代 CI push 门禁或关闭任何一条校验通道——审计只能发现已发生的直推，不能拦截缺陷。
+- **影响**：GitHub `main` 分支保护 `enforce_admins` 配置（本轮仅登记决策，不修改仓库设置）；[SECURITY.md](../../SECURITY.md) 已知缺口交叉引用；`docs/decisions/governance.md` 与 [DECISIONS.md](../../DECISIONS.md) D-030。
+- **复审条件 / 失效条件**：一旦引入第二名维护者、或给协作者与 CI 机器人授予 main 写入权限，必须在授权之前（最迟同一时刻）开启 `enforce_admins`（Include administrators）并立即关闭本旁路；管理员凭据疑似泄露或出现一次未通过审计的直推时，同样立即关闭旁路、轮换凭据并复核保护配置。
