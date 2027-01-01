@@ -24,7 +24,7 @@
 
 为什么 `rtc.py` 只有几十行：`import rtc` 拿到的是 `rtc_core` 这个模块对象（`sys.modules` 别名），所以 `rtc_wake.py`（due 入口，原 rtc_due.py 并入）/ `rtc_plan.py` 调 `rtc.main()`、以及测试里替换 `rtc.atomic_write` 这类动作全部照旧有效。**不要**把它改回 `from rtc_core import *`——那样会变成两个命名空间，替换失效。
 
-### .ics 整年覆盖写的 CAS（#125）
+## .ics 整年覆盖写的 CAS（#125）
 
 `write_events` 按年份整文件覆盖，所以「读全部事件 → 改 → 写回」的调用方可能与另一个写入者互相丢事件。需要这种保护的调用方用 `load_all_events_with_snapshot(ws)` 一次拿到事件与同刻摘要，再 `write_events(ws, events, expected_snapshot=snapshot)`；摘要不符时抛 `IcsConflict` 且不写任何文件，调用方必须重读重试。不传 `expected_snapshot` 时保持旧语义（整年覆盖），现有 CLI 与测试不受影响。
 

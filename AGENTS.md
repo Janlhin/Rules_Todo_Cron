@@ -17,7 +17,7 @@
 | 文档命令门禁 | `pwsh -NoLogo -NoProfile -File scripts/verify-docs.ps1` | 退出码 0 |
 | 启用 Git 钩子（每台机器一次） | `pwsh -NoLogo -NoProfile -File scripts/install-hooks.ps1` | `core.hooksPath = .husky` |
 
-`verify.ps1` 是唯一验收入口；它内部按「快 → 慢」排：脚本基线 → 根白名单 → 冲突标记 → TS 类型生成漂移 → 文档链接 → SemVer → 文档命令 → 格式 → Lint → 类型 → 死代码 → 重复代码（< 3%） → 测试 + 覆盖率（语句 80 / 分支 70 双判定） → 安装器冒烟。`-Fast` 只跑静态部分（钩子用），`-SkipStatic` 只跑测试、覆盖率与冒烟（CI 的 test 层用）。CI 分两层：`static` 跑 `-Fast`，`test` 矩阵跑 `-SkipStatic`。
+`verify.ps1` 是唯一验收入口；它内部按「快 → 慢」排：脚本基线 → 根白名单 → 冲突标记 → TS 类型生成漂移 → 文档链接 → Markdown 结构 → SemVer → 文档命令 → 格式 → Lint → 类型 → 死代码 → 重复代码（< 3%） → 测试 + 覆盖率（语句 80 / 分支 70 双判定） → 安装器冒烟。`-Fast` 只跑静态部分（钩子用），`-SkipStatic` 只跑测试、覆盖率与冒烟（CI 的 test 层用）。CI 分两层：`static` 跑 `-Fast`，`test` 矩阵跑 `-SkipStatic`。
 
 ## 项目约定
 

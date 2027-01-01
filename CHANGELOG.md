@@ -33,6 +33,7 @@
 ### Removed
 
 - 2026-12-31（按仓库所有者「最大化删除、留 git 历史」指令执行）：一次性记录与零引用调研稿整体移出工作树，不保留归档副本——`docs/restore-evidence/2026-11-27/` 全部 45 个文件、`docs/verification-2026-11-16.md`（文档命令实测留痕）、`docs/l2-acceptance.md`（L2 集成验收记录）、`docs/design/audit-response-2026-11-09.md`（外部审计逐条处置，545 行）、`docs/design/architecture-flow.md`（架构流程，与 architecture.md 重叠且零引用）、`docs/design/proactive-report-design.md`（早晚报方案调研，未落地）、`docs/contracts/repeat-windows.md`（组提醒用法，零引用，语义由 behavior-contract 覆盖）、`docs/contracts/type-contract.md`（零引用，类型契约由 `contract/*.schema.json` + `types/jscalendar.ts` + CI 漂移门禁承载）。均可在 git 历史中本次删除提交之前的版本取回（`git log --all --oneline -- <原路径>` + `git show <提交>:<路径>`，原路径下历史不变）；`docs/runbooks/RESTORE.md` §6.1 与验收项引用、`TASKS.md` T-006/T-024、`docs/README.md` 目录地图、根 `README.md`、`AGENTS.md` 删除授权边界与强制入口、`code/tests/test_sec_skills.py` 脱敏清单（改由全 docs/ 递归扫描测试承接）已同步改述。
+- 2026-12-29：按待裁决 Q-001 / Q-003 删除已完成使命的一次性脚本 `tools/one-off/patch_metrics.py` 与旧 Node 统计旁路 `code/metrics.mjs`，同步清理安装器拷贝清单、安装测试、技能文档与活文档引用；主链路统计统一走 `rtc.py metrics`。历史审计与验证记录按删除授权边界保留。
 
 ### Fixed
 
@@ -53,7 +54,3 @@
 - 2026-11-29：RRULE 展开修正两处边界：省略 `window_to` 时 `UNTIL` 端点不再被半开查询上界丢掉；`WEEKLY` 候选按相对 `WKST` 的顺序排序，`WKST=SU` 不再出现周日/周一次序颠倒。
 - 2026-11-29：NLU 解析器改为整句完整校验：`半小时前`、`1小时30分钟后`、`明天或后天下午三点` 这类部分匹配不再被静默改写成别的时间，统一按「现有契约不支持」拒绝；`本月5号` 的「本」前缀纳入月内日期词表。
 - 2026-11-29：`create` 新建事件落事件账本并刷新派生日历索引（#182 P4 后真相为 JSCalendar 对象，`.ics` 仅导出出口）；`once` 事件由 occurrence 适配层投影进当天 plan，修复「落账了但永不调度」。
-
-### Removed
-
-- 2026-12-29：按待裁决 Q-001 / Q-003 删除已完成使命的一次性脚本 `tools/one-off/patch_metrics.py` 与旧 Node 统计旁路 `code/metrics.mjs`，同步清理安装器拷贝清单、安装测试、技能文档与活文档引用；主链路统计统一走 `rtc.py metrics`。历史审计与验证记录按删除授权边界保留。

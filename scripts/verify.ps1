@@ -71,6 +71,10 @@ try {
             & pwsh -NoLogo -NoProfile -File (Join-Path $PSScriptRoot 'check-doc-links.ps1')
         }
 
+        Step 'Markdown 结构（标题层级 / 同级重复 / 围栏闭合）' {
+            & pwsh -NoLogo -NoProfile -File (Join-Path $PSScriptRoot 'check-markdown-structure.ps1')
+        }
+
         Step '版本号 SemVer' {
             & pwsh -NoLogo -NoProfile -File (Join-Path $PSScriptRoot 'check-semver.ps1')
         }
