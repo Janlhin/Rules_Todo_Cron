@@ -27,6 +27,7 @@ import tempfile
 import unittest
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "code"))
@@ -946,6 +947,137 @@ class TestMigratedWritePreservesJscFields(_WorkspaceCase):
         self.assertEqual(current["timeZone"], "Asia/Shanghai")
         for key in ("privacy", "alerts", "alertOverrides", "recurrenceOverrides", "excludedRecurrenceRules"):
             self.assertEqual(current.get(key), self.rich[key], key)
+
+
+class TestContractValidationVisibility(_WorkspaceCase):
+    """#446：契约校验降级必须可观测；契约文件缺失属部署损坏，显式失败而非跳过。"""
+
+    SKIP_WARNING = "contract validation skipped: jsonschema unavailable"
+
+    def setUp(self):
+        super().setUp()
+        self.write_routine()
+
+    def _without_jsonschema(self) -> dict[str, str]:
+        """影子模块让 ``import jsonschema`` 必然 ImportError：模拟运行时无 dev 依赖。"""
+        shim = self.ws / "_shim"
+        shim.mkdir(exist_ok=True)
+        (shim / "jsonschema.py").write_text(
+            'raise ImportError("simulated: jsonschema unavailable")\n', encoding="utf-8"
+        )
+        parts = [str(shim), ENV.get("PYTHONPATH", "")]
+        return dict(ENV, PYTHONPATH=os.pathsep.join(p for p in parts if p))
+
+    def _run_without_jsonschema(self, *args: str) -> tuple[int, str, str]:
+        proc = subprocess.run(
+            [sys.executable, str(RTC), "--workspace", str(self.ws), *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=self._without_jsonschema(),
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+
+    def test_missing_jsonschema_skip_is_visible_on_stderr(self):
+        rc, out, err = self._run_without_jsonschema(
+            "create",
+            "--title",
+            "无依赖降级",
+            "--start",
+            START_ISO,
+            "--end",
+            END_ISO,
+            "--now",
+            CREATE_NOW,
+        )
+        self.assertEqual(rc, 0, err)  # 退出码不变
+        self.assertIn(self.SKIP_WARNING, err)
+        self.assertIn("2026-12-01T15:00:00+08:00[Asia/Shanghai]", out)
+        self.assertEqual(len(events.all_events(self.load())), 1)
+
+    def test_missing_jsonschema_skip_is_visible_on_every_write_path(self):
+        rc, _, err = self._run_without_jsonschema(
+            "create",
+            "--title",
+            "五条写路径",
+            "--start",
+            START_ISO,
+            "--end",
+            END_ISO,
+            "--now",
+            CREATE_NOW,
+        )
+        self.assertEqual(rc, 0, err)
+        uid = self.first_uid()
+        rest = [
+            ("edit", ("--title", "改个名")),
+            ("cancel", ()),
+            ("cancel", ("--undo",)),
+            ("complete", ()),
+        ]
+        for command, extra in rest:
+            with self.subTest(command=command, extra=extra):
+                rc, _, err = self._run_without_jsonschema(command, "--uid", uid, *extra, "--now", CREATE_NOW)
+                self.assertEqual(rc, 0, err)
+                self.assertIn(self.SKIP_WARNING, err)
+        self.assertEqual(events.all_events(self.load())[0]["status"], "done")
+
+    def test_missing_contract_file_is_explicit_error_not_silent_skip(self):
+        missing = self.ws / "contract-missing" / "event.schema.json"
+        with (
+            mock.patch.object(event_cmd, "EVENT_SCHEMA", missing),
+            self.assertRaises(core.Validation) as ctx,
+        ):
+            event_cmd._validate_envelope({"events": []})
+        message = str(ctx.exception)
+        self.assertIn("contract file missing or unreadable", message)
+        self.assertIn(str(missing), message)
+
+    def test_malformed_contract_file_is_explicit_error_not_silent_skip(self):
+        broken = self.ws / "event.schema.json"
+        broken.write_text("{not json", encoding="utf-8")
+        with (
+            mock.patch.object(event_cmd, "EVENT_SCHEMA", broken),
+            self.assertRaises(core.Validation) as ctx,
+        ):
+            event_cmd._validate_envelope({"events": []})
+        self.assertIn("contract file invalid", str(ctx.exception))
+
+    def test_missing_contract_file_blocks_write_with_exit_3(self):
+        missing = self.ws / "contract-missing" / "event.schema.json"
+        script = (
+            "import sys; from pathlib import Path; "
+            f"sys.path.insert(0, {str(REPO / 'code')!r}); "
+            "import rtc_core, rtc_event_cmd; "
+            f"rtc_event_cmd.EVENT_SCHEMA = Path({str(missing)!r}); "
+            "raise SystemExit(rtc_core.main(sys.argv[1:]))"
+        )
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                script,
+                "--workspace",
+                str(self.ws),
+                "create",
+                "--title",
+                "契约丢了",
+                "--start",
+                START_ISO,
+                "--end",
+                END_ISO,
+                "--now",
+                CREATE_NOW,
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=ENV,
+        )
+        self.assertEqual(proc.returncode, 3, proc.stderr)
+        self.assertIn("契约", proc.stderr)
+        self.assertIn("contract file missing or unreadable", proc.stderr)
+        self.assertEqual(self.load()["events"], [])
 
 
 if __name__ == "__main__":

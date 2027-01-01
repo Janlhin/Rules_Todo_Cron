@@ -19,6 +19,8 @@
 - 并发：读账本时记内容摘要，写盘前在排他锁内复核摘要，被别人改过就抛
   ``Conflict``（退出 2），绝不静默覆盖。
 - 审计 / history 失败不阻断主流程，沿用 #110 口径：只打 stderr 一行。
+- 契约校验降级必须可见（#446）：解释器缺 ``jsonschema`` 时跳过但向 stderr 告警；
+  仓库自带的 ``contract/event.schema.json`` 读不到 / 解析失败属部署损坏，显式报错拒绝写入。
 """
 
 from __future__ import annotations
@@ -50,6 +52,9 @@ ACTION_EDIT = "edit"
 ACTION_COMPLETE = "complete"
 ACTION_CANCEL = "cancel"
 ACTION_CANCEL_UNDO = "cancel-undo"
+
+# 缺 dev 依赖时事件契约校验被跳过：告警文案固定，脚本可据此识别「校验没跑」（#446）。
+_CONTRACT_SKIP_WARNING = "contract validation skipped: jsonschema unavailable"
 
 # 撤销恢复时保持现状的身份字段：uid 改期 / 取消 / 撤销都不换。
 _UNDO_KEEP_KEYS = frozenset({"uid", "aliases", "createdAt"})
@@ -226,14 +231,31 @@ def _policy_from_args(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def _validate_envelope(envelope: dict[str, Any]) -> None:
-    """整包过 event schema；解释器没装 jsonschema / 宿主没带契约文件时跳过。"""
+    """整包过 event schema（#446）；降级必须可见，契约文件损坏不允许静默放行。
+
+    - 契约文件读不到 / 不是合法 JSON：部署损坏，按校验失败拒绝写入（退出 3），不跳过；
+    - 解释器没装 ``jsonschema``（dev 依赖；运行时零第三方依赖）：跳过校验，但向 stderr
+      打一行 ``contract validation skipped: jsonschema unavailable``，退出码不变。
+    """
+    try:
+        schema = json.loads(EVENT_SCHEMA.read_text(encoding="utf-8"))
+    except OSError as e:
+        raise core.Validation(
+            f"事件契约文件不可读（contract file missing or unreadable: {EVENT_SCHEMA}）：{e}；"
+            "拒绝在无契约校验的情况下写入事件"
+        ) from e
+    except ValueError as e:
+        raise core.Validation(
+            f"事件契约文件无法解析（contract file invalid: {EVENT_SCHEMA}）：{e}；"
+            "拒绝在无契约校验的情况下写入事件"
+        ) from e
     try:
         import jsonschema
     except ImportError:
-        return
-    try:
-        schema = json.loads(EVENT_SCHEMA.read_text(encoding="utf-8"))
-    except OSError:
+        print(
+            f"event: {_CONTRACT_SKIP_WARNING}（事件契约未校验，非法事件可能落盘）",
+            file=sys.stderr,
+        )
         return
     validator = jsonschema.Draft202012Validator(
         schema, format_checker=jsonschema.Draft202012Validator.FORMAT_CHECKER
