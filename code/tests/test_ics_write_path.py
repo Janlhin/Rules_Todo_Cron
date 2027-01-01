@@ -40,6 +40,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "code"))
 
 import rtc_core as core  # noqa: E402
+import rtc_db as state_db  # noqa: E402
 import rtc_events as events  # noqa: E402
 import rtc_ics as ics  # noqa: E402
 import rtc_ics_sync as sync  # noqa: E402
@@ -708,6 +709,100 @@ class TestMigratedWindowWrites(_WorkspaceCase):
             sync.sync_routine_windows_to_ics(self.ws)
         self.assertLess(calls.index("lock"), calls.index("read"))
         self.assertLess(calls.index("read"), calls.index("save"))
+
+
+class TestLegacyWindowWriteMigration(_WorkspaceCase):
+    """#443：旧工作区（尚无 JSC 账本）执行窗口写命令不得把旧 CLI 事件从账本/导出中藏掉。"""
+
+    CLI_UID = "bbbbbbbb-2222-4bbb-8bbb-000000000002@rtc-kit"
+
+    def _seed_legacy(self, *, with_ics: bool, with_json: bool, event: dict | None = None) -> bytes | None:
+        self.write_routine()
+        ev = event or _event(uid=self.CLI_UID, title="看牙", summary="看牙")
+        payload = (
+            json.dumps({"version": 1, "events": [dict(ev)], "aliases": {}}, ensure_ascii=False, indent=2)
+            + "\n"
+        ).encode("utf-8")
+        if with_json:
+            events.events_path(self.ws).write_bytes(payload)
+        if with_ics:
+            ics.write_events(self.ws, [dict(ev)])
+        return payload if with_json else None
+
+    def _assert_cli_event_in_ledger_view_and_index(self) -> None:
+        self.assertTrue(store.is_migrated(self.ws), "旧事件迁入后应进入 JSC 账本")
+        envelope = store.load_store(self.ws)
+        self.assertIsInstance(state_db.read_jsc_store(self.ws), dict)
+        ledger = store.all_events(envelope)
+        titles = {e.get("title") or e.get("summary") for e in ledger}
+        self.assertIn("看牙", titles)
+        self.assertIn("起床", titles)
+        self.assertIn(self.CLI_UID, {e["uid"] for e in ledger})
+        self.assertIsNotNone(store.find_uid(envelope, "wake"))
+        self.assertTrue(any(e.get("title") == "看牙" for e in sync.load_view(self.ws)))
+        indexed = {e["uid"] for e in calindex.all_events(self.ws)}
+        self.assertIn(self.CLI_UID, indexed)
+        self.assertIn(store.find_uid(envelope, "wake"), indexed)
+        self.assertEqual(calindex.diff_with_source(self.ws), [])
+
+    def test_legacy_workspace_variants_preserve_cli_event(self):
+        for label, with_ics, with_json in (
+            ("both", True, True),
+            ("events-json-only", False, True),
+            ("ics-only", True, False),
+        ):
+            with self.subTest(layout=label):
+                self.tearDown()
+                self.setUp()
+                before = self._seed_legacy(with_ics=with_ics, with_json=with_json)
+                sync.sync_routine_windows_to_ics(self.ws, as_of=date(2026, 12, 1))
+                self._assert_cli_event_in_ledger_view_and_index()
+                if before is not None:
+                    self.assertEqual(events.events_path(self.ws).read_bytes(), before, "旧账本不得被改写")
+
+    def test_cli_window_write_on_legacy_workspace_keeps_cli_event(self):
+        self._seed_legacy(with_ics=True, with_json=True)
+        rc, _, err = self.cli("set-time", "--window", "wake", "--start", "08:05", "--end", "08:30")
+        self.assertEqual(rc, 0, err)
+        self._assert_cli_event_in_ledger_view_and_index()
+        envelope = store.load_store(self.ws)
+        wake_uid = store.find_uid(envelope, "wake")
+        self.assertIsNotNone(wake_uid)
+        wake = store.get_event(envelope, wake_uid or "")
+        self.assertIsNotNone(wake)
+        self.assertIn("08:05", str((wake or {}).get("start")))
+        rc, out, err = self.cli("export")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("SUMMARY:看牙", out)
+        rc, out, err = self.cli("list", "--date", "2026-12-01", "--json")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("看牙", out)
+
+    def test_empty_jsc_ledger_adopts_legacy_events_before_projection(self):
+        self.write_routine()
+        jsc_migrate.jsc_apply_migration(self.ws)
+        self.assertTrue(store.is_migrated(self.ws))
+        self.assertEqual(store.all_events(store.load_store(self.ws)), [])
+        self._seed_legacy(with_ics=True, with_json=True)
+        sync.sync_routine_windows_to_ics(self.ws, as_of=date(2026, 12, 1))
+        self._assert_cli_event_in_ledger_view_and_index()
+
+    def test_unconvertible_legacy_event_refuses_without_creating_ledger(self):
+        self.write_routine()
+        bad = _event(
+            uid=self.CLI_UID,
+            title="看牙",
+            summary="看牙",
+            kind="recurring",
+            rrule="FREQ=WEEKLY;WKST=SU",
+        )
+        self._seed_legacy(with_ics=False, with_json=True, event=bad)
+        with self.assertRaises(ics.IcsError):
+            sync.sync_routine_windows_to_ics(self.ws, as_of=date(2026, 12, 1))
+        self.assertFalse(store.store_path(self.ws).exists(), "拒绝写入不得创建 jscalendar.json")
+        self.assertFalse(store.manifest_path(self.ws).exists())
+        self.assertFalse(store.is_migrated(self.ws))
+        self.assertFalse(state_db.jsc_store_exists(self.ws), "拒绝写入不得置 jsc_initialized=1")
 
 
 class TestCalindexConsistency(_WorkspaceCase):

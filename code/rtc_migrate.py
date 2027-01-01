@@ -106,6 +106,7 @@ __all__ = [
     "warn_stale",
     "jsc_plan_migration",
     "jsc_apply_migration",
+    "jsc_legacy_catalog",
     "jsc_main",
     "main",
 ]
@@ -945,16 +946,34 @@ def _legacy_sources(workspace: Path) -> list[Path]:
     return sources
 
 
+def jsc_legacy_catalog(workspace: Path) -> list[dict[str, Any]]:
+    """旧真相层事件全集：``calendar/*.ics`` 优先，``state/events.json`` 独有条目按 uid 补齐。
+
+    不看迁移状态：JSC 账本尚未建立（或为空）时供窗口写路径无损补迁（#443）。
+    同名 uid 以 ``.ics`` 为准（旧模型里 ``.ics`` 是真相、影子是派生）。
+    """
+    by_uid: dict[str, dict[str, Any]] = {}
+    if (workspace / CAL_DIR_REL).exists():
+        for ev in ics.load_all_events(workspace):
+            by_uid[str(ev["uid"])] = ev
+    shadow = _jsc_read_json(workspace / EVENTS_REL) or {}
+    raw_events = shadow.get("events")
+    if isinstance(raw_events, list):
+        for ev in raw_events:
+            if isinstance(ev, dict) and ev.get("uid"):
+                by_uid.setdefault(str(ev["uid"]), ev)
+    return list(by_uid.values())
+
+
 def _catalog_legacy(workspace: Path) -> list[dict[str, Any]]:
     """读待迁移事件：已迁移工作区读当前 JSCalendar 账本，不回头读归档旧层。
 
-    未迁移时沿用旧口径：优先 .ics 真相层，缺省回退影子账本。
+    未迁移时读旧真相层全集：``.ics`` 优先，影子账本独有条目补齐（不再因
+    ``calendar/`` 存在就忽略 ``state/events.json``）。
     """
     if store.is_migrated(workspace):
         return store.load_catalog(workspace)
-    if ics.calendar_dir(workspace).exists():
-        return ics.load_all_events(workspace)
-    return events.all_events(events.load_events(workspace))
+    return jsc_legacy_catalog(workspace)
 
 
 def _routine_timezone(workspace: Path) -> str:

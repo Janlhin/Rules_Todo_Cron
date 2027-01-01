@@ -249,11 +249,75 @@ def _routine_events(
         yield ev, prior
 
 
+def _legacy_events(workspace: Path) -> list[dict[str, Any]]:
+    """旧真相层（``state/events.json`` / ``calendar/*.ics``）事件全集；懒加载 migrate 避免环。"""
+    import rtc_migrate as migrate  # noqa: PLC0415
+
+    return migrate.jsc_legacy_catalog(workspace)
+
+
+def _legacy_cli_events(workspace: Path) -> list[dict[str, Any]]:
+    """旧工作区里无法由 ``rules/routines.json`` 重新投影的 CLI 事件（#443）。"""
+    routine = _read_json(workspace / ROUTINE_REL) or {}
+    window_ids = {
+        str(w["id"]) for w in routine.get("alarmWindows") or [] if isinstance(w, dict) and w.get("id")
+    }
+    out: list[dict[str, Any]] = []
+    for ev in _legacy_events(workspace):
+        source = ev.get("source")
+        routine_id = str(source.get("routineId") or "") if isinstance(source, dict) else ""
+        if routine_id or any(str(a) in window_ids for a in ev.get("aliases") or []):
+            continue
+        out.append(ev)
+    return out
+
+
+def _migrate_legacy_events(workspace: Path) -> int:
+    """把旧真相层事件无损迁入 JSC 账本（复用 ``rtc_migrate.jsc_apply_migration``）。
+
+    先逐条验证能投影；有一条无法无损转换就抛 ``IcsError`` 拒绝写入，绝不静默丢事件，
+    也不在拒绝时创建 ``state/jscalendar.json`` / 置 ``jsc_initialized=1``。
+    """
+    import rtc_migrate as migrate  # noqa: PLC0415
+
+    legacy = _legacy_events(workspace)
+    zone = events._routine_timezone(workspace)
+    for ev in legacy:
+        try:
+            store.legacy_to_jsc(ev, time_zone=zone)
+        except Exception as exc:
+            raise ics.IcsError(f"旧事件 {ev.get('uid')} 无法无损迁入 JSCalendar，拒绝写入：{exc}") from exc
+    report = migrate.jsc_apply_migration(workspace)
+    return int(report.get("jscEvents") or 0)
+
+
+def _ensure_jsc_ledger(workspace: Path) -> None:
+    """窗口投影前确保 JSC 账本已建立：尚未迁移就先从旧事件无损迁入（#443）。"""
+    if store.is_migrated(workspace):
+        return
+    _migrate_legacy_events(workspace)
+
+
+def _adopt_legacy_events(envelope: dict[str, Any], workspace: Path) -> list[dict[str, Any]]:
+    """JSC 账本为空时，旧真相层遗留事件先无损并入，再投影窗口（#443）。"""
+    legacy = _legacy_events(workspace)
+    if not legacy:
+        return store.all_events(envelope)
+    zone = events._routine_timezone(workspace)
+    for old in legacy:
+        try:
+            store.upsert_event(envelope, store.legacy_to_jsc(old, time_zone=zone))
+        except Exception as exc:
+            raise ics.IcsError(f"旧事件 {old.get('uid')} 无法无损迁入 JSCalendar，拒绝写入：{exc}") from exc
+    return store.all_events(envelope)
+
+
 def _sync_routine_to_jsc(workspace: Path, routine: dict[str, Any], ref_day: date) -> int:
     """只替换窗口投影。其他事件不经旧格式转换，保留原生字段和扩展。"""
     # 函数内懒加载 core，避免 core → ics_sync → core 的模块级环。
     import rtc_core as core  # noqa: PLC0415
 
+    _ensure_jsc_ledger(workspace)
     path = store.store_path(workspace)
     # 与事件写路径共用同一把排他锁：读账本、构建投影、复核摘要、落盘全程在锁内，
     # 不让并发 create 在读取之后、写回之前把事件落进账本却被整份覆盖。
@@ -269,6 +333,8 @@ def _sync_routine_to_jsc(workspace: Path, routine: dict[str, Any], ref_day: date
             raise ics.IcsError(f"JSCalendar 账本无效，停止同步：{exc}") from exc
         digest = core.file_digest(path)
         existing = store.all_events(envelope)
+        if not existing:
+            existing = _adopt_legacy_events(envelope, workspace)
         by_alias: dict[str, dict[str, Any]] = {}
         routine_uids: set[str] = set()
         for event in existing:
@@ -390,6 +456,10 @@ def sync_routine_windows_to_ics(workspace: Path, *, as_of: date | None = None) -
         return 0
     ref_day = as_of or rtc_clock.now(events.resolve_tz(routine)).date()
     if migrated:
+        return _sync_routine_to_jsc(workspace, routine, ref_day)
+    # #443：旧工作区带无法从 routines.json 重新投影的 CLI 事件时，先无损迁入 JSC
+    # 账本再投影窗口，绝不只写窗口投影而把旧事件挡在账本之外。
+    if _legacy_cli_events(workspace):
         return _sync_routine_to_jsc(workspace, routine, ref_day)
     merged, snapshot = _project_routine(workspace, routine, ref_day)
     written = ics.write_events(workspace, merged, expected_snapshot=snapshot)
