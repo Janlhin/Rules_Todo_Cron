@@ -24,10 +24,11 @@
 
 说明：
   - 本脚本只用标准库，跨平台。
-  - 默认就开三层：本地多盘 zip 冷备（默认每 7 天）、本地 Git 主账本（有第二块盘时）、
-    calendar/*.ics；首次 plan/due 时自动写 history.db / metrics.db。没有异地 Git 远端时
-    只本地提交，不会假装推送；要异地备份再往 rules/backup.json 的 git.remotes 里加地址。
-  - --no-ics / --no-git 可显式关掉对应默认层。
+  - 默认就开两层：本地多盘 zip 冷备（默认每 7 天）、本地 Git 主账本（有第二块盘时）；
+    事件真相统一在 state/rtc.db 的 JSCalendar 账本，首次 plan/due 时自动生成，
+    不再执行离线迁移或生成 calendar/*.ics。没有异地 Git 远端时只本地提交，不会假装推送；
+    要异地备份再往 rules/backup.json 的 git.remotes 里加地址。
+  - --no-git 可显式关掉默认 Git 层；--no-ics 保留为兼容参数。
   - --dry-run 只打印将要做什么，不写任何文件。
   - 装完写 <workspace>/state/installed.json（version / tzdata / installedAt / harness），
     回滚时按它比对到当时的版本，不靠记忆；重复安装幂等覆盖，写失败只告警不挡安装；
@@ -1050,28 +1051,14 @@ def ensure_backup_defaults(
 
 
 def enable_ics_default(workspace: Path, scripts_dir: Path, dry_run: bool, no_ics: bool = False) -> bool:
-    """默认把日历真相层迁到 `calendar/*.ics`；失败只告警，不挡安装。"""
+    """默认事件真相是 JSCalendar 账本（state/rtc.db）；不再执行离线迁移。
+
+    ``--no-ics`` 保留为兼容参数，不改动对外命令面。
+    """
     if no_ics:
         print("[install] 默认数据层：ICS 已按要求关闭（--no-ics）")
         return False
-    calendar = workspace / "calendar"
-    if calendar.is_dir() and any(calendar.glob("*.ics")):
-        print("[install] 默认数据层：calendar/*.ics 已存在，跳过迁移")
-        return True
-    migrate = scripts_dir / "rtc_migrate.py"
-    cmd = [sys.executable or "python", str(migrate), "--workspace", str(workspace), "--to-ics", "--apply"]
-    if dry_run:
-        print("[install] 默认数据层：将执行 " + " ".join(cmd))
-        return True
-    if not migrate.is_file():
-        print(f"[install] 默认数据层：找不到 {migrate.name}，ICS 迁移跳过", file=sys.stderr)
-        return False
-    proc = _run_quiet(cmd)
-    if proc.returncode != 0:
-        tail = (proc.stderr or proc.stdout or "").strip()[-300:]
-        print(f"[install] 默认数据层：ICS 迁移失败（旧账本仍可用）：{tail}", file=sys.stderr)
-        return False
-    print("[install] 默认数据层：已启用 calendar/*.ics（旧账本保留，可回滚）")
+    print("[install] 默认数据层：JSCalendar 账本（state/rtc.db）在首次写入时自动生成")
     return True
 
 

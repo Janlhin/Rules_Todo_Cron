@@ -2,7 +2,7 @@
 
 这一层只放**不依赖模型**的代码。`rtc.py` 是入口，实现按职责分成多个模块（下表只列主链路，**非穷举**；完整清单以 `code/` 目录下实际文件为准）。
 
-> 状态口径：下列 L2 模块（events / ics / calindex / migrate / event_cmd / query / occurrence / rrule / nlu 周期分支）属 #116 旧 `.ics` 设计层，已随 #117–#124 落 main。#182 已改方向：JSCalendar（RFC 8984）对象为模型真相，ICS（RFC 5545）仅作导出/交换出口；#182 P3（JSCalendar↔ICS 转换，#229）与 P4（账本全量替换，#230）已合入并接线，`rtc_jscalendar*.py` 已进入读写 / 迁移 / 导出链路（#325 两处缺陷已由 PR #326 / #327 修复并合入）。
+> 状态口径：下列 L2 模块（events / ics / event_cmd / query / occurrence / rrule / nlu 周期分支）属 #116 旧 `.ics` 设计层，已随 #117–#124 落 main。#182 已改方向：JSCalendar（RFC 8984）对象为模型真相，ICS（RFC 5545）仅作导出/交换出口；#182 P3（JSCalendar↔ICS 转换，#229）与 P4（账本全量替换，#230）已合入并接线，`rtc_jscalendar*.py` 已进入读写 / 导出链路（#325 两处缺陷已由 PR #326 / #327 修复并合入）。D-030（#413）起离线迁移与日历索引整块退役，L2a（#415）已删除 `rtc_migrate.py`。
 
 | 文件 | 角色 | 依赖 |
 |---|---|---|
@@ -13,7 +13,6 @@
 | `rtc_history.py` | 执行历史适配层：真相在 `state/rtc.db` 的 history 四表（windows / daily / checklist / events），`state/history.db` 为兼容镜像；同步、事件、回填 | 仅标准库 |
 | `rtc_events.py` | L2 事件模型：旧窗口投影成一等公民 Event、双向别名表（影子账本；#116 旧 `.ics` 设计层，迁移后读写委派 JSCalendar 账本） | 仅标准库 |
 | `rtc_ics.py` | RFC 5545 iCalendar：旧当天状态只读导出；P2 双向层——`calendar/<YYYY>.ics` 序列化/解析、一年一文件、跨年交叉段；`load_all_events_with_snapshot` / `write_events(expected_snapshot=...)` 提供整年覆盖写的 CAS 保护（#125） | 仅标准库 |
-| `rtc_migrate.py` | 离线迁移与日历索引（原 `rtc_calindex.py` / `rtc_jscalendar_migrate.py` 已并入）：旧窗口 → 事件影子账本；`--to-ics` 迁到旧层 `.ics` + 索引并从 `.ics` 重建影子视图；日历索引 `state/calendar-index.db`（`rebuild` 可全量重建、与直扫对账）；`--jsc` 走 #182 P4 旧目录 → JSCCalendar 账本迁移（dry-run/备份/幂等/rollback） | 仅标准库 |
 | `rtc_recovery.py` | 停摆恢复：陈旧心跳 + 账本滞后双证据识别、停摆期间错过的窗口归档、恢复提示文本 | 仅标准库 |
 | `rtc_wake.py` | due 触发入口（无参 cron 调用，原 `rtc_due.py` 并入）+ 重启唤醒素材生成器（issue #104）：errors.md 待复盘 + 账本对账 + 未完成汇报，只读不调模型；同一停摆幂等一次 | 仅标准库 |
 | `rtc_event_cmd.py` | L2 P5 事件级 CRUD：`create` / `edit` / `complete` / `cancel`（含当天 `--undo`）+ owner / deadline / reminderPolicy；`create --when` 接 NLU 短语（惰性 import `rtc_nlu`）；事件写命令层，不进 tick 热路径 | 仅标准库 |
@@ -299,7 +298,7 @@ python code/tests/test_rtc.py                          # 直接跑
 python -m unittest discover -s code/tests -v           # 或用 discover
 ```
 
-零外部依赖，只用标准库。契约相关的用例（按测试模块计 6 个：`test_events_p1.py`、`test_jscalendar.py`、`test_log_contract.py`、`test_migrate_ics.py`、`test_month_rule.py`、`test_rtc.py`）需要 `jsonschema`，没装就自动跳过。
+零外部依赖，只用标准库。契约相关的用例（按测试模块计 5 个：`test_events_p1.py`、`test_jscalendar.py`、`test_log_contract.py`、`test_month_rule.py`、`test_rtc.py`）需要 `jsonschema`，没装就自动跳过。
 
 改了 `rtc.py` 或契约之后先跑这个；**新增行为必须配一条用例**。
 
