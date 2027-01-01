@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""#182 P4 回归：JSCalendar 运行时账本 + 旧目录迁移。
+"""#182 P4 回归：JSCalendar 运行时账本。
 
-覆盖：账本存取往返、旧字典 ↔ JSC 对象桥接、迁移 dry-run 不写盘、apply 落账本 +
-非破坏归档、幂等重跑、迁移后不再读旧真相文件、未知属性保留。
+覆盖：账本存取往返、旧字典 ↔ JSC 对象桥接、未知属性保留。
 
 运行：
 
@@ -22,9 +21,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "code"))
 
 import rtc_events as ev  # noqa: E402
-import rtc_ics as ics  # noqa: E402
 import rtc_jscalendar_store as store  # noqa: E402
-import rtc_migrate as migrate  # noqa: E402
 
 UID = "550e8400-e29b-41d4-a716-446655440000@rtc-kit"
 
@@ -190,130 +187,6 @@ class BridgeRoundtripCase(unittest.TestCase):
         self.assertEqual(store._duration_to_timedelta("P1M"), timedelta(days=30))
         self.assertEqual(store._duration_to_timedelta("P1Y"), timedelta(days=365))
         self.assertEqual(store._duration_to_timedelta("PT1H30M"), timedelta(hours=1, minutes=30))
-
-
-class MigrationCase(unittest.TestCase):
-    def setUp(self) -> None:
-        self.ws = Path(tempfile.mkdtemp())
-        (self.ws / "rules").mkdir()
-        (self.ws / "rules" / "routines.json").write_text(
-            json.dumps({"timezone": "Asia/Shanghai"}), encoding="utf-8"
-        )
-        envelope = {
-            "version": 1,
-            "generatedAt": "2026-11-18T00:00:00+08:00",
-            "events": [_legacy_event()],
-            "aliases": {"wake": UID},
-        }
-        (self.ws / "state").mkdir()
-        (self.ws / "state" / "events.json").write_text(
-            json.dumps(envelope, ensure_ascii=False), encoding="utf-8"
-        )
-        # 旧导出层 .ics 一并归档。
-        old_event = {
-            "uid": UID,
-            "kind": "recurring",
-            "start": "2026-11-18T07:00:00+08:00",
-            "end": "2026-11-18T07:25:00+08:00",
-            "rrule": "FREQ=DAILY;COUNT=30",
-            "owner": "self",
-            "deadline": "2026-12-01",
-            "status": "scheduled",
-            "reminderPolicy": {"preRemind": None, "ddlLadder": None, "snooze": None},
-            "aliases": ["wake"],
-            "summary": "起床",
-            "categories": ["routine"],
-            "tzid": "Asia/Shanghai",
-            "dtstamp": "20261118T000000Z",
-            "unknown": None,
-        }
-        (self.ws / "calendar").mkdir()
-        (self.ws / "calendar" / "2026.ics").write_text(
-            ics.render_calendar([old_event], year=2026), encoding="utf-8"
-        )
-
-    def _legacy_events_path(self) -> Path:
-        return self.ws / "state" / "events.json"
-
-    def test_dry_run_writes_nothing(self) -> None:
-        report = migrate.jsc_plan_migration(self.ws)
-        self.assertTrue(report["dryRun"])
-        self.assertEqual(report["legacyEvents"], 1)
-        self.assertFalse(store.store_path(self.ws).exists())
-        self.assertFalse(store.manifest_path(self.ws).exists())
-
-    def test_apply_writes_ledger_and_archives_non_destructive(self) -> None:
-        report = migrate.jsc_apply_migration(self.ws, dry_run=False)
-        self.assertFalse(report["dryRun"])
-        self.assertEqual(report["jscEvents"], 1)
-        self.assertTrue(store.is_migrated(self.ws))
-
-        # JSC 账本落盘且事件可读出。
-        catalog = store.load_catalog(self.ws)
-        self.assertEqual(len(catalog), 1)
-        self.assertEqual(catalog[0]["uid"], UID)
-
-        # 旧文件归档且原件保留（非破坏）。
-        archived = {e["source"]: e["archived"] for e in report["archived"]}
-        self.assertIn("state/events.json", archived)
-        self.assertIn("calendar/2026.ics", archived)
-        self.assertTrue(self._legacy_events_path().exists(), "原件不得删除")
-        self.assertTrue((self.ws / archived["state/events.json"]).exists())
-
-    def test_idempotent_rerun_no_duplicate_archive(self) -> None:
-        first = migrate.jsc_apply_migration(self.ws, dry_run=False)
-        first_entries = {(e["source"], e["archived"]) for e in first["archived"]}
-        second = migrate.jsc_apply_migration(self.ws, dry_run=False)
-        second_entries = {(e["source"], e["archived"]) for e in second["archived"]}
-        self.assertEqual(first_entries, second_entries, "归档条目不得重复")
-
-        catalog = store.load_catalog(self.ws)
-        self.assertEqual(len(catalog), 1)
-        self.assertEqual(catalog[0]["uid"], UID)
-
-    def test_rerun_preserves_post_migration_edits_and_new_events(self) -> None:
-        migrate.jsc_apply_migration(self.ws, dry_run=False)
-
-        env = store.load_store(self.ws)
-        edited = store.get_event(env, UID)
-        assert edited is not None
-        edited["title"] = "迁移后新标题"
-        new_uid = "550e8400-e29b-41d4-a716-446655440001@rtc-kit"
-        store.upsert_event(
-            env,
-            store.legacy_to_jsc(_legacy_event(uid=new_uid, summary="迁移后新增"), time_zone="Asia/Shanghai"),
-        )
-        store.save_store(self.ws, env)
-
-        self.assertEqual(migrate.jsc_plan_migration(self.ws)["legacyEvents"], 2)
-        migrate.jsc_apply_migration(self.ws, dry_run=False)
-        catalog = {e["uid"]: e for e in store.load_catalog(self.ws)}
-        self.assertEqual(set(catalog), {UID, new_uid})
-        self.assertEqual(catalog[UID]["title"], "迁移后新标题")
-        self.assertEqual(catalog[new_uid]["title"], "迁移后新增")
-
-    def test_after_migration_legacy_file_is_not_read(self) -> None:
-        migrate.jsc_apply_migration(self.ws, dry_run=False)
-        # 旧影子账本被改成另一条事件；迁移后的读取不得再反映它。
-        self._legacy_events_path().write_text(
-            json.dumps({"version": 1, "events": [_legacy_event(uid="other@rtc-kit")], "aliases": {}}),
-            encoding="utf-8",
-        )
-        catalog = store.load_catalog(self.ws)
-        self.assertEqual([e["uid"] for e in catalog], [UID])
-
-    def test_write_path_lands_in_store_legacy_not_rewritten(self) -> None:
-        migrate.jsc_apply_migration(self.ws, dry_run=False)
-        envelope = ev.load_events(self.ws)
-        for event in ev.all_events(envelope):
-            event["summary"] = "改后标题"
-        ev.save_events(self.ws, envelope)
-
-        catalog = store.load_catalog(self.ws)
-        self.assertEqual(catalog[0]["summary"], "改后标题")
-        # 旧影子账本不再双写，内容保持迁移前。
-        legacy = json.loads(self._legacy_events_path().read_text(encoding="utf-8"))
-        self.assertEqual(legacy["events"][0]["summary"], "起床")
 
 
 if __name__ == "__main__":

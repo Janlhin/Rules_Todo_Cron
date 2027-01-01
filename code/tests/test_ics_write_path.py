@@ -13,7 +13,6 @@
 - E 条数对账：export 与 list 同源；影子账本与 .ics 条数 / 字段对不上时显式报错
   （非零退出 + stderr），不静默少导；提供幂等重建 .ics 入口。
 - F 原子与幂等：临时文件 + ``os.replace``；中途失败不留半截 .ics；同命令重跑幂等。
-- G 索引：calendar 索引可删可重建，重建后与直扫 ``calendar/*.ics`` 逐条一致。
 
 零外部依赖，全部跑在临时工作区。运行：
     python -m unittest code.tests.test_ics_write_path -v
@@ -45,9 +44,6 @@ import rtc_events as events  # noqa: E402
 import rtc_ics as ics  # noqa: E402
 import rtc_ics_sync as sync  # noqa: E402
 import rtc_jscalendar_store as store  # noqa: E402
-import rtc_migrate as calindex  # noqa: E402
-import rtc_migrate as jsc_migrate  # noqa: E402
-import rtc_migrate as migrate  # noqa: E402
 
 RTC = REPO / "code" / "rtc.py"
 ENV = dict(os.environ, PYTHONIOENCODING="utf-8", RTC_TEST="1")
@@ -548,17 +544,22 @@ class TestWindowDoubleWrite(_WorkspaceCase):
         self.assertFalse((self.ws / "calendar").exists(), "窗口投影不再写 .ics 年份文件")
 
 
-class TestMigratedWindowWrites(_WorkspaceCase):
-    """#248：窗口写入不能用旧 ICS 覆盖迁移后的日历。"""
+class TestWindowWritesPreserveEvents(_WorkspaceCase):
+    """#248：窗口写入不得覆盖账本里的其它事件，也不改写旧 ``.ics`` 导出文件。"""
 
     def test_add_window_preserves_calendar_only_events(self):
         self.write_routine()
-        migrate.apply_migration_to_ics(self.ws, self.ws / "_bak")
-        old_uid = self.ics_events()[0]["uid"]
-        jsc_migrate.jsc_apply_migration(self.ws)
+        sync.sync_routine_windows_to_ics(self.ws)
+        env = store.load_store(self.ws)
+        old_uid = store.find_uid(env, "wake")
+        self.assertEqual(len(store.all_events(env)), 1)
         rc, _, err = self.cli("set-time", "--window", "wake", "--start", "08:05", "--end", "08:30")
         self.assertEqual(rc, 0, err)
         calendar = self.ws / "calendar"
+        calendar.mkdir(exist_ok=True)
+        (calendar / "2026.ics").write_text(
+            "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n", encoding="utf-8", newline=""
+        )
         before = {p.name: p.read_bytes() for p in calendar.glob("*.ics")}
 
         for title, extra in [("看牙", []), ("周会", ["--rrule", "FREQ=WEEKLY"])]:
@@ -597,12 +598,11 @@ class TestMigratedWindowWrites(_WorkspaceCase):
         self.assertEqual(store.find_uid(after, "wake"), old_uid)
         self.assertIsNotNone(store.find_uid(after, "once"))
         self.assertEqual(len(store.all_events(after)), 4)
-        self.assertEqual(calindex.diff_with_source(self.ws), [])
         self.assertEqual({p.name: p.read_bytes() for p in calendar.glob("*.ics")}, before)
 
     def test_window_update_without_legacy_files_keeps_uid(self):
         self.write_routine()
-        jsc_migrate.jsc_apply_migration(self.ws)
+        sync.sync_routine_windows_to_ics(self.ws)
         rc, _, err, uid = self.create_once()
         self.assertEqual(rc, 0, err)
         wake_uids = []
@@ -621,7 +621,7 @@ class TestMigratedWindowWrites(_WorkspaceCase):
 
     def test_invalid_calendar_cannot_be_replaced_by_partial_view(self):
         self.write_routine()
-        jsc_migrate.jsc_apply_migration(self.ws)
+        sync.sync_routine_windows_to_ics(self.ws)
         path = store.store_path(self.ws)
         path.write_bytes(b'{"events":[{"uid":"missing-start"}]}')
         before = path.read_bytes()
@@ -631,7 +631,6 @@ class TestMigratedWindowWrites(_WorkspaceCase):
 
     def test_failed_projection_keeps_previous_event(self):
         self.write_routine()
-        jsc_migrate.jsc_apply_migration(self.ws)
         sync.sync_routine_windows_to_ics(self.ws)
         before = store.load_store(self.ws)
         routine = _fixture_routine()
@@ -649,7 +648,7 @@ class TestMigratedWindowWrites(_WorkspaceCase):
 
     def test_concurrent_event_write_between_read_and_save_raises_conflict(self):
         self.write_routine()
-        jsc_migrate.jsc_apply_migration(self.ws)
+        sync.sync_routine_windows_to_ics(self.ws)
         rc, _, err, uid = self.create_once()
         self.assertEqual(rc, 0, err)
         env = store.load_store(self.ws)
@@ -692,7 +691,7 @@ class TestMigratedWindowWrites(_WorkspaceCase):
 
     def test_routine_sync_holds_exclusive_lock_across_read_and_save(self):
         self.write_routine()
-        jsc_migrate.jsc_apply_migration(self.ws)
+        sync.sync_routine_windows_to_ics(self.ws)
         calls: list[str] = []
         real_lock = core._exclusive_file_lock
         real_read = rtc_db.read_jsc_store
@@ -720,37 +719,6 @@ class TestMigratedWindowWrites(_WorkspaceCase):
             sync.sync_routine_windows_to_ics(self.ws)
         self.assertLess(calls.index("lock"), calls.index("read"))
         self.assertLess(calls.index("read"), calls.index("save"))
-
-
-class TestCalindexConsistency(_WorkspaceCase):
-    """G：索引可删可重建，重建后与直扫 ``calendar/*.ics`` 逐条一致。"""
-
-    def test_index_refreshed_after_event_create(self):
-        rc, _, err, _ = self.create_once()
-        self.assertEqual(rc, 0, err)
-        self.assertEqual(calindex.diff_with_source(self.ws), [])
-        indexed = {e["uid"] for e in calindex.all_events(self.ws)}
-        truth = {e["uid"] for e in self.ledger_events()}
-        self.assertEqual(indexed, truth)
-
-    def test_deleted_index_rebuild_matches_source(self):
-        rc, _, err, _ = self.create_once()
-        self.assertEqual(rc, 0, err)
-        for side in calindex.index_path(self.ws).parent.glob("calendar-index.db*"):
-            side.unlink()
-        self.assertFalse(calindex.index_path(self.ws).exists())
-        sync.rebuild_ics_from_shadow(self.ws)
-        self.assertEqual(calindex.diff_with_source(self.ws), [])
-        indexed = {e["uid"] for e in calindex.all_events(self.ws)}
-        truth = {e["uid"] for e in self.ledger_events()}
-        self.assertEqual(indexed, truth)
-
-    def test_index_consistent_after_window_sync(self):
-        self.write_routine()
-        migrate.apply_migration_to_ics(self.ws, self.ws / "_bak")
-        rc, _, err = self.cli("set-time", "--window", "wake", "--start", "08:05", "--end", "08:30")
-        self.assertEqual(rc, 0, err)
-        self.assertEqual(calindex.diff_with_source(self.ws), [])
 
 
 class TestLedgerTitles(_WorkspaceCase):

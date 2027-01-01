@@ -38,7 +38,6 @@ import rtc_event_cmd as event_cmd  # noqa: E402
 import rtc_events as events  # noqa: E402
 import rtc_history as hist  # noqa: E402
 import rtc_jscalendar_store as jsc_store  # noqa: E402
-import rtc_migrate as jsc_migrate  # noqa: E402
 
 RTC = REPO / "code" / "rtc.py"
 REPORT = REPO / "code" / "rtc_report.py"
@@ -183,30 +182,6 @@ class TestEventCreate(_WorkspaceCase):
         self.assertEqual(rows, [(uid, "{ not json")], "损坏账本不得被空信封覆盖")
         self.assertFalse(events.events_path(self.ws).exists(), "不得生成旧影子账本 state/events.json")
         self.assertFalse((self.ws / "calendar").exists(), "拒绝写入后不得产生派生日历")
-
-    def test_corrupt_migrated_ledger_refuses_write_without_overwrite(self):
-        self.write_routine()
-        rc, _, err, _ = self.create_event(title="迁移前事件")
-        self.assertEqual(rc, 0, err)
-        jsc_migrate.jsc_apply_migration(self.ws, dry_run=False)
-        path = jsc_store.store_path(self.ws)
-        path.write_text("{ not json", encoding="utf-8")
-        before = path.read_bytes()
-
-        rc, _, err = self.cli(
-            "create",
-            "--title",
-            "新事件",
-            "--start",
-            START_ISO,
-            "--end",
-            END_ISO,
-            "--now",
-            CREATE_NOW,
-        )
-        self.assertEqual(rc, 3, err)
-        self.assertIn("事件账本损坏", err)
-        self.assertEqual(path.read_bytes(), before, "损坏的 JSCalendar 账本不得被覆盖")
 
     def test_create_persists_owner_deadline_and_policy(self):
         rc, _, err, uid = self.create_event(

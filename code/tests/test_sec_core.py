@@ -13,7 +13,6 @@ JSCalendar duration 溢出、审计/状态临时文件唯一性、rtc_once 并�
 from __future__ import annotations
 
 import gzip
-import hashlib
 import json
 import os
 import shutil
@@ -33,7 +32,6 @@ import rtc_audit as audit  # noqa: E402
 import rtc_core as core  # noqa: E402
 import rtc_events as events_store  # noqa: E402
 import rtc_jscalendar_store as store  # noqa: E402
-import rtc_migrate as migrate  # noqa: E402
 import rtc_occurrence as occurrence  # noqa: E402
 import rtc_once as once  # noqa: E402
 import rtc_recovery as recovery  # noqa: E402
@@ -166,59 +164,6 @@ class TestRruleIntervalBound(SecCase):
         self.assertNotIn("Traceback", out + err)
         ledger = json.loads((self.ws / "state" / "alarms.json").read_text(encoding="utf-8"))
         self.assertEqual([w["id"] for w in ledger["windows"]], ["wake"])
-
-
-class TestBackupRollbackSafety(SecCase):
-    """M1 / #346：manifest 文件名纯文件名校验 + 拒绝符号链接备份 + 唯一回滚临时名。"""
-
-    def test_manifest_traversal_name_rejected(self):
-        backup = self.ws / "backup"
-        (backup / "calendar").mkdir(parents=True)
-        manifest = {
-            "dirs": {"calendar": True},
-            "calendarFiles": {"../escape.ics": "0" * 64},
-            "files": {},
-        }
-        (backup / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-        (self.ws / "calendar").mkdir(exist_ok=True)
-        (self.ws / "calendar" / "2026.ics").write_text("KEEP", encoding="utf-8")
-
-        with self.assertRaises(FileNotFoundError) as ctx:
-            migrate.rollback_ics(self.ws, backup)
-        self.assertIn("非法文件名", str(ctx.exception))
-        self.assertEqual((self.ws / "calendar" / "2026.ics").read_text(encoding="utf-8"), "KEEP")
-
-    @unittest.skipUnless(_symlink_supported(), "当前环境不允许创建符号链接")
-    def test_symlink_calendar_backup_rejected_even_if_hash_matches(self):
-        secret = self.ws / "secret.txt"
-        secret.write_text("TOP-SECRET", encoding="utf-8")
-        digest = hashlib.sha256(secret.read_bytes()).hexdigest()
-        backup = self.ws / "backup"
-        (backup / "calendar").mkdir(parents=True)
-        (backup / "calendar" / "2026.ics").symlink_to(secret)
-        manifest = {"dirs": {"calendar": True}, "calendarFiles": {"2026.ics": digest}, "files": {}}
-        (backup / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-        (self.ws / "calendar").mkdir(exist_ok=True)
-        (self.ws / "calendar" / "2026.ics").write_text("KEEP", encoding="utf-8")
-
-        with self.assertRaises(FileNotFoundError) as ctx:
-            migrate.rollback_ics(self.ws, backup)
-        self.assertIn("符号链接", str(ctx.exception))
-        self.assertEqual(secret.read_text(encoding="utf-8"), "TOP-SECRET")
-        self.assertEqual((self.ws / "calendar" / "2026.ics").read_text(encoding="utf-8"), "KEEP")
-        self.assertFalse((self.ws / "calendar" / "2026.ics").is_symlink())
-
-    def test_replace_from_backup_uses_unique_tmp_not_fixed_name(self):
-        src = self.ws / "src.json"
-        dst = self.ws / "dst.json"
-        src.write_text("NEW", encoding="utf-8")
-        dst.write_text("OLD", encoding="utf-8")
-        fixed = dst.with_name(dst.name + ".rollback.tmp")
-        fixed.write_text("PREEXISTING", encoding="utf-8")
-
-        migrate._replace_from_backup(src, dst)
-        self.assertEqual(dst.read_text(encoding="utf-8"), "NEW")
-        self.assertEqual(fixed.read_text(encoding="utf-8"), "PREEXISTING", "固定临时名被覆写了")
 
 
 class TestSummarySanitization(SecCase):
