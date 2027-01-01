@@ -1715,31 +1715,34 @@ def jsc_store_exists(workspace: Path) -> bool:
             con.close()
 
 
+def _jsc_from_file(path: Path) -> dict[str, Any]:
+    """读旧镜像文件；顶层不是对象时抛 ``ValueError``，不把损坏账本当空账本。"""
+    raw = _read_json_file(path)
+    if not isinstance(raw, dict):
+        raise ValueError(f"{JSC_REL.as_posix()} 顶层不是对象")
+    return raw
+
+
 def read_jsc_store(workspace: Path) -> dict[str, Any] | None:
-    """读 JSC 信封。DB 不存在 / 无数据且无旧文件时返回 None（由调用方兜空信封）。"""
+    """读 JSC 信封。库与旧镜像里都没有账本时返回 None（由调用方兜空信封）。
+
+    账本存在但读不懂（库内 ``raw_json`` 损坏 / 旧镜像 JSON 坏掉或形状不对）时抛
+    ``ValueError``，让写路径 fail-closed，不把损坏账本当成空账本随后覆盖。
+    """
     path = workspace / JSC_REL
     con = connect(workspace)
     try:
         if con is None:
             if not path.is_file():
                 return None
-            try:
-                raw = _read_json_file(path)
-            except (OSError, ValueError, UnicodeDecodeError):
-                return None
-            return raw if isinstance(raw, dict) else None
+            return _jsc_from_file(path)
         if path.is_file() and _mirror_changed(con, JSC_REL, path):
-            try:
-                raw = _read_json_file(path)
-            except (OSError, ValueError, UnicodeDecodeError):
-                return None
-            return raw if isinstance(raw, dict) else None
+            return _jsc_from_file(path)
         if _get_meta(con, "jsc_initialized") != "1":
             row = con.execute("SELECT 1 FROM events LIMIT 1").fetchone()
             if row is None:
                 if path.is_file():
-                    raw = _read_json_file(path)
-                    return raw if isinstance(raw, dict) else None
+                    return _jsc_from_file(path)
                 return None
         return _read_jsc_db(con)
     finally:

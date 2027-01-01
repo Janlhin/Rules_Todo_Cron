@@ -34,6 +34,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "code"))
 
+import rtc_events as events  # noqa: E402
 import rtc_jscalendar as jsc  # noqa: E402
 import rtc_migrate as migrate  # noqa: E402
 import rtc_occurrence as occurrence  # noqa: E402
@@ -289,10 +290,8 @@ class TestLeapDay(Issue248Case):
             "status": "scheduled",
             "aliases": ["leap"],
         }
-        (self.ws / "state" / "events.json").write_text(
-            json.dumps({"version": 1, "events": [ev], "aliases": {"leap": U_LEAP}}, ensure_ascii=False),
-            encoding="utf-8",
-        )
+        # L1 #414：事件账本是 state/rtc.db 的 events 表（旧 state/events.json 已不读）。
+        events.save_events(self.ws, {"version": 1, "events": [ev], "aliases": {"leap": U_LEAP}})
         days = [
             ("2028-02-28", []),
             ("2028-02-29", ["2028-02-29T11:00:00-05:00"]),

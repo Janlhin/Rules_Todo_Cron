@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """rtc_occurrence.py — L2 P3：影子事件账本里 recurring 事件的当天实例化（适配层）。
 
-定位：P1 影子副本 ``state/events.json`` 是只读派生；本模块是 plan 热路径消费
+定位：事件账本（JSCalendar 对象，``state/rtc.db`` 的 ``events`` 表；旧字典形状由
+``rtc_events.load_events`` 还原）是只读派生；本模块是 plan 热路径消费
 事件账本的唯一适配层。``rtc_core`` 只调用本模块，不直接 import ``rtc_events`` /
 ``rtc_rrule``（热路径守卫口径见 P1 测试 ``TestHotPathImportGuard``）。
 
@@ -12,7 +13,7 @@
 - 去重键 = ``(uid, occurrence start)``；同一事件同一天多条实例按起点区分。
 - ``COUNT`` / ``UNTIL`` 是引擎全局预算（从 DTSTART 起数）；本模块只截当天窗口，
   不重新计数。
-- ``events.json`` 缺失 / 损坏 / 空信封 → 返回 ``[]``，旧链路输出逐字节不变。
+- 事件账本缺失 / 损坏 / 空信封 → 返回 ``[]``，旧链路输出逐字节不变。
 - 周期事件优先按 ``tzid`` 展开，否则沿用 ``start`` 自带偏移；朴素时刻回退工作区时区。所有产出时刻
   一律带偏移，不写裸 naive。
 """

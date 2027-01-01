@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -148,11 +149,18 @@ class _WorkspaceCase(unittest.TestCase):
 
 
 class TestEventCreate(_WorkspaceCase):
-    def test_corrupt_legacy_ledger_refuses_write_without_overwrite(self):
+    def test_corrupt_db_ledger_refuses_write_without_overwrite(self):
+        # L0 决策：事件定义真相是 rtc.db 的 events 表（state/events.json 不再读写）。
         self.write_routine()
-        path = events.events_path(self.ws)
-        path.write_text("{ not json", encoding="utf-8")
-        before = path.read_bytes()
+        rc, _, err, uid = self.create_event(title="已有事件")
+        self.assertEqual(rc, 0, err)
+        db = self.ws / "state" / "rtc.db"
+        con = sqlite3.connect(db)
+        try:
+            con.execute("UPDATE events SET raw_json = ? WHERE uid = ?", ("{ not json", uid))
+            con.commit()
+        finally:
+            con.close()
 
         rc, _, err = self.cli(
             "create",
@@ -167,7 +175,13 @@ class TestEventCreate(_WorkspaceCase):
         )
         self.assertEqual(rc, 3, err)
         self.assertIn("事件账本损坏", err)
-        self.assertEqual(path.read_bytes(), before, "损坏账本不得被空信封覆盖")
+        con = sqlite3.connect(db)
+        try:
+            rows = con.execute("SELECT uid, raw_json FROM events").fetchall()
+        finally:
+            con.close()
+        self.assertEqual(rows, [(uid, "{ not json")], "损坏账本不得被空信封覆盖")
+        self.assertFalse(events.events_path(self.ws).exists(), "不得生成旧影子账本 state/events.json")
         self.assertFalse((self.ws / "calendar").exists(), "拒绝写入后不得产生派生日历")
 
     def test_corrupt_migrated_ledger_refuses_write_without_overwrite(self):

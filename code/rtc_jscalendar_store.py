@@ -7,8 +7,9 @@
 - 真相账本：统一库 ``rtc.db`` 的 ``events`` 表（完整对象存 ``raw_json``）；
   ``<workspace>/state/jscalendar.json`` 只是同步回写的兼容镜像，信封里每条都是
   通过契约校验的 RFC 8984 Event 对象；
-- 旧影子账本（``state/events.json``）与旧导出层（``calendar/*.ics``）在迁移后归档到
-  ``state/legacy/``，运行时不再读、不再双写；
+- 全新工作区默认直接读写这套账本，不再要求 ``state/legacy/MANIFEST.json`` 之类的
+  迁移门控（D-030，L1 #414）；旧影子账本（``state/events.json``）与旧导出层
+  （``calendar/*.ics``）不再是任何读路径的真相来源（待 L2b 删净旧分支代码）；
 - 执行态（ack / missed / fireCount / 当天窗口）属运行账本与审计，不进事件定义对象，
   仍留在既有 ``state/alarms.json`` / history.db / audit.jsonl（见 time-model §9）。
 
@@ -83,8 +84,9 @@ def empty_envelope(now: datetime | None = None) -> dict[str, Any]:
 def load_store(workspace: Path, *, strict: bool = False) -> dict[str, Any]:
     """读 JSC 账本：统一库 ``events`` 表为真相，旧 JSON 镜像作兜底/兼容。
 
-    ``strict=True`` 供写路径使用：文件存在但 JSON 损坏、形状不对或含非法事件时
-    抛 ``ValueError``，避免把损坏账本当成空账本随后落盘覆盖原文件。
+    空库首次读（账本还不存在）返回空信封，不报错。``strict=True`` 供写路径使用：
+    账本存在但 JSON 损坏、形状不对或含非法事件时抛 ``ValueError``，避免把损坏
+    账本当成空账本随后落盘覆盖原文件。
     """
     path = store_path(workspace)
     try:
@@ -93,9 +95,7 @@ def load_store(workspace: Path, *, strict: bool = False) -> dict[str, Any]:
         if strict:
             raise ValueError(f"JSCalendar 账本 {path.name} 读取失败：{e}") from e
         raw = None
-    if not isinstance(raw, dict):
-        if strict:
-            raise ValueError(f"JSCalendar 账本 {path.name} 顶层不是对象")
+    if raw is None:
         return empty_envelope()
     events_raw = raw.get("events", [])
     aliases_raw = raw.get("aliases", {})
@@ -174,26 +174,22 @@ def upsert_event(envelope: dict[str, Any], event: dict[str, Any]) -> None:
 
 
 def is_migrated(workspace: Path) -> bool:
-    """已迁移：归档 manifest 在位，且统一库（或旧 JSON 镜像）里有 JSC 账本。"""
-    if not manifest_path(workspace).exists():
-        return False
+    """JSC 账本是否已落盘（统一库有 ``events`` 行 / 初始化标记，或旧 JSON 镜像在位）。
+
+    L1（#414）起不再读 ``state/legacy/MANIFEST.json`` 门控，默认读写路径也不再调用本
+    函数；仅剩 ``rtc_migrate``（L2a 整块删除）用它判断账本存在性，随之一并删除。
+    """
     return state_db.jsc_store_exists(workspace) or store_path(workspace).exists()
 
 
 def load_catalog(workspace: Path, *, strict: bool = False) -> list[dict[str, Any]]:
-    """目录事件统一读入口：已迁移读 JSC 账本（还原旧字典形状），未迁移回退旧目录。
+    """目录事件统一读入口：只读 JSC 账本（还原旧字典形状），空库返回空列表。
 
-    迁移后不再读 ``state/events.json`` 与 ``calendar/*.ics`` 旧真相文件。
+    D-030 起 JSCalendar 对象是唯一事件模型：不再回退 ``state/events.json`` 或
+    ``calendar/*.ics`` 旧真相文件，也不要求任何迁移门控。
     """
-    if is_migrated(workspace):
-        env = load_store(workspace, strict=strict)
-        return [jsc_to_legacy(ev) for ev in all_events(env)]
-    import rtc_events as events
-    import rtc_ics as ics
-
-    if ics.calendar_dir(workspace).exists():
-        return ics.load_all_events(workspace)
-    return events.all_events(events.load_events(workspace))
+    env = load_store(workspace, strict=strict)
+    return [jsc_to_legacy(ev) for ev in all_events(env)]
 
 
 # --------------------------------------------------------------------------- #
