@@ -538,8 +538,10 @@ def _shadow_event_from_ics(ev: dict[str, Any]) -> dict[str, Any]:
 
 
 def rebuild_shadow_from_ics(workspace: Path) -> int:
-    """从 ``.ics`` 真相重建 ``events.json`` 派生影子视图；幂等，事件集合与 `.ics` 逐条一致。
+    """从 ``.ics`` 真相重建派生视图；幂等，事件集合与 `.ics` 逐条一致。
 
+    未迁移工作区重建 ``events.json`` 影子文件；已迁移工作区走 JSC 账本，``save_events``
+    按完整信封做集合级替换（#444）：``.ics`` 已不存在的事件一并从账本清除，不再复活。
     派生视图只背契约字段；P3 适配器读影子账本时看到的核心判定字段与 `.ics` 对齐，
     不读到迁移前的陈旧快照。
     """
@@ -551,7 +553,7 @@ def rebuild_shadow_from_ics(workspace: Path) -> int:
 
 
 def apply_migration_to_ics(workspace: Path, backup_dir: Path, *, as_of: date | None = None) -> dict[str, Any]:
-    """真跑：先备份，再投影写 ``.ics``，重建索引，最后从 ``.ics`` 重建影子视图；旧文件不删不改。"""
+    """真跑：先备份，再投影写 ``.ics``，从 ``.ics`` 重建影子视图，最后重建索引；旧文件不删不改。"""
     plan = plan_migration_to_ics(workspace, as_of=as_of)
     backup = _backup_ics(workspace, backup_dir)
 
@@ -562,8 +564,8 @@ def apply_migration_to_ics(workspace: Path, backup_dir: Path, *, as_of: date | N
         by_uid[str(ev["uid"])] = ev
 
     written = ics.write_events(workspace, list(by_uid.values()), expected_snapshot=snapshot)
-    indexed = rebuild(workspace)
     shadow = rebuild_shadow_from_ics(workspace)
+    indexed = rebuild(workspace)
 
     plan["dry_run"] = False
     plan["backup_dir"] = str(backup)
