@@ -4,7 +4,7 @@
 旧工作区把账本拆在多个文件里：``alarms.json``、``alarms.next.json``、
 ``intents.json``、``schedule/*.json``、``delivery.log``、``audit.jsonl``、
 ``time-read.jsonl``、``jscalendar.json``、``history.db``、``metrics.db``、
-``calendar-index.db``、``tasks.db``。这里把它们收进一个 SQLite 库，按领域分表：
+``tasks.db``。这里把它们收进一个 SQLite 库，按领域分表：
 
 - ``alarm_slots``：当天 / 次日运行账本（完整 JSON 保真）；
 - ``intents``：取消 / 确认意图；
@@ -16,7 +16,6 @@
 - ``tasks``：待办（tasks.md 仍是导出视图）；
 - ``history_*``：执行历史四张表（events 改名 history_events，避免与 JSC 对象表重名）；
 - ``metrics_*``：统计索引；
-- ``calendar_*``：日历派生索引；
 - ``legacy_mirrors``：兼容镜像的指纹，用于识别旧文件被外部直接改动。
 
 兼容边界（必须保留，旧测试与外部脚本直接读写旧路径）：
@@ -62,7 +61,6 @@ SCHEDULE_REL = Path("state") / "schedule"
 TASKS_REL = Path("state") / "tasks.db"
 HISTORY_REL = Path("state") / "history.db"
 METRICS_REL = Path("state") / "metrics.db"
-CALINDEX_REL = Path("state") / "calendar-index.db"
 
 TASKS_COLUMNS = (
     "id",
@@ -97,7 +95,6 @@ HISTORY_TABLES = {
     "events": "history_events",
 }
 METRICS_TABLES = {"daily": "metrics_daily", "schedule": "metrics_schedule"}
-CALENDAR_TABLES = {"events": "calendar_events", "aliases": "calendar_aliases"}
 
 _T = TypeVar("_T")
 
@@ -330,34 +327,6 @@ CREATE TABLE IF NOT EXISTS metrics_schedule (
     valid_until TEXT,
     PRIMARY KEY (date, window)
 );
-
-CREATE TABLE IF NOT EXISTS calendar_events (
-    uid TEXT PRIMARY KEY,
-    kind TEXT,
-    start TEXT NOT NULL,
-    end TEXT,
-    rrule TEXT,
-    owner TEXT,
-    deadline TEXT,
-    status TEXT,
-    summary TEXT,
-    categories TEXT,
-    aliases TEXT,
-    tzid TEXT,
-    dtstamp TEXT,
-    rev TEXT,
-    cross_year TEXT,
-    raw_json TEXT NOT NULL,
-    source_year INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_cal_events_start ON calendar_events(start);
-CREATE INDEX IF NOT EXISTS idx_cal_events_year ON calendar_events(source_year);
-
-CREATE TABLE IF NOT EXISTS calendar_aliases (
-    alias TEXT NOT NULL,
-    uid TEXT NOT NULL,
-    PRIMARY KEY (alias, uid)
-);
 """
 
 
@@ -520,7 +489,6 @@ def _import_all_legacy(workspace: Path, con: sqlite3.Connection) -> None:
     _import_tasks_db(workspace, con)
     _import_history_db(workspace, con)
     _import_metrics_db(workspace, con)
-    _import_calindex_db(workspace, con)
 
 
 def _import_alarm_file(workspace: Path, con: sqlite3.Connection, slot: str, path: Path) -> None:
@@ -876,48 +844,6 @@ def _import_metrics_db(workspace: Path, con: sqlite3.Connection) -> None:
             ),
         )
     _mark_mirror(con, METRICS_REL, path)
-
-
-def _import_calindex_db(workspace: Path, con: sqlite3.Connection) -> None:
-    path = workspace / CALINDEX_REL
-    if not path.is_file():
-        return
-    got_ev = _legacy_db_rows(path, "events")
-    got_al = _legacy_db_rows(path, "aliases")
-    if got_ev is None:
-        return
-    for row in got_ev[0]:
-        con.execute(
-            "INSERT OR REPLACE INTO calendar_events(uid, kind, start, end, rrule, owner, deadline, "
-            "status, summary, categories, aliases, tzid, dtstamp, rev, cross_year, raw_json, source_year) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (
-                row.get("uid"),
-                row.get("kind"),
-                row.get("start") or "",
-                row.get("end"),
-                row.get("rrule"),
-                row.get("owner"),
-                row.get("deadline"),
-                row.get("status"),
-                row.get("summary"),
-                row.get("categories"),
-                row.get("aliases"),
-                row.get("tzid"),
-                row.get("dtstamp"),
-                row.get("rev"),
-                row.get("cross_year"),
-                row.get("raw_json") or "{}",
-                int(row.get("source_year") or 0),
-            ),
-        )
-    if got_al is not None:
-        for row in got_al[0]:
-            con.execute(
-                "INSERT OR IGNORE INTO calendar_aliases(alias, uid) VALUES(?,?)",
-                (row.get("alias"), row.get("uid")),
-            )
-    _mark_mirror(con, CALINDEX_REL, path)
 
 
 def _set_meta(con: sqlite3.Connection, key: str, value: str) -> None:
@@ -2238,106 +2164,3 @@ def mirror_metrics(workspace: Path) -> None:
             )
 
     _mirror_under_write_lock(workspace, METRICS_REL, path, reader, build)
-
-
-# --------------------------------------------------------------------------- #
-# 日历派生索引 calendar_* 表 + calendar-index.db 兼容镜像
-# --------------------------------------------------------------------------- #
-
-
-def calendar_read_connection(workspace: Path) -> tuple[sqlite3.Connection | None, bool]:
-    legacy = workspace / CALINDEX_REL
-    con = connect(workspace)
-    if con is not None:
-        if legacy.is_file() and _mirror_changed(con, CALINDEX_REL, legacy):
-            con.close()
-        else:
-            return con, True
-    if not legacy.is_file():
-        return None, False
-    lcon = sqlite3.connect(_ro_uri(legacy), uri=True, timeout=5.0)
-    lcon.row_factory = sqlite3.Row
-    return lcon, False
-
-
-def calendar_table(unified: bool, name: str) -> str:
-    return CALENDAR_TABLES[name] if unified else name
-
-
-def calendar_write_connection(workspace: Path) -> sqlite3.Connection:
-    return prepare_write(workspace)
-
-
-def mirror_calendar_index(workspace: Path) -> None:
-    path = workspace / CALINDEX_REL
-
-    def reader(
-        con: sqlite3.Connection,
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        rows = [dict(r) for r in con.execute("SELECT * FROM calendar_events ORDER BY start, uid").fetchall()]
-        aliases = [dict(r) for r in con.execute("SELECT * FROM calendar_aliases").fetchall()]
-        return rows, aliases
-
-    def build(data: tuple[list[dict[str, Any]], list[dict[str, Any]]], con: sqlite3.Connection) -> None:
-        rows, aliases = data
-        con.execute(
-            """CREATE TABLE events (
-                 uid TEXT PRIMARY KEY, kind TEXT, start TEXT NOT NULL, end TEXT, rrule TEXT,
-                 owner TEXT, deadline TEXT, status TEXT, summary TEXT, categories TEXT,
-                 aliases TEXT, tzid TEXT, dtstamp TEXT, rev TEXT, cross_year TEXT,
-                 raw_json TEXT NOT NULL, source_year INTEGER NOT NULL)"""
-        )
-        con.execute(
-            """CREATE TABLE aliases (
-                 alias TEXT NOT NULL, uid TEXT NOT NULL, PRIMARY KEY (alias, uid))"""
-        )
-        con.execute("CREATE INDEX idx_events_start ON events(start)")
-        con.execute("CREATE INDEX idx_events_year ON events(source_year)")
-        for r in rows:
-            con.execute(
-                """INSERT INTO events(uid, kind, start, end, rrule, owner, deadline, status, summary,
-                       categories, aliases, tzid, dtstamp, rev, cross_year, raw_json, source_year)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                [
-                    r.get("uid"),
-                    r.get("kind"),
-                    r.get("start"),
-                    r.get("end"),
-                    r.get("rrule"),
-                    r.get("owner"),
-                    r.get("deadline"),
-                    r.get("status"),
-                    r.get("summary"),
-                    r.get("categories"),
-                    r.get("aliases"),
-                    r.get("tzid"),
-                    r.get("dtstamp"),
-                    r.get("rev"),
-                    r.get("cross_year"),
-                    r.get("raw_json"),
-                    r.get("source_year"),
-                ],
-            )
-        for r in aliases:
-            con.execute("INSERT INTO aliases(alias, uid) VALUES(?,?)", [r.get("alias"), r.get("uid")])
-
-    _mirror_under_write_lock(workspace, CALINDEX_REL, path, reader, build)
-
-
-def clear_calendar_index(workspace: Path) -> None:
-    """清空派生索引并删掉兼容镜像（迁移回滚用）。"""
-    con = connect(workspace, write=True)
-    if con is not None:
-        try:
-            con.execute("BEGIN IMMEDIATE")
-            con.execute("DELETE FROM calendar_events")
-            con.execute("DELETE FROM calendar_aliases")
-            _drop_mirror_mark(con, CALINDEX_REL)
-            con.execute("COMMIT")
-        except BaseException:
-            with _suppress_rollback(con):
-                con.execute("ROLLBACK")
-            raise
-        finally:
-            con.close()
-    (workspace / CALINDEX_REL).unlink(missing_ok=True)

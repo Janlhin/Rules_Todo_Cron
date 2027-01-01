@@ -177,7 +177,7 @@ def is_migrated(workspace: Path) -> bool:
     """JSC 账本是否已落盘（统一库有 ``events`` 行 / 初始化标记，或旧 JSON 镜像在位）。
 
     L1（#414）起不再读 ``state/legacy/MANIFEST.json`` 门控，默认读写路径也不再调用本
-    函数；仅剩 ``rtc_migrate``（L2a 整块删除）用它判断账本存在性，随之一并删除。
+    函数；离线迁移模块删除后仅作为对外查询保留。
     """
     return state_db.jsc_store_exists(workspace) or store_path(workspace).exists()
 
