@@ -175,9 +175,9 @@ RFC 5545 ICS 导出保持同一身份与 `SEQUENCE` 口径（#198），RFC 9557 
 
 ```bash
 python code/tests/test_jscalendar.py
-python -m ruff check code install.py
-python -m ruff format --check code install.py
-python -m mypy code install.py
+python -m ruff check code install.py scripts
+python -m ruff format --check code install.py scripts
+python -m mypy
 ```
 
 测试层用 `jsonschema`（dev 依赖）对 `contract/jscalendar.schema.json` 跑契约，与

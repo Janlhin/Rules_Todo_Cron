@@ -5,7 +5,7 @@
 .PARAMETER Python
     用来跑 pylint 的解释器；默认 PATH 上的 python。
 .NOTES
-    扫描范围与 vulture / mypy / coverage 一致：只扫生产代码 code/*.py 与 install.py，
+    扫描范围与 vulture / mypy 一致：生产代码 code/*.py、install.py 与 scripts/*.py，
     排除 code/tests（测试夹具的样板重复不是生产代码重复）。
     最小相似行数保持 pylint 默认 4，不放宽；阈值 3% 由本脚本统一判，不用 fail-under 凑数。
 #>
@@ -26,7 +26,7 @@ try {
     # 否则 R0801 命中会让 pylint 自带评分先变红，看不到实际重复率。
     $output = & $Python -m pylint `
         --disable=all --enable=duplicate-code --reports=y --persistent=n --fail-under=0 `
-        --ignore-paths='^code/tests/' code install.py 2>&1
+        --ignore-paths='^code/tests/' code install.py scripts 2>&1
     $pylintExit = $LASTEXITCODE
     # 0 = 无重复块；8 = R0801（refactor 位，重复块命中）。其余为执行/解析错误。
     if ($pylintExit -ne 0 -and $pylintExit -ne 8) {
