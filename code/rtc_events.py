@@ -23,6 +23,7 @@ import json
 import os
 import tempfile
 import uuid
+from collections.abc import Iterable
 from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any
@@ -477,23 +478,37 @@ def _patch_jsc_event(orig: dict[str, Any], base: dict[str, Any], old: dict[str, 
     return patched
 
 
-def save_events(workspace: Path, envelope: dict[str, Any]) -> None:
+def save_events(
+    workspace: Path, envelope: dict[str, Any], *, changed_uids: Iterable[str] | None = None
+) -> None:
     """原子落盘影子账本：临时文件 + fsync + ``os.replace``。只碰自己的影子文件。
 
     已迁移（#182 P4）工作区把事件定义落进 JSCalendar 对象账本；旧影子文件不再双写。
     #373：读原账本后只修补 / 新增目标对象，不做 ``jsc_to_legacy`` → ``legacy_to_jsc``
     全库往返，避免静默清空 JSCalendar 标准字段、吞掉 ``P1M`` 时长并重写时区。
+    #430：传入 ``changed_uids`` 时只修补变更 uid 并走库内增量写，不再对全库做
+    ``jsc_to_legacy`` 基线比对与整表 DELETE/INSERT。
     """
     import rtc_jscalendar_store as store
 
     if store.is_migrated(workspace):
         jsc_env = store.load_store(workspace, strict=True)
-        baseline = {str(ev["uid"]): store.jsc_to_legacy(ev) for ev in store.all_events(jsc_env)}
-        for old in all_events(envelope):
+        changed = {str(uid) for uid in changed_uids} if changed_uids is not None else None
+        if changed is None:
+            baseline = {str(ev["uid"]): store.jsc_to_legacy(ev) for ev in store.all_events(jsc_env)}
+            targets = all_events(envelope)
+        else:
+            baseline = {}
+            by_uid = {str(old["uid"]): old for old in all_events(envelope)}
+            targets = [by_uid[uid] for uid in changed if uid in by_uid]
+        orig_by_uid = {str(ev["uid"]): ev for ev in store.all_events(jsc_env)}
+        for old in targets:
             uid = str(old["uid"])
-            orig = store.get_event(jsc_env, uid)
+            orig = orig_by_uid.get(uid)
             base = baseline.get(uid)
-            if orig is not None and base is not None:
+            if orig is not None:
+                if base is None:
+                    base = store.jsc_to_legacy(orig)
                 if old == base:
                     continue
                 try:
@@ -506,7 +521,7 @@ def save_events(workspace: Path, envelope: dict[str, Any]) -> None:
                     store.upsert_event(jsc_env, store.legacy_to_jsc(old, time_zone=time_zone))
                 except Exception as e:
                     raise ValueError(f"事件 {uid!r} 转 JSCalendar 失败：{e}") from e
-        store.save_store(workspace, jsc_env)
+        store.save_store(workspace, jsc_env, changed_uids=changed)
         return
 
     envelope["generatedAt"] = rtc_clock.now().astimezone().isoformat()
