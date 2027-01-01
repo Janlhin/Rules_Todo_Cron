@@ -129,6 +129,18 @@ def _ro_uri(path: Path) -> str:
     return f"{path.resolve().as_uri()}?mode=ro"
 
 
+#: 已确认建好 schema 的库指纹 → 跳过每次写连接重复执行整段 DDL（#432）。
+_ENSURED_SCHEMAS: dict[Path, tuple[int, int]] = {}
+
+
+def _file_sig(path: Path) -> tuple[int, int]:
+    try:
+        st = path.stat()
+    except OSError:
+        return (-1, -1)
+    return (st.st_size, st.st_mtime_ns)
+
+
 def connect(workspace: Path, *, write: bool = False) -> sqlite3.Connection | None:
     """打开 rtc.db。只读时库不存在返回 None；写连接会自动建 schema。"""
     path = db_path(workspace)
@@ -147,7 +159,10 @@ def connect(workspace: Path, *, write: bool = False) -> sqlite3.Connection | Non
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA busy_timeout=10000")
     con.execute("PRAGMA foreign_keys=ON")
-    ensure_schema(con)
+    sig = _file_sig(path)
+    if _ENSURED_SCHEMAS.get(path) != sig:
+        ensure_schema(con)
+        _ENSURED_SCHEMAS[path] = _file_sig(path)
     return con
 
 
@@ -1646,9 +1661,9 @@ def append_time_read_event(workspace: Path, payload: dict[str, Any]) -> None:
 
 
 def _replace_jsc_store(con: sqlite3.Connection, envelope: dict[str, Any]) -> None:
-    con.execute("DELETE FROM events")
-    con.execute("DELETE FROM event_aliases")
-    computed_aliases: dict[str, str] = {}
+    """增量同步事件表与别名表；未变行不重写，保住 rowid 顺序与 alias 口径（#432）。"""
+    rows_by_uid: dict[str, tuple[Any, ...]] = {}
+    alias_pairs: list[tuple[str, str]] = []
     events = envelope.get("events")
     for ev in events if isinstance(events, list) else []:
         if not isinstance(ev, dict) or not ev.get("uid"):
@@ -1656,32 +1671,53 @@ def _replace_jsc_store(con: sqlite3.Connection, envelope: dict[str, Any]) -> Non
         uid = str(ev["uid"])
         raw_aliases = ev.get("x-rtc:aliases")
         aliases = [str(a) for a in raw_aliases] if isinstance(raw_aliases, list) else []
-        con.execute(
-            "INSERT OR REPLACE INTO events(uid, kind, start, end, time_zone, title, status, "
-            "raw_json, updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
-            (
-                uid,
-                ev.get("x-rtc:kind") or "once",
-                ev.get("start"),
-                None if ev.get("duration") in (None, "PT0S") else ev.get("end"),
-                ev.get("timeZone"),
-                ev.get("title"),
-                ev.get("status"),
-                _json_text(ev),
-                ev.get("updatedAt") or ev.get("x-rtc:updatedAt") or ev.get("x-rtc:createdAt"),
-            ),
+        rows_by_uid[uid] = (
+            uid,
+            ev.get("x-rtc:kind") or "once",
+            ev.get("start"),
+            None if ev.get("duration") in (None, "PT0S") else ev.get("end"),
+            ev.get("timeZone"),
+            ev.get("title"),
+            ev.get("status"),
+            _json_text(ev),
+            ev.get("updatedAt") or ev.get("x-rtc:updatedAt") or ev.get("x-rtc:createdAt"),
         )
-        for alias in aliases:
-            con.execute("INSERT OR IGNORE INTO event_aliases(alias, uid) VALUES(?,?)", (alias, uid))
-            computed_aliases[alias] = uid
+        alias_pairs.extend((alias, uid) for alias in aliases)
     env_aliases = envelope.get("aliases")
     if isinstance(env_aliases, dict):
         for alias, uid in env_aliases.items():
             if alias and uid:
-                con.execute(
-                    "INSERT OR IGNORE INTO event_aliases(alias, uid) VALUES(?,?)", (str(alias), str(uid))
-                )
-                computed_aliases[str(alias)] = str(uid)
+                alias_pairs.append((str(alias), str(uid)))
+
+    existing = {str(r[0]): str(r[1]) for r in con.execute("SELECT uid, raw_json FROM events").fetchall()}
+    stale = [uid for uid in existing if uid not in rows_by_uid]
+    if stale:
+        con.executemany("DELETE FROM events WHERE uid=?", [(uid,) for uid in stale])
+    changed = [row for uid, row in rows_by_uid.items() if existing.get(uid) != row[7]]
+    to_update = [row[1:] + (row[0],) for row in changed if row[0] in existing]
+    to_insert = [row for row in changed if row[0] not in existing]
+    if to_update:
+        con.executemany(
+            "UPDATE events SET kind=?, start=?, end=?, time_zone=?, title=?, status=?, "
+            "raw_json=?, updated_at=? WHERE uid=?",
+            to_update,
+        )
+    if to_insert:
+        con.executemany(
+            "INSERT INTO events(uid, kind, start, end, time_zone, title, status, "
+            "raw_json, updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+            to_insert,
+        )
+    want_pairs = set(alias_pairs)
+    have_pairs = {
+        (str(r[0]), str(r[1])) for r in con.execute("SELECT alias, uid FROM event_aliases").fetchall()
+    }
+    if want_pairs != have_pairs:
+        con.execute("DELETE FROM event_aliases")
+        con.executemany(
+            "INSERT OR IGNORE INTO event_aliases(alias, uid) VALUES(?,?)",
+            list(dict.fromkeys(alias_pairs)),
+        )
 
 
 def _read_jsc_db(con: sqlite3.Connection) -> dict[str, Any]:
@@ -1758,20 +1794,22 @@ def write_jsc_store(workspace: Path, envelope: dict[str, Any]) -> None:
         if isinstance(envelope.get("version"), (int, str)):
             _set_meta(con, "jsc_version", str(envelope["version"]))
         _set_meta(con, "jsc_initialized", "1")
-        payload = json.dumps(envelope, ensure_ascii=False, indent=2) + "\n"
-        tmp = _tmp_path(path, prefix=".jsc.")
-        try:
-            with tmp.open("wb") as fh:
-                fh.write(payload.encode("utf-8"))
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, path)
-            _mark_mirror(con, JSC_REL, path)
-            con.execute("COMMIT")
-        except BaseException:
-            if tmp.exists():
-                tmp.unlink()
-            raise
+        payload = (json.dumps(envelope, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        # 镜像内容未变时跳过临时文件 + fsync + replace，仍刷新镜像签名并提交库事务（#432）。
+        if not (path.is_file() and path.read_bytes() == payload):
+            tmp = _tmp_path(path, prefix=".jsc.")
+            try:
+                with tmp.open("wb") as fh:
+                    fh.write(payload)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp, path)
+            except BaseException:
+                if tmp.exists():
+                    tmp.unlink()
+                raise
+        _mark_mirror(con, JSC_REL, path)
+        con.execute("COMMIT")
     except BaseException:
         with _suppress_rollback(con):
             con.execute("ROLLBACK")
