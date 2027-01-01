@@ -23,13 +23,13 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import rtc_clock  # noqa: E402
+import rtc_db as state_db  # noqa: E402
 import rtc_events as events  # noqa: E402
 import rtc_ics as ics  # noqa: E402
 import rtc_jscalendar as jsc  # noqa: E402
 import rtc_jscalendar_store as store  # noqa: E402
 
 ROUTINE_REL = Path("rules") / "routines.json"
-STATE_REL = Path("state") / "alarms.json"
 
 
 def _read_json(path: Path) -> dict[str, Any] | None:
@@ -51,7 +51,12 @@ def _routine_events(
     workspace: Path, routine: dict[str, Any], ref_day: date, by_alias: dict[str, dict[str, Any]]
 ) -> Iterator[tuple[dict[str, Any], dict[str, Any] | None]]:
     """窗口投影：按旧 id 别名沿用已匹配的 uid，叠加当天账本实例。"""
-    state = _read_json(workspace / STATE_REL)
+    try:
+        state = state_db.read_alarm_state(workspace, "current")
+    except (OSError, ValueError):
+        state = None
+    if not isinstance(state, dict):
+        state = None
     ledger = _ledger_index(state)
     tz_offset = str(routine.get("tzOffset") or events.DEFAULT_OFFSET)
     tzid_raw = str(routine.get("timezone") or "").strip() or None

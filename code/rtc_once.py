@@ -232,12 +232,11 @@ def _main() -> int:
     wid = f"once-{hh:02d}{mm:02d}-{target.strftime('%Y%m%d')}"
     iso = date_iso
 
-    state_path = ws / "state" / "alarms.json"
     before = None
     try:
         raw_state = state_db.read_alarm_state(ws, "current")
         before = raw_state if isinstance(raw_state, dict) else None
-    except (OSError, ValueError, UnicodeDecodeError):
+    except (OSError, ValueError):
         before = None
 
     raw = routines.read_bytes()
@@ -328,13 +327,13 @@ def _main() -> int:
                             if key in old:
                                 w[key] = old[key]
                 current["rev"] = old_rev + 1
-                core.atomic_write(state_path, current, expected_rev=old_rev)
+                core.write_alarm_slot("current", current, expected_rev=old_rev)
             else:
                 print("提示：账本已跨日，今天的状态以本次重建为准，不合并昨天的确认。", file=sys.stderr)
         except core.Conflict as exc:
-            print(f"警告：合并既有状态时账本被并发修改（{exc}），请检查 state/alarms.json", file=sys.stderr)
+            print(f"警告：合并既有状态时账本被并发修改（{exc}），请检查 state/rtc.db", file=sys.stderr)
         except (OSError, ValueError) as exc:
-            print(f"警告：合并既有状态失败（{exc}），请检查 state/alarms.json", file=sys.stderr)
+            print(f"警告：合并既有状态失败（{exc}），请检查 state/rtc.db", file=sys.stderr)
 
     print(f"已登记：{iso} {start}–{end} 「{args.label}」一次性，id={wid}")
     if used_default_clock:

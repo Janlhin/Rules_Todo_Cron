@@ -11,7 +11,7 @@
   迁移门控（D-030，L1 #414）；旧影子账本（``state/events.json``）与旧导出层
   （``calendar/*.ics``）不再是任何读路径的真相来源（待 L2b 删净旧分支代码）；
 - 执行态（ack / missed / fireCount / 当天窗口）属运行账本与审计，不进事件定义对象，
-  仍留在既有 ``state/alarms.json`` / history.db / audit.jsonl（见 time-model §9）。
+  仍留在既有 ``state/rtc.db`` 的运行账本 / history.db / audit_events 表（见 time-model §9）。
 
 边界：纯标准库 + 既有 ``rtc_jscalendar`` 校验层；不在 ``plan`` / ``due`` / ``ack``
 tick 热路径上。

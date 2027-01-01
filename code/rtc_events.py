@@ -7,12 +7,12 @@
 兼容镜像，见 ``rtc_db.py`` 与 ``docs/contracts/state-rtc-db.md``）；本模块把读写
 委派给该账本并在旧字典形状 ↔ JSCalendar 对象间还原，不再读写
 ``state/events.json`` 影子文件（历史口径见 D-017 / D-020 / D-021，均已收口）。
-执行态账本同样统一收 ``state/rtc.db``（``state/alarms.json`` 为兼容镜像）。
+执行态账本同样统一收 ``state/rtc.db``。
 
 边界：
 
 - 纯标准库；**不被** ``plan`` / ``due`` / ``ack`` 热路径 import（有静态断言测试守住）。
-- 不修改旧 ``routines.json`` / ``alarms.json``；派生永不反写真相
+- 不修改旧 ``routines.json`` / 运行账本（``rtc.db``）；派生永不反写真相
   （``docs/architecture.md`` §5 规则 1）。
 - RRULE 只生成标准字符串，不做实例展开（展开属 P3）。
 - 事件级时区、提醒策略、投递渠道沿用既有各自字段，本模块不重复建模。

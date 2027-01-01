@@ -216,7 +216,7 @@ def build_material(workspace: Path, now: datetime) -> list[str]:
     lines.append("")
     lines.append("## 接手要求")
     lines.append("  这是重启后的第一次唤醒：先核对上面的积压与缺失，再回应用户。")
-    lines.append("  不要手改 rules/routines.json 或 state/alarms.json，改动走 rtc.py 子命令。")
+    lines.append("  不要手改 rules/routines.json 或 state/rtc.db，改动走 rtc.py 子命令。")
 
     _write_marker(Path(workspace), identity, now)
     return lines

@@ -74,23 +74,23 @@ python rtc.py cancel --uid <uid> --undo
 如果每天只在 06:00 跑一次 `plan`，当天 00:30–00:35 的窗口在生成时早就过期了，
 会被判成 `skipped / late_plan`，永远不会响。现在的做法是：
 
-- 06:00 的 `plan` 生成**今天**账本后，顺手把**明天**的账本写到
-  `state/alarms.next.json`；明天 00:xx 的窗口在预排时还是 `pending`。
-- 跨日后的第一轮 `due` 发现 `alarms.next.json` 的 `planDate` 是今天，
-  就直接把它激活成 `state/alarms.json`，不再现场重算（`generatedBy` 记为
+- 06:00 的 `plan` 生成**今天**账本后，顺手把**明天**的账本写进
+  `state/rtc.db` 的 `alarm_slots(slot=next)`；明天 00:xx 的窗口在预排时还是 `pending`。
+- 跨日后的第一轮 `due` 发现 `alarm_slots(next)` 的 `planDate` 是今天，
+  就直接把它激活成 `alarm_slots(current)`，不再现场重算（`generatedBy` 记为
   `rtc-plan:prebuilt`）。
 - `plan --for-date <YYYY-MM-DD>` 可以单独预排，但只允许 **D+1**；更远的日期
   会退 `3`，避免一个预排槽位被占住。
-- 预排失败或某天的配置坏了，只影响 `alarms.next.json`，不影响今天的账本；
+- 预排失败或某天的配置坏了，只影响次日槽位 `alarm_slots(next)`，不影响今天的账本；
   过期预排会在下一次 `due` 时丢掉。正常 `plan` 仍然只增不改今天已存在的账本。
 
 
 
-`state/alarms.json` 只保存**当天**的计划加最近 14 天的执行摘要。想查一年前某天的日程安排，
-靠的是另一份东西：**每日快照**。
+`state/rtc.db` 的 `alarm_slots(current)` 只保存**当天**的计划加最近 14 天的执行摘要。
+想查一年前某天的日程安排，靠的是另一份东西：**每日快照**（`schedule_snapshots` 表）。
 
 ```
-state/schedule/2026-12-15.json
+state/rtc.db → schedule_snapshots(date=2026-12-15)
 ```
 
 `plan` 成功后写一份，写一次留永久，不清理。每份约 0.5–2 KB，一年不到 1 MB。
@@ -261,13 +261,13 @@ python rtc.py stats --q 起床 --kind oneoff
 ### 三层存储的分工
 
 ```
-state/alarms.json      当天状态 + 14 天执行摘要   ← 主链路当前状态
-state/alarms.next.json 次日预排账本（跨日 due 激活）← 临时槽位
-state/schedule/*.json  每日完整快照（计划 + 结果）  ← 永久历史存档
-metrics.db             统计索引，可缺失            ← 旁路
+state/rtc.db → alarm_slots(current)   当天状态 + 14 天执行摘要   ← 唯一真相
+state/rtc.db → alarm_slots(next)      次日预排账本（跨日 due 激活）← 临时槽位
+state/rtc.db → schedule_snapshots     每日完整快照（计划 + 结果）  ← 永久历史存档
+state/rtc.db → metrics_*              统计索引                     ← 派生索引
 ```
 
-**一年后回来查得到**，靠的是 `state/schedule/`——它不受 14 天截断影响。
+**一年后回来查得到**，靠的是 `schedule_snapshots` 表——它不受 14 天截断影响。
 
 `metrics.db` 的 `daily` 表也记这些，但它是旁路（要有人跑 `sync`），
 `schedule` 表是快照的 SQL 索引。快照才是权威存档。
