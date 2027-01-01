@@ -129,6 +129,12 @@ def _ro_uri(path: Path) -> str:
     return f"{path.resolve().as_uri()}?mode=ro"
 
 
+def _is_transient_init_error(exc: sqlite3.OperationalError) -> bool:
+    """并发首次建库时 Windows 可能把共享冲突报成 readonly / busy。"""
+    msg = str(exc).lower()
+    return "readonly" in msg or "locked" in msg or "busy" in msg
+
+
 def connect(workspace: Path, *, write: bool = False) -> sqlite3.Connection | None:
     """打开 rtc.db。只读时库不存在返回 None；写连接会自动建 schema。"""
     path = db_path(workspace)
@@ -143,12 +149,30 @@ def connect(workspace: Path, *, write: bool = False) -> sqlite3.Connection | Non
         except sqlite3.Error:
             return None
     _state_dir(workspace)
-    con = sqlite3.connect(path, timeout=10.0, isolation_level=None)
-    con.row_factory = sqlite3.Row
-    con.execute("PRAGMA busy_timeout=10000")
-    con.execute("PRAGMA foreign_keys=ON")
-    ensure_schema(con)
-    return con
+    attempt = 0
+    while True:
+        wcon: sqlite3.Connection | None = None
+        try:
+            wcon = sqlite3.connect(path, timeout=10.0, isolation_level=None)
+            wcon.row_factory = sqlite3.Row
+            wcon.execute("PRAGMA busy_timeout=10000")
+            wcon.execute("PRAGMA foreign_keys=ON")
+            ensure_schema(wcon)
+        except sqlite3.OperationalError as exc:
+            if wcon is not None:
+                with contextlib.suppress(sqlite3.Error):
+                    wcon.close()
+            if attempt < 2 and _is_transient_init_error(exc):
+                attempt += 1
+                time.sleep(0.02 * attempt)
+                continue
+            raise
+        except BaseException:
+            if wcon is not None:
+                with contextlib.suppress(sqlite3.Error):
+                    wcon.close()
+            raise
+        return wcon
 
 
 _SCHEMA_SQL = """
@@ -361,8 +385,27 @@ CREATE TABLE IF NOT EXISTS calendar_aliases (
 """
 
 
+# 拆成单句后在单个 BEGIN IMMEDIATE 事务内执行：executescript 会隐式提交，
+# 无法持写锁，并发首次建库时易撞 SQLITE_READONLY / SQLITE_BUSY。
+_SCHEMA_STATEMENTS = tuple(stmt.strip() + ";" for stmt in _SCHEMA_SQL.split(";") if stmt.strip())
+
+
 def ensure_schema(con: sqlite3.Connection) -> None:
-    con.executescript(_SCHEMA_SQL)
+    """仅首次建库或 schema_version 不匹配时跑建表脚本；旧库缺版本时按升级处理。"""
+    if _get_meta(con, "schema_version") == str(SCHEMA_VERSION):
+        return
+    con.execute("BEGIN IMMEDIATE")
+    try:
+        # 持写锁后复查：并发连接可能已建好库并写入 schema_version。
+        if _get_meta(con, "schema_version") != str(SCHEMA_VERSION):
+            for stmt in _SCHEMA_STATEMENTS:
+                con.execute(stmt)
+            _set_meta(con, "schema_version", str(SCHEMA_VERSION))
+        con.execute("COMMIT")
+    except BaseException:
+        with _suppress_rollback(con):
+            con.execute("ROLLBACK")
+        raise
 
 
 # --------------------------------------------------------------------------- #
