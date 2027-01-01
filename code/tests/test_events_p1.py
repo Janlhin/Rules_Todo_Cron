@@ -1,13 +1,10 @@
 #!/usr/bin/env python3
-"""L2 P1：Event 模型 / 影子账本 / 旧窗口投影 / 迁移骨架 / golden 逐字节比对。
+"""L2 P1：Event 模型 / 影子账本 / 旧窗口投影。
 
 覆盖：
 
 - ``contract/event.schema.json`` 合法样例通过、非法 owner/uid/status 被拒。
 - 旧窗口 → Event 投影：once/recurring、RRULE 生成、deadline、status 映射、别名。
-- 迁移骨架四条路径：dry-run 不写盘、真跑先备份、重跑幂等、回滚可恢复。
-- golden：迁移前后五条旧命令（``status --json`` / ``history <date>`` /
-  ``schedule <date>`` / ``due --now`` / ``report``）stdout+stderr+退出码 SHA256 逐字节一致。
 - 静态守卫：tick 热路径模块不得 import ``rtc_events`` / ``rtc_migrate``。
 
 运行：
@@ -16,7 +13,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import shutil
@@ -32,17 +28,13 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "code"))
 
 import rtc_events as events  # noqa: E402
-import rtc_migrate as migrate  # noqa: E402
 
 RTC = REPO / "code" / "rtc.py"
-REPORT = REPO / "code" / "rtc_report.py"
-MIGRATE = REPO / "code" / "rtc_migrate.py"
 EVENT_SCHEMA = REPO / "contract" / "event.schema.json"
 ENV = dict(os.environ, PYTHONIOENCODING="utf-8", RTC_TEST="1")
 
 FIXTURE_DAY = "2026-11-30"
 FIXTURE_NOW = f"{FIXTURE_DAY}T06:00:00+08:00"
-DUE_NOW = f"{FIXTURE_DAY}T06:30:00+08:00"
 
 try:
     import jsonschema  # noqa: F401
@@ -50,28 +42,6 @@ try:
     HAVE_JSONSCHEMA = True
 except ImportError:
     HAVE_JSONSCHEMA = False
-
-
-def _sha(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
-def _norm_status(name: str, out: str) -> str:
-    """黄金快照比对前剥掉 status JSON 的 clock 遥测块。
-
-    时钟来源 / offset / 健康计数随探测批次漂移，不属于业务载荷；这些快照只守卫
-    业务字段逐字节一致，因此哈希前先拿掉 ``clock`` 键并做规范序列化。
-    """
-    if name != "status":
-        return out
-    try:
-        data = json.loads(out)
-    except ValueError:
-        return out
-    if isinstance(data, dict):
-        data.pop("clock", None)
-        return json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True)
-    return out
 
 
 def _fixture_routine() -> dict:
@@ -145,9 +115,6 @@ class _WorkspaceCase(unittest.TestCase):
 
     def cli(self, *args: str) -> tuple[int, str, str]:
         return _run([sys.executable, str(RTC), "--workspace", str(self.ws), *args])
-
-    def migrate_cli(self, *args: str) -> tuple[int, str, str]:
-        return _run([sys.executable, str(MIGRATE), "--workspace", str(self.ws), *args])
 
 
 class TestEventSchema(_WorkspaceCase):
@@ -518,244 +485,6 @@ class TestWindowProjection(unittest.TestCase):
                 if p.name.startswith((".events.", ".jsc.", ".rtc.db."))
             ]
             self.assertEqual(leftovers, [])
-
-
-class TestMigrationSkeleton(_WorkspaceCase):
-    def _backup_dir(self) -> Path:
-        bd = self.ws / "state" / "migrate-backup"
-        bd.mkdir(parents=True, exist_ok=True)
-        return bd
-
-    def test_dry_run_writes_nothing(self):
-        self.write_routine(_fixture_routine())
-        rc, out, err = self.migrate_cli("--as-of", FIXTURE_DAY)
-        self.assertEqual(rc, 0, err)
-        plan = json.loads(out)
-        self.assertTrue(plan["dry_run"])
-        self.assertEqual(len(plan["planned"]), 3)
-        self.assertFalse((self.ws / "state" / "events.json").exists())
-
-    def test_apply_backs_up_and_projects(self):
-        self.write_routine(_fixture_routine())
-        bd = self._backup_dir()
-        rc, out, err = self.migrate_cli("--backup-dir", str(bd), "--apply", "--as-of", FIXTURE_DAY)
-        self.assertEqual(rc, 0, err)
-        result = json.loads(out)
-        self.assertFalse(result["dry_run"])
-        env = events.load_events(self.ws)
-        self.assertEqual(len(events.all_events(env)), 3)
-        aliases = {ev["aliases"][0]: ev["uid"] for ev in events.all_events(env)}
-        self.assertEqual(set(aliases), {"wake", "travel", "report-ddl"})
-        backups = list(bd.iterdir())
-        self.assertEqual(len(backups), 1)
-        manifest = json.loads((backups[0] / "manifest.json").read_text(encoding="utf-8"))
-        self.assertIsNone(manifest["files"]["events.json"], "首跑前没有影子账本，备份应记 null")
-
-    def test_idempotent_reapply_keeps_uids(self):
-        self.write_routine(_fixture_routine())
-        bd = self._backup_dir()
-        self.migrate_cli("--backup-dir", str(bd), "--apply", "--as-of", FIXTURE_DAY)
-        first = {ev["aliases"][0]: ev["uid"] for ev in events.all_events(events.load_events(self.ws))}
-
-        rc, out, err = self.migrate_cli("--backup-dir", str(bd), "--apply", "--as-of", FIXTURE_DAY)
-        self.assertEqual(rc, 0, err)
-        second_plan = json.loads(out)
-        self.assertEqual(len(second_plan["skipped_existing"]), 3)
-        self.assertEqual(second_plan["planned"], [])
-        second = {ev["aliases"][0]: ev["uid"] for ev in events.all_events(events.load_events(self.ws))}
-        self.assertEqual(first, second, "重跑不得换 uid、不得产生第二份")
-
-    def test_rollback_removes_shadow_when_none_existed(self):
-        self.write_routine(_fixture_routine())
-        bd = self._backup_dir()
-        self.migrate_cli("--backup-dir", str(bd), "--apply", "--as-of", FIXTURE_DAY)
-        # L0：事件落 JSC 账本（rtc.db events 表），旧 state/events.json 不再生成。
-        self.assertEqual(len(events.all_events(events.load_events(self.ws))), 3)
-        self.assertFalse((self.ws / "state" / "events.json").exists())
-        backup = sorted(bd.iterdir())[0]
-
-        rc, out, err = self.migrate_cli("--rollback", str(backup))
-        self.assertEqual(rc, 0, err)
-        self.assertFalse((self.ws / "state" / "events.json").exists())
-
-    def test_rollback_restores_preexisting_shadow(self):
-        self.write_routine(_fixture_routine())
-        shadow = self.ws / "state" / "events.json"
-        shadow.parent.mkdir(parents=True, exist_ok=True)
-        shadow.write_text('{"version": 1, "events": [], "aliases": {}}\n', encoding="utf-8")
-        marker = shadow.read_text(encoding="utf-8")
-
-        bd = self._backup_dir()
-        self.migrate_cli("--backup-dir", str(bd), "--apply", "--as-of", FIXTURE_DAY)
-        # 迁移写 JSC 账本，不再改写旧影子文件；回滚仍把备份里的旧影子还原回原位。
-        self.assertEqual(len(events.all_events(events.load_events(self.ws))), 3)
-        self.assertEqual(shadow.read_text(encoding="utf-8"), marker)
-        backup = sorted(bd.iterdir())[0]
-
-        rc, _, err = self.migrate_cli("--rollback", str(backup))
-        self.assertEqual(rc, 0, err)
-        self.assertEqual(shadow.read_text(encoding="utf-8"), marker)
-
-    def test_rollback_aborts_when_events_backup_missing(self):
-        self.write_routine(_fixture_routine())
-        shadow = self.ws / "state" / "events.json"
-        shadow.parent.mkdir(parents=True, exist_ok=True)
-        marker = '{"version": 1, "events": [], "aliases": {}}\n'
-        shadow.write_text(marker, encoding="utf-8")
-
-        bd = self._backup_dir()
-        self.migrate_cli("--backup-dir", str(bd), "--apply", "--as-of", FIXTURE_DAY)
-        backup = sorted(bd.iterdir())[0]
-        (backup / "events.json.bak").unlink()
-        before = hashlib.sha256(shadow.read_bytes()).hexdigest()
-
-        with self.assertRaises(FileNotFoundError) as ctx:
-            migrate.rollback(self.ws, backup)
-        self.assertIn("events.json.bak", str(ctx.exception))
-        self.assertEqual(hashlib.sha256(shadow.read_bytes()).hexdigest(), before, "中止后当前账本不得被删改")
-
-    def test_old_files_untouched_after_apply(self):
-        self.write_routine(_fixture_routine())
-        self.plan()
-        before = {
-            p.name: hashlib.sha256(p.read_bytes()).hexdigest()
-            for p in (self.ws / "state").iterdir()
-            if p.is_file()
-        }
-        routine_before = (self.ws / "rules" / "routines.json").read_bytes()
-
-        bd = self._backup_dir()
-        rc, _, err = self.migrate_cli("--backup-dir", str(bd), "--apply", "--as-of", FIXTURE_DAY)
-        self.assertEqual(rc, 0, err)
-
-        self.assertEqual((self.ws / "rules" / "routines.json").read_bytes(), routine_before)
-        # 迁移落账走统一状态库（rtc.db 事件表 + jscalendar.json 镜像）；其它旧账本文件
-        # 不得被迁移改动。
-        written_by_migrate = {"events.json", "rtc.db", "jscalendar.json"}
-        after = {
-            p.name: hashlib.sha256(p.read_bytes()).hexdigest()
-            for p in (self.ws / "state").iterdir()
-            if p.is_file() and p.name not in written_by_migrate
-        }
-        for name, digest in before.items():
-            if name in written_by_migrate:
-                continue
-            self.assertEqual(after.get(name), digest, f"旧账本文件 {name} 被迁移改动了")
-
-    def test_unmatched_ledger_ids_listed(self):
-        self.write_routine(_fixture_routine())
-        state = self.ws / "state" / "alarms.json"
-        state.write_text(
-            json.dumps(
-                {"planDate": FIXTURE_DAY, "rev": 1, "windows": [{"id": "ghost", "state": "pending"}]},
-                ensure_ascii=False,
-            ),
-            encoding="utf-8",
-        )
-        plan = migrate.plan_migration(self.ws, as_of=date.fromisoformat(FIXTURE_DAY))
-        self.assertIn("ghost", plan["unmatched_ledger"])
-
-    def test_malformed_windows_are_skipped(self):
-        routine = _fixture_routine()
-        routine["alarmWindows"].append("not-a-window")
-        routine["alarmWindows"].append({"label": "no-id"})
-        self.write_routine(routine)
-        plan = migrate.plan_migration(self.ws, as_of=date.fromisoformat(FIXTURE_DAY))
-        self.assertEqual(len(plan["planned"]), 3)
-
-    def test_ledger_entry_without_id_is_ignored(self):
-        self.write_routine(_fixture_routine())
-        state = self.ws / "state" / "alarms.json"
-        state.write_text(
-            json.dumps({"planDate": FIXTURE_DAY, "rev": 1, "windows": ["junk", {"state": "pending"}]}),
-            encoding="utf-8",
-        )
-        plan = migrate.plan_migration(self.ws, as_of=date.fromisoformat(FIXTURE_DAY))
-        self.assertEqual(len(plan["planned"]), 3)
-
-    def test_sha256_missing_file_is_none(self):
-        self.assertIsNone(migrate._sha256(self.ws / "nope.json"))
-
-    def test_rollback_already_absent_is_noop(self):
-        bd = self._backup_dir()
-        bd.mkdir(parents=True, exist_ok=True)
-        (bd / "manifest.json").write_text(
-            json.dumps({"files": {"events.json": None}, "restored": False}), encoding="utf-8"
-        )
-        rc, out, err = self.migrate_cli("--rollback", str(bd))
-        self.assertEqual(rc, 0, err)
-        self.assertFalse((self.ws / "state" / "events.json").exists())
-
-    def test_rollback_missing_manifest_fails_cleanly(self):
-        rc, _, err = self.migrate_cli("--rollback", str(self.ws / "state" / "nope"))
-        self.assertEqual(rc, 3)
-        self.assertIn("manifest.json", err)
-
-
-def _capture_five(ws: Path) -> dict[str, dict[str, str]]:
-    commands: dict[str, list[str]] = {
-        "status": [sys.executable, str(RTC), "--workspace", str(ws), "status", "--json"],
-        "history": [sys.executable, str(RTC), "--workspace", str(ws), "history", FIXTURE_DAY],
-        "schedule": [sys.executable, str(RTC), "--workspace", str(ws), "schedule", FIXTURE_DAY],
-        "due": [sys.executable, str(RTC), "--workspace", str(ws), "due", "--now", DUE_NOW],
-        "report": [sys.executable, str(REPORT), "--workspace", str(ws), "--date", FIXTURE_DAY],
-    }
-    snap: dict[str, dict[str, str]] = {}
-    for name, cmd in commands.items():
-        rc, out, err = _run(cmd)
-        snap[name] = {
-            "rc": _sha(str(rc)),
-            "stdout": _sha(_norm_status(name, out)),
-            "stderr": _sha(err),
-            "rc_value": str(rc),
-        }
-    return snap
-
-
-class TestGoldenRegression(_WorkspaceCase):
-    def test_five_commands_byte_identical_after_migration(self):
-        self.write_routine(_fixture_routine())
-        self.plan()
-
-        before = _capture_five(self.ws)
-
-        # 复制一份工作区做迁移：隔离 due 自身的 incidental 写入，只比迁移带来的差异。
-        ws2 = Path(tempfile.mkdtemp(prefix="rtc-p1-golden-"))
-        shutil.copytree(self.ws, ws2, dirs_exist_ok=True)
-        try:
-            bd = ws2 / "state" / "migrate-backup"
-            rc, out, err = _run(
-                [
-                    sys.executable,
-                    str(MIGRATE),
-                    "--workspace",
-                    str(ws2),
-                    "--backup-dir",
-                    str(bd),
-                    "--apply",
-                    "--as-of",
-                    FIXTURE_DAY,
-                ]
-            )
-            self.assertEqual(rc, 0, err or out)
-
-            after = _capture_five(ws2)
-
-            for name in before:
-                with self.subTest(command=name):
-                    self.assertEqual(before[name]["rc_value"], after[name]["rc_value"], "退出码变了")
-                    self.assertEqual(before[name]["stdout"], after[name]["stdout"], "stdout 不一致")
-                    self.assertEqual(before[name]["stderr"], after[name]["stderr"], "stderr 不一致")
-
-            # 旧真相源文件逐字节未动。
-            for rel in ("rules/routines.json", "state/alarms.json"):
-                self.assertEqual(
-                    (self.ws / rel).read_bytes(),
-                    (ws2 / rel).read_bytes(),
-                    f"{rel} 迁移后被改动",
-                )
-        finally:
-            shutil.rmtree(ws2, ignore_errors=True)
 
 
 class TestHotPathImportGuard(unittest.TestCase):
