@@ -257,17 +257,21 @@ def _truth_path(ws: Path) -> Path:
     """事件定义真相文件：已迁移工作区是 JSC 账本，未迁移是旧影子账本。"""
     import rtc_jscalendar_store as store
 
-    if store.is_migrated(ws):
-        return store.store_path(ws)
-    return events.events_path(ws)
+    try:
+        migrated = store.is_migrated(ws)
+    except sqlite3.Error as e:
+        raise core.Validation(f"事件账本读取失败，已拒绝写入：{e}") from e
+    return store.store_path(ws) if migrated else events.events_path(ws)
 
 
 def _load_envelope_for_write(ws: Path) -> dict[str, Any]:
-    """写命令读事件账本：损坏必须 fail-closed，绝不能拿空信封覆盖原文件。"""
+    """写命令读事件账本：损坏 / 读不到必须 fail-closed，绝不能拿空信封覆盖原文件。"""
     try:
         return events.load_events(ws, strict=True)
     except ValueError as e:
         raise core.Validation(f"事件账本损坏，已拒绝写入：{e}") from e
+    except sqlite3.Error as e:
+        raise core.Validation(f"事件账本读取失败，已拒绝写入：{e}") from e
 
 
 def _save_envelope(ws: Path, envelope: dict[str, Any], digest: str | None) -> None:
@@ -287,6 +291,8 @@ def _save_envelope(ws: Path, envelope: dict[str, Any], digest: str | None) -> No
             events.save_events(ws, envelope)
         except ValueError as e:
             raise core.Validation(f"事件账本写入失败：{e}") from e
+        except sqlite3.Error as e:
+            raise core.Validation(f"事件账本写入失败，已拒绝写入：{e}") from e
 
 
 def _sync_ics(ws: Path, envelope: dict[str, Any]) -> None:

@@ -106,6 +106,14 @@ class ConflictError(Exception):
     """CAS 校验失败（rev / digest 已变）。核心层会翻成 ``rtc_core.Conflict``。"""
 
 
+class StateDbUnavailable(sqlite3.Error):
+    """只读打开 / 读取 ``rtc.db`` 失败。
+
+    与「账本不存在」（``connect`` 返回 ``None``）严格区分：调用方不得把这类故障
+    降级成空账本继续写，否则会以空基线覆盖唯一真相（#433）。
+    """
+
+
 # --------------------------------------------------------------------------- #
 # 路径 / 连接 / schema
 # --------------------------------------------------------------------------- #
@@ -130,18 +138,27 @@ def _ro_uri(path: Path) -> str:
 
 
 def connect(workspace: Path, *, write: bool = False) -> sqlite3.Connection | None:
-    """打开 rtc.db。只读时库不存在返回 None；写连接会自动建 schema。"""
+    """打开 rtc.db。
+
+    只读时库不存在返回 ``None``；库存在但打不开抛 ``StateDbUnavailable``
+    （``sqlite3.Error`` 子类），不把连接故障降级成「账本不存在」。写连接会自动建
+    schema（#433）。
+    """
     path = db_path(workspace)
     if not write:
         if not path.is_file():
             return None
+        con: sqlite3.Connection | None = None
         try:
             con = sqlite3.connect(_ro_uri(path), uri=True, timeout=5.0)
             con.row_factory = sqlite3.Row
             con.execute("PRAGMA busy_timeout=5000")
             return con
-        except sqlite3.Error:
-            return None
+        except sqlite3.Error as e:
+            if con is not None:
+                with contextlib.suppress(sqlite3.Error):
+                    con.close()
+            raise StateDbUnavailable(f"只读打开 {path} 失败：{e}") from e
     _state_dir(workspace)
     con = sqlite3.connect(path, timeout=10.0, isolation_level=None)
     con.row_factory = sqlite3.Row
@@ -402,21 +419,23 @@ def _drop_mirror_mark(con: sqlite3.Connection, rel: Path) -> None:
     con.execute("DELETE FROM legacy_mirrors WHERE rel=?", (rel.as_posix(),))
 
 
-def _mirror_sig(con: sqlite3.Connection, rel: Path) -> str | None:
+def _mirror_sig(con: sqlite3.Connection, rel: Path, *, strict: bool = False) -> str | None:
     try:
         row = con.execute("SELECT sig FROM legacy_mirrors WHERE rel=?", (rel.as_posix(),)).fetchone()
     except sqlite3.Error:
+        if strict:
+            raise
         return None
     return str(row[0]) if row else None
 
 
-def _mirror_changed(con: sqlite3.Connection | None, rel: Path, path: Path) -> bool:
-    """旧镜像是否在程序上次写入后被外部改动过。"""
+def _mirror_changed(con: sqlite3.Connection | None, rel: Path, path: Path, *, strict: bool = False) -> bool:
+    """旧镜像是否在程序上次写入后被外部改动过。``strict`` 时读指纹失败向上抛（#433）。"""
     if not path.exists():
         return False
     if con is None:
         return True
-    sig = _mirror_sig(con, rel)
+    sig = _mirror_sig(con, rel, strict=strict)
     if sig is None:
         return True
     return sig != _path_sig(path)
@@ -1700,48 +1719,78 @@ def _read_jsc_db(con: sqlite3.Connection) -> dict[str, Any]:
     }
 
 
+def _jsc_store_in_db(con: sqlite3.Connection) -> bool:
+    """库内是否已有 JSC 账本：``events`` 行或 ``jsc_initialized`` 初始化标记。"""
+    row = con.execute("SELECT 1 FROM events LIMIT 1").fetchone()
+    return row is not None or _get_meta(con, "jsc_initialized") == "1"
+
+
+def jsc_store_in_db(workspace: Path) -> bool:
+    """库内是否已有 JSC 账本数据（``events`` 行或初始化标记）。
+
+    只读连接 / 查询失败抛 ``StateDbUnavailable``，不当作「账本不存在」（#433）。
+    """
+    con = connect(workspace)
+    try:
+        if con is None:
+            return False
+        return _jsc_store_in_db(con)
+    except sqlite3.Error as e:
+        raise StateDbUnavailable(f"读取 {db_path(workspace)} 的 JSC 账本状态失败：{e}") from e
+    finally:
+        if con is not None:
+            con.close()
+
+
+def _read_jsc_mirror(path: Path) -> dict[str, Any]:
+    """读 JSC 兼容镜像；读不懂 / 顶层不是对象时抛 ``ValueError``，不当作不存在。"""
+    try:
+        raw = _read_json_file(path)
+    except (OSError, ValueError, TypeError, UnicodeDecodeError) as e:
+        raise ValueError(f"JSCalendar 镜像 {path.name} 读取失败：{e}") from e
+    if not isinstance(raw, dict):
+        raise ValueError(f"JSCalendar 镜像 {path.name} 顶层不是对象")
+    return raw
+
+
 def jsc_store_exists(workspace: Path) -> bool:
+    """库或镜像里是否有 JSC 账本；只读失败抛 ``StateDbUnavailable``。"""
     path = workspace / JSC_REL
     con = connect(workspace)
     try:
         if con is None:
             return path.exists()
-        if path.exists() and _mirror_changed(con, JSC_REL, path):
+        if path.exists() and _mirror_changed(con, JSC_REL, path, strict=True):
             return True
-        row = con.execute("SELECT 1 FROM events LIMIT 1").fetchone()
-        return row is not None or _get_meta(con, "jsc_initialized") == "1"
+        return _jsc_store_in_db(con)
+    except sqlite3.Error as e:
+        raise StateDbUnavailable(f"读取 {db_path(workspace)} 的 JSC 账本状态失败：{e}") from e
     finally:
         if con is not None:
             con.close()
 
 
 def read_jsc_store(workspace: Path) -> dict[str, Any] | None:
-    """读 JSC 信封。DB 不存在 / 无数据且无旧文件时返回 None（由调用方兜空信封）。"""
+    """读 JSC 信封。
+
+    只有确认库与镜像里都没有账本数据时才返回 ``None``；只读连接 / 查询失败抛
+    ``StateDbUnavailable``，镜像损坏或形状不对抛 ``ValueError``，绝不把读失败
+    降级成「账本不存在」（#433）。
+    """
     path = workspace / JSC_REL
     con = connect(workspace)
     try:
         if con is None:
-            if not path.is_file():
-                return None
-            try:
-                raw = _read_json_file(path)
-            except (OSError, ValueError, UnicodeDecodeError):
-                return None
-            return raw if isinstance(raw, dict) else None
-        if path.is_file() and _mirror_changed(con, JSC_REL, path):
-            try:
-                raw = _read_json_file(path)
-            except (OSError, ValueError, UnicodeDecodeError):
-                return None
-            return raw if isinstance(raw, dict) else None
+            return _read_jsc_mirror(path) if path.is_file() else None
+        if path.is_file() and _mirror_changed(con, JSC_REL, path, strict=True):
+            return _read_jsc_mirror(path)
         if _get_meta(con, "jsc_initialized") != "1":
             row = con.execute("SELECT 1 FROM events LIMIT 1").fetchone()
             if row is None:
-                if path.is_file():
-                    raw = _read_json_file(path)
-                    return raw if isinstance(raw, dict) else None
-                return None
+                return _read_jsc_mirror(path) if path.is_file() else None
         return _read_jsc_db(con)
+    except sqlite3.Error as e:
+        raise StateDbUnavailable(f"读取 {db_path(workspace)} 的 JSC 账本失败：{e}") from e
     finally:
         if con is not None:
             con.close()

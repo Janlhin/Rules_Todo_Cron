@@ -6352,6 +6352,9 @@ def main(argv: list[str] | None = None) -> int:
     except Validation as e:
         print(f"校验失败：{e}", file=sys.stderr)
         return 3
+    except state_db.StateDbUnavailable as e:
+        print(f"状态库读取失败：{e}", file=sys.stderr)
+        return 3
     except Conflict as e:
         print(f"状态冲突：{e}", file=sys.stderr)
         return 2
