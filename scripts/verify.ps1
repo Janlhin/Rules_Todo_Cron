@@ -80,11 +80,11 @@ try {
         }
 
         Step '格式（ruff format --check）' {
-            & $py -m ruff format --check code install.py
+            & $py -m ruff format --check code install.py scripts
         }
 
         Step 'Lint（ruff check）' {
-            & $py -m ruff check code install.py
+            & $py -m ruff check code install.py scripts
         }
 
         Step '类型（mypy）' {
@@ -92,7 +92,7 @@ try {
         }
 
         Step '死代码（vulture）' {
-            & $py -m vulture code install.py --min-confidence 60 --ignore-names row_factory,now_context,ics_escape,protocol_version,log_message,do_GET,do_POST --exclude code/tests
+            & $py -m vulture code install.py scripts --min-confidence 60 --ignore-names row_factory,now_context,ics_escape,protocol_version,log_message,do_GET,do_POST --exclude code/tests
         }
 
         Step '重复代码（pylint duplicate-code，< 3%）' {

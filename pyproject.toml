@@ -21,7 +21,6 @@ dev = [
 [tool.ruff]
 line-length = 110
 target-version = "py311"
-extend-exclude = ["tools/one-off"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "SIM"]
@@ -35,7 +34,7 @@ quote-style = "double"
 
 [tool.mypy]
 python_version = "3.11"
-files = ["code", "install.py"]
+files = ["code", "install.py", "scripts"]
 exclude = ["code/tests"]
 check_untyped_defs = true
 ignore_missing_imports = true

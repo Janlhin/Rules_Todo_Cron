@@ -141,3 +141,22 @@
 - **被否决**：① 归并 `rtc_core.py` 等热路径大模块——开放 PR 正在改、且拆分本身仍是正确边界；② 为归并引入兼容 shim 再导出——vulture 死代码门禁会命中，直接更新 importer 更干净。
 - **影响**：`code/` 模块数 39 → 36；`code/README.md` 模块表、相关测试导入与 `docs/runbooks/RESTORE.md` 命令同步；Hermes `rtc-due` / one-shot script 重装后生效。
 - **复审条件**：热路径禁区模块的开放 PR 全部合入后，若 `rtc_core.py` 仍持续膨胀，再评估按域二次拆分。
+
+## D-030 门禁脚本纳入静态检查，`tools/` 辅助脚本登记显式豁免（#445）
+
+- **日期**：2027-01-02
+- **决策**：`ruff` / `mypy` / `vulture` / `pylint duplicate-code` 的范围统一扩到 `scripts/`（含 CI 门禁脚本 `scripts/generate_types.py` 与覆盖率子进程钩子 `scripts/sitecustomize.py`）；`tools/` 下的 Python 辅助/仿真脚本维持豁免，并逐文件登记理由；删除 `pyproject.toml` 中指向已不存在目录 `tools/one-off` 的 `extend-exclude` 死配置。
+- **背景**：`scripts/generate_types.py` 在 `scripts/verify.ps1` 中作为 TypeScript 类型漂移门禁执行，自身却不受任何 lint/类型/死代码约束；`tools/` 与 `scripts/` 合计约 2900 行 Python 游离于静态门禁之外；`pyproject.toml` 的 `tools/one-off` 排除项自 Q-001 删除该目录后失效，易误导维护者以为仍有受控目录。
+- **被采纳**：① `pyproject.toml` 删死配置，`[tool.mypy].files` 增 `scripts`，`scripts/verify.ps1`、`scripts/check-duplication.ps1` 与 `AGENTS.md` 的扫描范围同步加 `scripts`；② 门禁范围内脚本按现有规则原样通过，不放宽规则、不加 `ignore`；③ 以下豁免清单逐文件登记，使豁免可审计（**不声称这些脚本有测试或覆盖率**）：
+
+| 豁免文件 | 行数 | 用途 | 豁免理由 |
+|---|---|---|---|
+| `tools/rtc-labtest.py` | 862 | 沙箱 / 实机自检工具（`--live` 需等 5–8 分钟） | 离线实验工具，不在主链路与 CI；脚本内的 `xfail` 是人工记录，不计入 `code/tests` 回归或覆盖率 |
+| `tools/sim/rtc10y.py` | 1404 | 10/30/50/100 年确定性长周期仿真驱动 | 依赖外部已安装工作区 `--src-ws` 与冻结时钟，长周期运行不进常规 CI；明细见 [`tools/sim/README.md`](../../tools/sim/README.md) |
+| `tools/sim/scale10.py` | 373 | 第 10 年合成扩容与延迟压测 | 只测体量、延迟与 SQLite 完整性，明确不证明第 6–10 年行为；手动运行 |
+| `tools/sim/_agg.py` | 109 | 逐日 `metrics.jsonl` 聚合为逐年摘要 | 仿真报告后处理，依赖仿真产物，无独立对外契约 |
+
+  合计 2748 行 Python。`tools/check-heartbeat.ps1` 为 PowerShell，不在 Python 门禁范围；`tools/sim/README.md` 是文档。
+- **被否决**：① 把 `tools/sim/*` 与 `tools/rtc-labtest.py` 一并塞进 `mypy --strict` / `vulture` / 覆盖率——会为一次性离线工具补大量注解与夹具才能过门禁，收益不抵维护成本，且把它们误算成有覆盖率保障的回归测试；② 保留 `extend-exclude = ["tools/one-off"]` 并补建空目录——死配置继续存在；③ 通过放宽 ruff/mypy 规则或加 `# noqa` / `# type: ignore` 纳入——违反 `AGENTS.md` 禁止清单。
+- **影响**：`pyproject.toml`、`scripts/verify.ps1`、`scripts/check-duplication.ps1`、`AGENTS.md`、`docs/contracts/time-model.md`、`README.md`、`DECISIONS.md`、`docs/decisions/governance.md`；主链路生产代码零改动。
+- **复审条件**：若任一 `tools/` 脚本进入常规 CI 或成为交付入口，须先移入 `code/` 或 `scripts/` 并纳入全部门禁，同时从本豁免清单移除。

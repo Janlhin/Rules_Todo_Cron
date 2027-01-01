@@ -154,6 +154,7 @@ python code/rtc.py --workspace {{WORKSPACE_DIR}} create --title "看牙" --when 
 
 **已知限制**：
 
+- **门禁范围与豁免**：`ruff` / `mypy` / `vulture` / 重复代码检查覆盖 `code/`、`install.py` 与 `scripts/`（含 CI 门禁脚本 `scripts/generate_types.py`）；`tools/` 下 4 份辅助/仿真 Python 脚本（2748 行）不进静态门禁与覆盖率统计，逐文件豁免清单与理由见 [D-030](docs/decisions/governance.md)（#445）。
 - **提醒投递粒度是 5 分钟**：主链路 `rtc-due` 每 5 分钟一跳（`*/5 * * * *`），提醒在命中的下一跳投递，所以**一次性提醒的准点误差上限约 5 分钟**（实际落点取决于登记时刻与 5 分钟相位的对齐）。`rtc_once.py` 的输出会写明窗口与「最迟约 HH:MM 前发出」；要整分准点须在宿主开启方案 E 的宿主原生 one-shot（默认关闭，[`docs/host-oneshot.md`](docs/design/host-oneshot.md)），纯软件准点不在本版（#184）。#296 / #297 已按方案 E + H 口径处理。
 - **投递依赖宿主**：本仓库只保证命令判定与 `stdout` 正文；不同宿主的 payload 类型、渠道与失败语义不同，须按 [`platform/README.md`](platform/README.md) 做影子模式验收，并人为确认至少一次真响。
 - **外部 NTP 是唯一时间源**：本机墙钟不可信，拿不到可信外部时间即退出 `3` 且零写入、不回退墙钟；`--now` 仅只读查询 / dry-run 或 `RTC_TEST=1` 放行（[`docs/contracts/ntp-clock.md`](docs/contracts/ntp-clock.md)）。
