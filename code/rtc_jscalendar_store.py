@@ -18,6 +18,7 @@ tick 热路径上。
 
 from __future__ import annotations
 
+import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
@@ -80,19 +81,33 @@ def empty_envelope(now: datetime | None = None) -> dict[str, Any]:
     }
 
 
+_READ_ERRORS = (OSError, ValueError, TypeError, UnicodeDecodeError, sqlite3.Error)
+
+
 def load_store(workspace: Path, *, strict: bool = False) -> dict[str, Any]:
     """读 JSC 账本：统一库 ``events`` 表为真相，旧 JSON 镜像作兜底/兼容。
 
-    ``strict=True`` 供写路径使用：文件存在但 JSON 损坏、形状不对或含非法事件时
-    抛 ``ValueError``，避免把损坏账本当成空账本随后落盘覆盖原文件。
+    ``strict=True`` 供写路径使用：仅在确认库与镜像都没有账本数据时才从空信封
+    起步；只读连接失败、镜像损坏 / 形状不对或含非法事件时一律抛 ``ValueError``，
+    不把读失败当空账本随后落盘覆盖（#433）。
     """
     path = store_path(workspace)
     try:
         raw = state_db.read_jsc_store(workspace)
-    except (OSError, ValueError, TypeError, UnicodeDecodeError) as e:
+    except _READ_ERRORS as e:
         if strict:
             raise ValueError(f"JSCalendar 账本 {path.name} 读取失败：{e}") from e
         raw = None
+    if raw is None:
+        if strict:
+            # 二次独立确认：库里有 events 行 / 初始化标记，或镜像仍在位，就不是空账本。
+            try:
+                present = state_db.jsc_store_exists(workspace) or path.is_file()
+            except _READ_ERRORS as e:
+                raise ValueError(f"JSCalendar 账本 {path.name} 无法确认是否为空：{e}") from e
+            if present:
+                raise ValueError(f"JSCalendar 账本 {path.name} 仍有账本数据，拒绝按空账本写入")
+        return empty_envelope()
     if not isinstance(raw, dict):
         if strict:
             raise ValueError(f"JSCalendar 账本 {path.name} 顶层不是对象")
@@ -174,10 +189,14 @@ def upsert_event(envelope: dict[str, Any], event: dict[str, Any]) -> None:
 
 
 def is_migrated(workspace: Path) -> bool:
-    """已迁移：归档 manifest 在位，且统一库（或旧 JSON 镜像）里有 JSC 账本。"""
-    if not manifest_path(workspace).exists():
-        return False
-    return state_db.jsc_store_exists(workspace) or store_path(workspace).exists()
+    """已迁移：归档 manifest 在位且有 JSC 账本，或库内已有 ``events`` 行 / 初始化标记。
+
+    库里已有账本数据时，即使 manifest 缺失也按已迁移处理，避免写路径退回旧影子
+    账本、把事件写到错误的真相源。读库失败向上抛（fail-closed，见 #433）。
+    """
+    if manifest_path(workspace).exists():
+        return state_db.jsc_store_exists(workspace) or store_path(workspace).exists()
+    return state_db.jsc_store_in_db(workspace)
 
 
 def load_catalog(workspace: Path, *, strict: bool = False) -> list[dict[str, Any]]:

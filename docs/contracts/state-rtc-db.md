@@ -9,6 +9,7 @@
 - 写路径先写 `rtc.db`，事务提交并关闭连接后再刷新兼容镜像；回滚不镜像。
 - `meta` + `legacy_mirrors` 记录每个旧镜像的指纹。读路径发现镜像未变时读 `rtc.db`；发现旧文件/旧库被外部直接改过时，本次按旧镜像读且不回写，下一次写操作再把旧镜像收编进 `rtc.db`。
 - 只读路径（如 `status --context`、`tasks summary`、`history` 查询）不建库、不跑 DDL、不写 WAL/sidecar；两边库都不存在时按空结果处理。
+- 只读打开 / 读取失败必须与「账本不存在」区分：`connect(write=False)` 只在库文件不存在时返回 `None`，其余 `sqlite3.Error` 抛 `StateDbUnavailable`；`read_jsc_store` 同口径抛错，`load_store(strict=True)` 仅在确认库与镜像都没有账本数据时才从空信封起步，`events` 行、`jsc_initialized` 标记或镜像在位时任何读失败一律拒绝写入（非 0 退出），绝不按空基线覆盖 `events` 表（#433）。
 - `alarms.json` / `alarms.next.json` 的“存在性”仍以旧镜像文件为准：旧测试通过删除镜像模拟“无账本”，此时读路径按不存在处理。
 
 ## 表结构

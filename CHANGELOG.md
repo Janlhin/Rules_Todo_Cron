@@ -36,6 +36,7 @@
 
 ### Fixed
 
+- 2027-01-02：只读打开 / 读取 `state/rtc.db` 失败不再降级成「账本不存在」（#433）：`connect(write=False)` 库文件不存在才返回 `None`，其余 `sqlite3.Error` 抛 `StateDbUnavailable`；`read_jsc_store` / `jsc_store_exists` 同口径抛错，`load_store(strict=True)` 仅在确认库与镜像都没有账本数据时才允许空信封起步（`events` 行、`jsc_initialized` 标记或镜像在位时任何读失败一律拒绝写入），`event create` 等写命令改为非 0 退出（3）；`is_migrated` 在 manifest 缺失但库内已有 JSC 账本数据时按已迁移处理；新增故障注入回归 `code/tests/test_issue433_readonly_db.py`（只读连接失败 + 已有 2 条事件 + 镜像缺失时 `events` 表条数与内容逐字节不变）。
 - 2026-12-31：任务导出视图迁出工作区根，改落在只读缓存 `state/export/tasks.md` 并置只读（#384 第 5 条）：安装器不再在工作区根部署 `tasks.md`；`rtc tasks migrate` 导入旧工作区根 `tasks.md` 后归档到 `state/legacy/`（重名加时间戳），旧文件仍在时导出在 stderr 提示去处；同步文档、技能与测试。
 - 2026-12-31：告警升级措辞区分「已响未确认」与「漏响（未响过）」（#384）：`escalation_notices` 把 `missed`（响过但没人确认 → 「已响未确认超过 30 分钟」）与 `never_fired`（整窗一次没响 → 「漏响（未响过）超过 30 分钟」，旧账本 `missed` 且 `fireCount == 0` 同义兼容）分开计数、分开成句，不再把响过的提醒说成「漏响」；`never_fired` 此前不进升级链，现在同样每轮提醒直到处理。
 - 2026-12-31：alarm-clock 技能 §1 明确「起了 / 起床了」的判定规则（#384）：正在响（`ringing`）或当天已过期未确认（`missed`）时说 = `ack`；窗口还没到点（`pending`）时说 = `cancel --window <id>`（只取消今天，不是 ack）；拿不准先 `rtc.py status --context`，取消错了当天可 `cancel --undo`。
