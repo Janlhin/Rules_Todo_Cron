@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """rtc_events.py — L2 行程本事件模型：存储、旧窗口投影、双向别名表（P1）。
 
-定位：本模块是事件字典形状与既有读写路径的适配层。**#182 P4 起**，已迁移
-工作区的事件定义真相是 JSCalendar 对象账本（见 ``rtc_jscalendar_store.py``；
-2026-12-21 并库后统一收 ``state/rtc.db``，``state/jscalendar.json`` 为兼容镜像，
-见 ``rtc_db.py`` 与 ``docs/state-rtc-db.md``）；本模块在迁移后把读写委派到该账本，
-旧 ``state/events.json`` 影子文件归档到 ``state/legacy/``，不再读、不再双写。
+定位：本模块是事件字典形状与既有读写路径的适配层。D-030（L1 #414）起**全新工作区
+默认**读写 JSCalendar 对象账本（见 ``rtc_jscalendar_store.py``；统一收
+``state/rtc.db`` 的 ``events`` / ``event_aliases`` 表，``state/jscalendar.json`` 只是
+兼容镜像，见 ``rtc_db.py`` 与 ``docs/contracts/state-rtc-db.md``）；本模块把读写
+委派给该账本并在旧字典形状 ↔ JSCalendar 对象间还原，不再读写
+``state/events.json`` 影子文件（历史口径见 D-017 / D-020 / D-021，均已收口）。
 执行态账本同样统一收 ``state/rtc.db``（``state/alarms.json`` 为兼容镜像）。
 
 边界：
@@ -20,8 +21,6 @@
 from __future__ import annotations
 
 import json
-import os
-import tempfile
 import uuid
 from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from pathlib import Path
@@ -80,7 +79,7 @@ _ALL_WEEK = {"MO", "TU", "WE", "TH", "FR", "SA", "SU"}
 
 
 def events_path(workspace: Path) -> Path:
-    """影子账本路径：``<workspace>/state/events.json``。"""
+    """旧影子账本路径：``<workspace>/state/events.json``（已不读写，仅供备份/迁移引用）。"""
     return workspace / EVENTS_RELATIVE
 
 
@@ -316,43 +315,20 @@ def _routine_timezone(workspace: Path) -> str:
 
 
 def load_events(workspace: Path, *, strict: bool = False) -> dict[str, Any]:
-    """读影子账本；文件缺失 / 损坏 / 形状不对时返回空信封，绝不抛栈给调用方。
+    """读事件账本（旧字典形状信封）：统一读 JSCalendar 对象账本并还原，空库返回空信封。
 
-    已迁移（#182 P4）工作区改读 JSCalendar 对象账本，旧影子文件归档后不再回读。
-    ``strict=True`` 供写路径使用：文件存在但读不懂 / 形状不对时抛 ``ValueError``，
-    防止把损坏账本当空信封落盘覆盖。
+    调用方沿用旧字典形状与 ``aliases`` 索引，无需感知底层是 JSCalendar 对象；
+    ``state/events.json`` 不再读取。``strict=True`` 供写路径使用：账本存在但读不懂 /
+    形状不对 / 含非法对象时抛 ``ValueError``，防止把损坏账本当空信封落盘覆盖。
     """
     import rtc_jscalendar_store as store
 
-    if store.is_migrated(workspace):
-        env = empty_envelope()
-        env["events"] = store.load_catalog(workspace, strict=strict)
-        for ev in env["events"]:
-            for alias in ev.get("aliases") or []:
-                env["aliases"][str(alias)] = str(ev["uid"])
-        return env
-
-    path = events_path(workspace)
-    if not path.exists():
-        return empty_envelope()
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError) as e:
-        if strict:
-            raise ValueError(f"事件账本 {path.name} 读取失败：{e}") from e
-        return empty_envelope()
-    if not isinstance(raw, dict):
-        if strict:
-            raise ValueError(f"事件账本 {path.name} 顶层不是对象")
-        return empty_envelope()
-    if not isinstance(raw.get("events", []), list) or not isinstance(raw.get("aliases", {}), dict):
-        if strict:
-            raise ValueError(f"事件账本 {path.name} 的 events/aliases 形状不对")
-        return empty_envelope()
-    raw.setdefault("version", 1)
-    raw.setdefault("events", [])
-    raw.setdefault("aliases", {})
-    return raw
+    env = empty_envelope()
+    env["events"] = store.load_catalog(workspace, strict=strict)
+    for ev in env["events"]:
+        for alias in ev.get("aliases") or []:
+            env["aliases"][str(alias)] = str(ev["uid"])
+    return env
 
 
 def all_events(envelope: dict[str, Any]) -> list[dict[str, Any]]:
@@ -478,49 +454,31 @@ def _patch_jsc_event(orig: dict[str, Any], base: dict[str, Any], old: dict[str, 
 
 
 def save_events(workspace: Path, envelope: dict[str, Any]) -> None:
-    """原子落盘影子账本：临时文件 + fsync + ``os.replace``。只碰自己的影子文件。
+    """把事件定义落进 JSCalendar 对象账本（统一库 ``events`` 表 + 兼容镜像）。
 
-    已迁移（#182 P4）工作区把事件定义落进 JSCalendar 对象账本；旧影子文件不再双写。
     #373：读原账本后只修补 / 新增目标对象，不做 ``jsc_to_legacy`` → ``legacy_to_jsc``
     全库往返，避免静默清空 JSCalendar 标准字段、吞掉 ``P1M`` 时长并重写时区。
+    空库首次写直接按新事件投影；``state/events.json`` 不再落盘。
     """
     import rtc_jscalendar_store as store
 
-    if store.is_migrated(workspace):
-        jsc_env = store.load_store(workspace, strict=True)
-        baseline = {str(ev["uid"]): store.jsc_to_legacy(ev) for ev in store.all_events(jsc_env)}
-        for old in all_events(envelope):
-            uid = str(old["uid"])
-            orig = store.get_event(jsc_env, uid)
-            base = baseline.get(uid)
-            if orig is not None and base is not None:
-                if old == base:
-                    continue
-                try:
-                    store.upsert_event(jsc_env, _patch_jsc_event(orig, base, old))
-                except Exception as e:
-                    raise ValueError(f"事件 {uid!r} 写回 JSCalendar 失败：{e}") from e
-            else:
-                time_zone = str(old.get("tzid") or _routine_timezone(workspace))
-                try:
-                    store.upsert_event(jsc_env, store.legacy_to_jsc(old, time_zone=time_zone))
-                except Exception as e:
-                    raise ValueError(f"事件 {uid!r} 转 JSCalendar 失败：{e}") from e
-        store.save_store(workspace, jsc_env)
-        return
-
-    envelope["generatedAt"] = rtc_clock.now().astimezone().isoformat()
-    path = events_path(workspace)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(envelope, ensure_ascii=False, indent=2) + "\n"
-    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".events.", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(payload)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
-        raise
+    jsc_env = store.load_store(workspace, strict=True)
+    baseline = {str(ev["uid"]): store.jsc_to_legacy(ev) for ev in store.all_events(jsc_env)}
+    for old in all_events(envelope):
+        uid = str(old["uid"])
+        orig = store.get_event(jsc_env, uid)
+        base = baseline.get(uid)
+        if orig is not None and base is not None:
+            if old == base:
+                continue
+            try:
+                store.upsert_event(jsc_env, _patch_jsc_event(orig, base, old))
+            except Exception as e:
+                raise ValueError(f"事件 {uid!r} 写回 JSCalendar 失败：{e}") from e
+        else:
+            time_zone = str(old.get("tzid") or _routine_timezone(workspace))
+            try:
+                store.upsert_event(jsc_env, store.legacy_to_jsc(old, time_zone=time_zone))
+            except Exception as e:
+                raise ValueError(f"事件 {uid!r} 转 JSCalendar 失败：{e}") from e
+    store.save_store(workspace, jsc_env)
