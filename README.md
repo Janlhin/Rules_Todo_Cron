@@ -146,6 +146,74 @@ python code/rtc.py --workspace {{WORKSPACE_DIR}} create --title "看牙" --when 
 
 ---
 
+## 目录结构
+
+顶层目录与根目录文件以 [`scripts/check-root-whitelist.ps1`](scripts/check-root-whitelist.ps1) 的白名单为唯一基准（`allowedDirs` 12 个目录、`allowedFiles` 14 个文件）；根目录新增条目必须先提案、再改白名单（[`docs/decisions/governance.md`](docs/decisions/governance.md) D-001）。
+
+| 目录 | 职责 |
+|---|---|
+| `code/` | 确定性脚本（只放不依赖模型的代码）：`rtc.py` 入口薄壳与按职责拆分的模块、`tests/` 进程级回归套件、开发依赖锁 [`requirements-dev.lock`](code/requirements-dev.lock)；模块职责表见 [`code/README.md`](code/README.md) |
+| `contract/` | 机器可读契约：6 个 JSON Schema（Draft 2020-12）、`examples/` 可校验示例、`golden/` 黄金样本；校验口径见 [`contract/README.md`](contract/README.md) |
+| `docs/` | 分层文档：`contracts/`（契约与数据模型）、`design/`（架构与方案记录）、`runbooks/`（运维手册）、`meta/`（流程与许可边界）、`decisions/`（决策正文），索引见 [`docs/README.md`](docs/README.md) |
+| `platform/` | 运行时适配层，唯一允许出现平台命令、路径、字段名的地方：宿主接入说明、`jobs.example.json` 与 `boot-wake.*.tmpl` 模板，见 [`platform/README.md`](platform/README.md) |
+| `rules/` | 给人 / 给模型读的规则：`priority-map.md`、`auto-resolver.md`、`formats.md`、时刻表填写说明 `routines.example.md`、外部 NTP 源配置 `ntp.json` |
+| `scripts/` | 门禁与自动化脚本（PowerShell 7.4+）：唯一验收入口 `verify.ps1`、文档命令门禁 `verify-docs.ps1`、各单项 `check-*.ps1`、类型生成 `generate_types.py`、Git 钩子转发脚本 `hooks/` 与启用脚本 `install-hooks.ps1`、覆盖率子进程采集 `sitecustomize.py` / `coverage.rc` |
+| `skills/` | 5 份宿主技能说明（各一份 `SKILL.md`）：`alarm-clock` / `daily-routine` / `daily-task-manager` / `daily-task-prep` / `deletion-gate` |
+| `templates/` | 部署到工作区入口文件的示例模板：`AGENTS.example.md`、`USER.example.md`、`TOOLS.example.md`、`SOUL.example.md`、`HEARTBEAT.example.md`、`tasks.example.md`（映射关系见上节） |
+| `tools/` | 辅助与自检工具（不进主链路）：实机自检 `rtc-labtest.py`、只读心跳看门狗 `check-heartbeat.ps1`、多年仿真 `sim/`（见 [`tools/sim/README.md`](tools/sim/README.md)）；一次性脚本按 [`AGENTS.md`](AGENTS.md) 约定放 `tools/one-off/` |
+| `types/` | [`jscalendar.ts`](types/jscalendar.ts)：由 `contract/jscalendar.schema.json` 经 `scripts/generate_types.py` 生成的 TypeScript 类型镜像，勿手改（验收入口有生成漂移检查） |
+| `.github/` | 协作平台配置：CI 工作流 [`workflows/tests.yml`](.github/workflows/tests.yml)（`static` 跑 `verify.ps1 -Fast`，`test` 矩阵跑 `-SkipStatic`）、`dependabot.yml`、PR 模板 |
+| `.husky/` | Git 钩子薄壳（LF 行尾）：`pre-commit` / `commit-msg` 只转发到 `scripts/hooks/*.ps1`，规则本体不复制进钩子（D-007）；用 `scripts/install-hooks.ps1` 启用 |
+
+根目录文件（`allowedFiles` 白名单，14 项）：
+
+| 文件 | 职责 |
+|---|---|
+| [`README.md`](README.md) | 本文：是什么、怎么跑、验收标准、已知限制 |
+| [`AGENTS.md`](AGENTS.md) | 规则唯一载体：强制入口、禁止清单与协作约定 |
+| [`DECISIONS.md`](DECISIONS.md) | 决策索引，正文按主题拆在 `docs/decisions/` |
+| [`TASKS.md`](TASKS.md) | 任务队列与待裁决台账 |
+| [`MANIFEST.md`](MANIFEST.md) | 第三方来源与许可登记（名称 / 来源 / 版本 / SHA256 / 用途 / 许可） |
+| [`CHANGELOG.md`](CHANGELOG.md) | 变更与发布记录（Keep a Changelog / SemVer） |
+| [`SECURITY.md`](SECURITY.md) | 安全政策与私密漏洞报告渠道（D-011） |
+| [`LICENSE`](LICENSE) | AGPL-3.0 许可证全文 |
+| [`install.py`](install.py) | 安装接地器：把包部署到运行时工作区；白名单内唯一技术性豁免（D-006） |
+| [`pyproject.toml`](pyproject.toml) | 包元数据与版本号、开发依赖精确版本，以及 ruff / mypy / coverage 配置 |
+| [`.python-version`](.python-version) | 运行时 Python 版本声明（下一节） |
+| [`.gitignore`](.gitignore) | 忽略规则：本机状态、填好的个人配置、备份与锁 sidecar |
+| [`.gitattributes`](.gitattributes) | 行尾规则：文本 LF，`*.ps1` 用 CRLF |
+| `.editorconfig` | 白名单登记的编辑器格式配置位；当前工作树未包含该文件 |
+
+---
+
+## 技术栈与版本
+
+**运行时**：Python `>=3.11`（[`pyproject.toml`](pyproject.toml) `requires-python`），`code/` 与 `install.py` 只用标准库、零第三方运行时依赖；`jsonschema` / `tzdata` 仅进测试层。**自动化入口**：PowerShell 7.4+（`pwsh`），仓库内不出现 `.cmd` / `.bat`（D-004）。**包管理**：只用 `pip`，不引入第二套包管理器（无 `package.json` / npm）。
+
+| 项 | 值 | 单一来源 |
+|---|---|---|
+| Python 版本（本机声明） | `3.11` | [`.python-version`](.python-version) |
+| Python 版本（受支持范围 / CI） | `>=3.11`；CI 矩阵 Python `3.11` 与 `3.13` × `ubuntu-latest` / `windows-latest` | [`pyproject.toml`](pyproject.toml)、[`.github/workflows/tests.yml`](.github/workflows/tests.yml)、[`MANIFEST.md`](MANIFEST.md) |
+| 包管理器与依赖声明 | `pip`；开发依赖在 `pyproject.toml` `[project.optional-dependencies].dev` 用 `==` 精确固定 | [`pyproject.toml`](pyproject.toml) |
+| 锁文件 | [`code/requirements-dev.lock`](code/requirements-dev.lock)：直接与传递依赖全部固定版本并记录各分发包 SHA256；安装命令 `python -m pip install --require-hashes -r code/requirements-dev.lock`（CI 与门禁按它安装） | [`code/requirements-dev.lock`](code/requirements-dev.lock)（H5） |
+| 当前版本 | 开发版本 `0.1.0`（SemVer，由 `check-semver.ps1` 校验；`1.0.0` 是发布目标，见文首口径） | [`pyproject.toml`](pyproject.toml) `version`、[`CHANGELOG.md`](CHANGELOG.md) |
+| 脚本运行时 | `pwsh` 7.4+（脚本首行 `#requires -Version 7.4`） | `scripts/*.ps1`、D-004 |
+| TypeScript 类型镜像 | `types/jscalendar.ts`，由 `scripts/generate_types.py` 从 schema 生成 | [`scripts/verify.ps1`](scripts/verify.ps1) 的「TypeScript 类型生成漂移」步骤 |
+
+**关键门禁工具、版本与版本来源**（直接依赖的精确版本只在 `pyproject.toml` 维护，传递依赖与哈希只在锁文件；[`MANIFEST.md`](MANIFEST.md) 登记来源与许可并保持版本列一致）：
+
+| 工具 | 版本 | 通道与配置 | 版本来源 |
+|---|---|---|---|
+| `ruff` | `0.17.5` | 格式与 Lint：规则集 `E,F,W,I,B,UP,SIM`，行长 110，目标 `py311` | [`pyproject.toml`](pyproject.toml) → [`code/requirements-dev.lock`](code/requirements-dev.lock) |
+| `mypy` | `2.4.1` | 类型检查：`strict = true`，范围 `code` + `install.py`，排除 `code/tests` | 同上 |
+| `coverage` | `7.17.3` | 覆盖率：语句 ≥ 80%（`fail_under`）、分支 ≥ 70%（`scripts/check-coverage.ps1`） | 同上 |
+| `vulture` | `2.16` | 死代码：`--min-confidence 60`，排除 `code/tests` | 同上 |
+| `pylint` | `4.2.1` | 重复代码：`duplicate-code` 占比 < 3%，仅扫生产代码 | 同上 |
+| `jsonschema` | `4.26.0` | 契约校验（测试层）：Draft 2020-12 并开启 `format` 断言 | 同上 |
+| `tzdata` | `2026.6` | 仅测试层在 Windows 补 IANA 时区库，运行时不依赖 | 同上 |
+
+版本变更流程：改 `pyproject.toml` 精确版本 → 同步重生成 `code/requirements-dev.lock` 与 `MANIFEST.md` → 作为独立 `chore(deps):` 提交（H5）。各门禁命令与期望退出码见 [`AGENTS.md`](AGENTS.md)「强制入口」表，统一由 [`scripts/verify.ps1`](scripts/verify.ps1) 调度。
+
 ---
 
 ## 验收与已知限制
