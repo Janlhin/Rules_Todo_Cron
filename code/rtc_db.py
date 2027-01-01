@@ -147,7 +147,8 @@ def connect(workspace: Path, *, write: bool = False) -> sqlite3.Connection | Non
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA busy_timeout=10000")
     con.execute("PRAGMA foreign_keys=ON")
-    ensure_schema(con)
+    if not _schema_current(con):
+        ensure_schema(con)
     return con
 
 
@@ -365,6 +366,15 @@ def ensure_schema(con: sqlite3.Connection) -> None:
     con.executescript(_SCHEMA_SQL)
 
 
+def _schema_current(con: sqlite3.Connection) -> bool:
+    """已建且版本匹配的库跳过每次写连接的全量 DDL（#435）。"""
+    try:
+        row = con.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+    except sqlite3.Error:
+        return False
+    return bool(row and str(row[0]) == str(SCHEMA_VERSION))
+
+
 # --------------------------------------------------------------------------- #
 # 通用工具
 # --------------------------------------------------------------------------- #
@@ -489,6 +499,8 @@ def prepare_write(workspace: Path) -> sqlite3.Connection:
     con = connect(workspace, write=True)
     if con is None:  # pragma: no cover - write=True 永不返回 None
         raise sqlite3.Error("rtc.db 打不开")
+    if _is_initialized(con):
+        return con
     try:
         con.execute("BEGIN IMMEDIATE")
         if not _is_initialized(con):
@@ -1645,20 +1657,64 @@ def append_time_read_event(workspace: Path, payload: dict[str, Any]) -> None:
 # --------------------------------------------------------------------------- #
 
 
-def _replace_jsc_store(con: sqlite3.Connection, envelope: dict[str, Any]) -> None:
-    con.execute("DELETE FROM events")
-    con.execute("DELETE FROM event_aliases")
-    computed_aliases: dict[str, str] = {}
-    events = envelope.get("events")
-    for ev in events if isinstance(events, list) else []:
+_JSC_EVENT_UPSERT = (
+    "INSERT INTO events(uid, kind, start, end, time_zone, title, status, raw_json, updated_at) "
+    "VALUES(?,?,?,?,?,?,?,?,?) "
+    "ON CONFLICT(uid) DO UPDATE SET kind=excluded.kind, start=excluded.start, "
+    "end=excluded.end, time_zone=excluded.time_zone, title=excluded.title, "
+    "status=excluded.status, raw_json=excluded.raw_json, updated_at=excluded.updated_at"
+)
+_SQL_BATCH = 400  # 低于 SQLite 老版本 999 变量上限
+
+
+def _desired_jsc_rows(
+    envelope: dict[str, Any],
+) -> tuple[dict[str, dict[str, Any]], list[tuple[str, str]]]:
+    """按信封顺序规整目标 events 与去重后的 (alias, uid) 序列（口径同旧全量写入）。"""
+    events: dict[str, dict[str, Any]] = {}
+    raw_events = envelope.get("events")
+    for ev in raw_events if isinstance(raw_events, list) else []:
         if not isinstance(ev, dict) or not ev.get("uid"):
             continue
         uid = str(ev["uid"])
+        # 同 uid 重复以最后一次为准，且位置移到末尾（等价于旧 INSERT OR REPLACE）。
+        events.pop(uid, None)
+        events[uid] = ev
+    aliases: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for uid, ev in events.items():
         raw_aliases = ev.get("x-rtc:aliases")
-        aliases = [str(a) for a in raw_aliases] if isinstance(raw_aliases, list) else []
-        con.execute(
-            "INSERT OR REPLACE INTO events(uid, kind, start, end, time_zone, title, status, "
-            "raw_json, updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+        if not isinstance(raw_aliases, list):
+            continue
+        for alias in raw_aliases:
+            pair = (str(alias), uid)
+            if pair not in seen:
+                seen.add(pair)
+                aliases.append(pair)
+    env_aliases = envelope.get("aliases")
+    if isinstance(env_aliases, dict):
+        for alias, uid in env_aliases.items():
+            if alias and uid:
+                pair = (str(alias), str(uid))
+                if pair not in seen:
+                    seen.add(pair)
+                    aliases.append(pair)
+    return events, aliases
+
+
+def _replace_jsc_store(con: sqlite3.Connection, envelope: dict[str, Any]) -> None:
+    """按 uid / 别名差异增量同步 JSC 信封，不再每次 DELETE 全表逐条重插（#435）。"""
+    desired_events, desired_aliases = _desired_jsc_rows(envelope)
+    old_events = {
+        str(r["uid"]): str(r["raw_json"])
+        for r in con.execute("SELECT uid, raw_json FROM events ORDER BY rowid").fetchall()
+    }
+    upserts: list[tuple[Any, ...]] = []
+    for uid, ev in desired_events.items():
+        raw = _json_text(ev)
+        if old_events.get(uid) == raw:
+            continue
+        upserts.append(
             (
                 uid,
                 ev.get("x-rtc:kind") or "once",
@@ -1667,21 +1723,37 @@ def _replace_jsc_store(con: sqlite3.Connection, envelope: dict[str, Any]) -> Non
                 ev.get("timeZone"),
                 ev.get("title"),
                 ev.get("status"),
-                _json_text(ev),
+                raw,
                 ev.get("updatedAt") or ev.get("x-rtc:updatedAt") or ev.get("x-rtc:createdAt"),
-            ),
+            )
         )
-        for alias in aliases:
-            con.execute("INSERT OR IGNORE INTO event_aliases(alias, uid) VALUES(?,?)", (alias, uid))
-            computed_aliases[alias] = uid
-    env_aliases = envelope.get("aliases")
-    if isinstance(env_aliases, dict):
-        for alias, uid in env_aliases.items():
-            if alias and uid:
-                con.execute(
-                    "INSERT OR IGNORE INTO event_aliases(alias, uid) VALUES(?,?)", (str(alias), str(uid))
-                )
-                computed_aliases[str(alias)] = str(uid)
+    deletes = [uid for uid in old_events if uid not in desired_events]
+    for i in range(0, len(deletes), _SQL_BATCH):
+        batch = deletes[i : i + _SQL_BATCH]
+        con.execute(f"DELETE FROM events WHERE uid IN ({','.join('?' for _ in batch)})", batch)
+    if upserts:
+        con.executemany(_JSC_EVENT_UPSERT, upserts)
+
+    old_aliases = [
+        (str(r["alias"]), str(r["uid"]))
+        for r in con.execute("SELECT alias, uid FROM event_aliases ORDER BY rowid").fetchall()
+    ]
+    old_set = set(old_aliases)
+    desired_set = set(desired_aliases)
+    old_first: dict[str, str] = {}
+    for alias, uid in old_aliases:
+        old_first.setdefault(alias, uid)
+    desired_first: dict[str, str] = {}
+    for alias, uid in desired_aliases:
+        desired_first.setdefault(alias, uid)
+    # 同 alias 挂多个 uid 时，first-wins 的胜出者若变化需整组重建以维持 rowid 顺序。
+    flipped = {alias for alias, uid in desired_first.items() if old_first.get(alias) != uid}
+    drop = [pair for pair in old_aliases if pair not in desired_set or pair[0] in flipped]
+    add = [pair for pair in desired_aliases if pair not in old_set or pair[0] in flipped]
+    if drop:
+        con.executemany("DELETE FROM event_aliases WHERE alias=? AND uid=?", drop)
+    if add:
+        con.executemany("INSERT INTO event_aliases(alias, uid) VALUES(?,?)", add)
 
 
 def _read_jsc_db(con: sqlite3.Connection) -> dict[str, Any]:
@@ -1758,7 +1830,7 @@ def write_jsc_store(workspace: Path, envelope: dict[str, Any]) -> None:
         if isinstance(envelope.get("version"), (int, str)):
             _set_meta(con, "jsc_version", str(envelope["version"]))
         _set_meta(con, "jsc_initialized", "1")
-        payload = json.dumps(envelope, ensure_ascii=False, indent=2) + "\n"
+        payload = _json_text(envelope) + "\n"
         tmp = _tmp_path(path, prefix=".jsc.")
         try:
             with tmp.open("wb") as fh:

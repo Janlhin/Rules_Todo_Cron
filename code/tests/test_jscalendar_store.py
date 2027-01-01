@@ -20,6 +20,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "code"))
 
+import rtc_db as state_db  # noqa: E402
 import rtc_events as ev  # noqa: E402
 import rtc_ics as ics  # noqa: E402
 import rtc_jscalendar_store as store  # noqa: E402
@@ -301,6 +302,74 @@ class MigrationCase(unittest.TestCase):
         # 旧影子账本不再双写，内容保持迁移前。
         legacy = json.loads(self._legacy_events_path().read_text(encoding="utf-8"))
         self.assertEqual(legacy["events"][0]["summary"], "起床")
+
+
+class IncrementalWriteCase(unittest.TestCase):
+    """#435：按差异更新 events / event_aliases，镜像签名与别名语义不变。"""
+
+    def setUp(self) -> None:
+        self.ws = Path(tempfile.mkdtemp())
+
+    def _event(self, suffix: str, title: str, alias: str) -> dict[str, object]:
+        return {
+            "uid": f"{UID}-{suffix}",
+            "start": "2027-01-10T09:00:00",
+            "timeZone": "Asia/Shanghai",
+            "title": title,
+            "status": "confirmed",
+            "x-rtc:aliases": [alias],
+        }
+
+    def test_add_modify_delete_only_touches_diff(self) -> None:
+        env = store.empty_envelope()
+        env["events"] = [self._event("a", "旧标题A", "al-a"), self._event("b", "B", "al-b")]
+        env["aliases"] = {"al-a": f"{UID}-a", "al-b": f"{UID}-b", "al-c": f"{UID}-c"}
+        state_db.write_jsc_store(self.ws, env)
+
+        con = state_db.connect(self.ws)
+        assert con is not None
+        before_rowids = {
+            str(r["uid"]): r["rowid"] for r in con.execute("SELECT rowid, uid FROM events").fetchall()
+        }
+        con.close()
+
+        # 修改 a、删除 b、新增 c；同时移除 al-b、改挂 al-c。
+        env["events"] = [self._event("a", "新标题A", "al-a"), self._event("c", "C", "al-c")]
+        env["aliases"] = {"al-a": f"{UID}-a", "al-c": f"{UID}-c"}
+        state_db.write_jsc_store(self.ws, env)
+
+        loaded = state_db.read_jsc_store(self.ws)
+        assert loaded is not None
+        self.assertEqual(loaded, state_db._read_json_file(store.store_path(self.ws)))
+        self.assertEqual([e["uid"] for e in loaded["events"]], [f"{UID}-a", f"{UID}-c"])
+        self.assertEqual(loaded["events"][0]["title"], "新标题A")
+        self.assertEqual(loaded["aliases"], {"al-a": f"{UID}-a", "al-c": f"{UID}-c"})
+
+        con = state_db.connect(self.ws)
+        assert con is not None
+        after_rowids = {
+            str(r["uid"]): r["rowid"] for r in con.execute("SELECT rowid, uid FROM events").fetchall()
+        }
+        con.close()
+        self.assertEqual(after_rowids[f"{UID}-a"], before_rowids[f"{UID}-a"])
+
+    def test_external_mirror_edit_still_detected(self) -> None:
+        env = store.empty_envelope()
+        env["events"] = [self._event("a", "A", "al-a")]
+        env["aliases"] = {"al-a": f"{UID}-a"}
+        state_db.write_jsc_store(self.ws, env)
+        path = store.store_path(self.ws)
+        external = store.empty_envelope()
+        external["events"] = [self._event("ext", "外部写入", "al-ext")]
+        path.write_text(json.dumps(external, ensure_ascii=False), encoding="utf-8")
+
+        con = state_db.connect(self.ws)
+        assert con is not None
+        self.assertTrue(state_db._mirror_changed(con, state_db.JSC_REL, path))
+        con.close()
+        loaded = state_db.read_jsc_store(self.ws)
+        assert loaded is not None
+        self.assertEqual([e["uid"] for e in loaded["events"]], [f"{UID}-ext"])
 
 
 if __name__ == "__main__":
