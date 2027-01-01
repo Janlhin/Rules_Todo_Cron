@@ -948,13 +948,48 @@ def _legacy_sources(workspace: Path) -> list[Path]:
 def _catalog_legacy(workspace: Path) -> list[dict[str, Any]]:
     """读待迁移事件：已迁移工作区读当前 JSCalendar 账本，不回头读归档旧层。
 
-    未迁移时沿用旧口径：优先 .ics 真相层，缺省回退影子账本。
+    未迁移时合并两类旧来源（按 uid 去重，``.ics`` 真相层优先）：``calendar/*.ics``
+    与 ``state/events.json`` 影子账本。``calendar/`` 为空目录、或两类来源事件集合
+    不同时，任一来源的事件都不漏（#441）；``state/events.json`` 损坏或形状不对时
+    直接拒绝，不把「读不出」当成「没有事件」。
     """
     if store.is_migrated(workspace):
         return store.load_catalog(workspace)
+    merged: dict[str, dict[str, Any]] = {}
     if ics.calendar_dir(workspace).exists():
-        return ics.load_all_events(workspace)
-    return events.all_events(events.load_events(workspace))
+        for ev in ics.load_all_events(workspace):
+            merged[str(ev["uid"])] = ev
+    if events.events_path(workspace).exists():
+        try:
+            shadow = events.load_events(workspace, strict=True)
+        except ValueError as e:
+            raise ValueError(f"无法无损读取旧事件账本 {EVENTS_REL.as_posix()}，拒绝迁移：{e}") from e
+        for entry in events.all_events(shadow):
+            if not isinstance(entry, dict) or not entry.get("uid"):
+                raise ValueError(
+                    f"旧事件账本 {EVENTS_REL.as_posix()} 含缺少 uid 的条目，无法无损迁移，拒绝执行"
+                )
+            merged.setdefault(str(entry["uid"]), entry)
+    return list(merged.values())
+
+
+def _convert_legacy(legacy: list[dict[str, Any]], time_zone: str) -> dict[str, Any]:
+    """把旧事件全部投影成 JSCalendar 对象；任一条失败即整体拒绝（#441）。
+
+    逐条吞异常会让迁移「部分成功」：坏事件无声消失，却仍写入账本、置
+    ``jsc_initialized=1`` 并归档旧文件，旧事件再也无法重迁。这里在任何落盘 /
+    归档之前完成全部转换，失败抛 ``ValueError`` 交 CLI 转成非 0 退出码 + stderr。
+    """
+    holder: dict[str, Any] = {"version": 1, "generatedAt": "", "events": [], "aliases": {}}
+    for index, old in enumerate(legacy, start=1):
+        try:
+            store.upsert_event(holder, store.legacy_to_jsc(old, time_zone=time_zone))
+        except Exception as e:
+            raise ValueError(
+                f"旧事件无法无损转换为 JSCalendar（第 {index} 条，uid={old.get('uid')!r}）：{e}；"
+                "已拒绝迁移，未写入 JSCalendar 账本、未归档或改动旧文件"
+            ) from e
+    return holder
 
 
 def _routine_timezone(workspace: Path) -> str:
@@ -969,8 +1004,17 @@ def _rel_posix(path: Path, workspace: Path) -> str:
 
 
 def jsc_plan_migration(workspace: Path) -> dict[str, Any]:
-    """只读计划：算出将迁移的事件与将归档的旧文件，不写盘。"""
+    """只读计划：算出将迁移的事件与将归档的旧文件，不写盘。
+
+    未迁移工作区在计划阶段就逐条试转换：输入含无法无损迁移的事件时直接拒绝，
+    不给出「将迁移 N 条」的假计划（#441）。
+    """
+    migrated = store.is_migrated(workspace)
     legacy = _catalog_legacy(workspace)
+    jsc_count = len(legacy)
+    if not migrated:
+        converted = _convert_legacy(legacy, _routine_timezone(workspace))
+        jsc_count = len(store.all_events(converted))
     sources = _legacy_sources(workspace)
     archived = [
         {"source": _rel_posix(p, workspace), "sha256": _sha256(p), "exists": p.exists()} for p in sources
@@ -978,9 +1022,9 @@ def jsc_plan_migration(workspace: Path) -> dict[str, Any]:
     return {
         "dryRun": True,
         "legacyEvents": len(legacy),
-        "jscEvents": len(legacy),
+        "jscEvents": jsc_count,
         "archived": archived,
-        "migrated": store.is_migrated(workspace),
+        "migrated": migrated,
     }
 
 
@@ -1016,16 +1060,9 @@ def jsc_apply_migration(workspace: Path, *, dry_run: bool = False) -> dict[str, 
         # 重建覆盖迁移后的编辑。
         converted = len(legacy)
     else:
-        envelope = store.empty_envelope()
-        converted = 0
-        for old in legacy:
-            try:
-                jsc_event = store.legacy_to_jsc(old, time_zone=time_zone)
-            except Exception:
-                # 单条投影失败不阻断整批；坏对象不进真相层，留痕到审计由调用方补。
-                continue
-            store.upsert_event(envelope, jsc_event)
-            converted += 1
+        # 先整批转换（失败即抛，不落盘 / 不归档），全部成功后才写账本，#441。
+        envelope = _convert_legacy(legacy, time_zone)
+        converted = len(store.all_events(envelope))
         store.save_store(workspace, envelope)
 
     # 归档：复制不删除；已在 manifest 里的来源跳过，保证幂等。
@@ -1074,7 +1111,11 @@ def jsc_main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     workspace = Path(args.workspace).resolve()
-    report = jsc_apply_migration(workspace, dry_run=not args.apply)
+    try:
+        report = jsc_apply_migration(workspace, dry_run=not args.apply)
+    except (OSError, ValueError, json.JSONDecodeError) as e:
+        print(f"rtc_migrate: {e}", file=sys.stderr)
+        return 3
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0
 

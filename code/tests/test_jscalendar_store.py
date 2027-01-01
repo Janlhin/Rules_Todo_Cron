@@ -12,6 +12,9 @@
 from __future__ import annotations
 
 import json
+import os
+import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -26,6 +29,10 @@ import rtc_jscalendar_store as store  # noqa: E402
 import rtc_migrate as migrate  # noqa: E402
 
 UID = "550e8400-e29b-41d4-a716-446655440000@rtc-kit"
+UID2 = "550e8400-e29b-41d4-a716-446655440001@rtc-kit"
+RTC = REPO / "code" / "rtc.py"
+RTC_MIGRATE = REPO / "code" / "rtc_migrate.py"
+ENV = dict(os.environ, PYTHONIOENCODING="utf-8", RTC_TEST="1")
 
 
 def _legacy_event(**over: object) -> dict[str, object]:
@@ -301,6 +308,122 @@ class MigrationCase(unittest.TestCase):
         # 旧影子账本不再双写，内容保持迁移前。
         legacy = json.loads(self._legacy_events_path().read_text(encoding="utf-8"))
         self.assertEqual(legacy["events"][0]["summary"], "起床")
+
+
+class EventsJsonOnlyMigrationCase(unittest.TestCase):
+    """#441：仅 state/events.json、无 calendar/ 的旧工作区迁移不得丢事件。"""
+
+    def setUp(self) -> None:
+        self.ws = Path(tempfile.mkdtemp())
+        (self.ws / "rules").mkdir()
+        (self.ws / "state").mkdir()
+        (self.ws / "rules" / "routines.json").write_text(
+            json.dumps({"timezone": "Asia/Shanghai", "tzOffset": "+08:00"}),
+            encoding="utf-8",
+        )
+        envelope = {
+            "version": 1,
+            "generatedAt": "2026-11-18T00:00:00+08:00",
+            "events": [
+                _legacy_event(title="起床"),
+                _legacy_event(
+                    uid=UID2,
+                    kind="once",
+                    rrule=None,
+                    summary="看牙",
+                    title="看牙",
+                    aliases=["dental"],
+                    start="2026-11-18T15:00:00+08:00",
+                    end="2026-11-18T15:30:00+08:00",
+                ),
+            ],
+            "aliases": {"wake": UID, "dental": UID2},
+        }
+        (self.ws / "state" / "events.json").write_text(
+            json.dumps(envelope, ensure_ascii=False), encoding="utf-8"
+        )
+
+    def _run(self, script: Path, *args: str) -> tuple[int, str, str]:
+        done = subprocess.run(
+            [sys.executable, str(script), "--workspace", str(self.ws), *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=ENV,
+        )
+        return done.returncode, done.stdout, done.stderr
+
+    def _assert_migrated_and_visible(self) -> None:
+        self.assertFalse((self.ws / "calendar").exists())
+        rc, out, err = self._run(RTC_MIGRATE, "--jsc", "--apply")
+        self.assertEqual(rc, 0, err)
+        report = json.loads(out)
+        self.assertEqual(report["legacyEvents"], 2)
+        self.assertEqual(report["jscEvents"], 2)
+        self.assertTrue(store.is_migrated(self.ws))
+        self.assertEqual(len(ev.all_events(ev.load_events(self.ws))), 2)
+
+        db = self.ws / "state" / "rtc.db"
+        con = sqlite3.connect(db)
+        try:
+            rows = con.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+        finally:
+            con.close()
+        self.assertEqual(rows, 2)
+
+        rc, out, err = self._run(RTC, "list", "--date", "2026-11-18")
+        self.assertEqual(rc, 0, err)
+        self.assertIn(UID, out)
+        self.assertIn(UID2, out)
+
+        for uid in (UID, UID2):
+            rc, out, err = self._run(RTC, "show", uid)
+            self.assertEqual(rc, 0, err)
+            self.assertIn(uid, out)
+
+        rc, out, err = self._run(RTC, "export")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("起床", out)
+        self.assertIn("看牙", out)
+
+    def test_events_json_only_workspace_migrates_losslessly(self) -> None:
+        self._assert_migrated_and_visible()
+
+    def test_empty_calendar_dir_does_not_hide_events_json(self) -> None:
+        (self.ws / "calendar").mkdir()
+        rc, out, err = self._run(RTC_MIGRATE, "--jsc", "--apply")
+        self.assertEqual(rc, 0, err)
+        report = json.loads(out)
+        self.assertEqual((report["legacyEvents"], report["jscEvents"]), (2, 2))
+        self.assertEqual(len(store.load_catalog(self.ws)), 2)
+
+    def test_unconvertible_event_refuses_without_side_effects(self) -> None:
+        path = self.ws / "state" / "events.json"
+        bad = {
+            "version": 1,
+            "events": [_legacy_event(rrule="FREQ=WEEKLY;BYDAY=MO;WKST=SU")],
+            "aliases": {"wake": UID},
+        }
+        path.write_text(json.dumps(bad, ensure_ascii=False), encoding="utf-8")
+        before = path.read_bytes()
+
+        rc, out, err = self._run(RTC_MIGRATE, "--jsc", "--apply")
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(out, "")
+        self.assertIn("拒绝迁移", err)
+        self.assertEqual(path.read_bytes(), before, "原 state/events.json 不得改动")
+        self.assertFalse(store.is_migrated(self.ws))
+        self.assertFalse(store.store_path(self.ws).exists())
+        self.assertFalse(store.manifest_path(self.ws).exists())
+        self.assertFalse((self.ws / "state" / "legacy").exists())
+        db = self.ws / "state" / "rtc.db"
+        if db.exists():
+            con = sqlite3.connect(db)
+            try:
+                row = con.execute("SELECT value FROM meta WHERE key='jsc_initialized'").fetchone()
+            finally:
+                con.close()
+            self.assertNotEqual(row[0] if row else None, "1")
 
 
 if __name__ == "__main__":
