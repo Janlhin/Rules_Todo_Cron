@@ -483,14 +483,18 @@ def save_events(workspace: Path, envelope: dict[str, Any]) -> None:
     已迁移（#182 P4）工作区把事件定义落进 JSCalendar 对象账本；旧影子文件不再双写。
     #373：读原账本后只修补 / 新增目标对象，不做 ``jsc_to_legacy`` → ``legacy_to_jsc``
     全库往返，避免静默清空 JSCalendar 标准字段、吞掉 ``P1M`` 时长并重写时区。
+    #444：信封是完整快照——信封里没有的 uid 从 JSC 账本删除、别名索引按保留事件重建，
+    不再保留 / 合并账本里的幽灵事件。
     """
     import rtc_jscalendar_store as store
 
     if store.is_migrated(workspace):
         jsc_env = store.load_store(workspace, strict=True)
         baseline = {str(ev["uid"]): store.jsc_to_legacy(ev) for ev in store.all_events(jsc_env)}
+        keep: set[str] = set()
         for old in all_events(envelope):
             uid = str(old["uid"])
+            keep.add(uid)
             orig = store.get_event(jsc_env, uid)
             base = baseline.get(uid)
             if orig is not None and base is not None:
@@ -506,6 +510,11 @@ def save_events(workspace: Path, envelope: dict[str, Any]) -> None:
                     store.upsert_event(jsc_env, store.legacy_to_jsc(old, time_zone=time_zone))
                 except Exception as e:
                     raise ValueError(f"事件 {uid!r} 转 JSCalendar 失败：{e}") from e
+        kept = [ev for ev in store.all_events(jsc_env) if str(ev.get("uid")) in keep]
+        jsc_env["events"] = kept
+        jsc_env["aliases"] = {
+            str(alias): str(ev["uid"]) for ev in kept for alias in (ev.get("x-rtc:aliases") or [])
+        }
         store.save_store(workspace, jsc_env)
         return
 

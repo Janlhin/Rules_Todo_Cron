@@ -28,10 +28,12 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "code"))
 import rtc_events as events  # noqa: E402
 import rtc_ics as ics  # noqa: E402
+import rtc_jscalendar_store as store  # noqa: E402
 import rtc_migrate as calindex  # noqa: E402
 import rtc_migrate as migrate  # noqa: E402
 
 RTC = REPO / "code" / "rtc.py"
+MIGRATE = REPO / "code" / "rtc_migrate.py"
 REPORT = REPO / "code" / "rtc_report.py"
 ENV = dict(os.environ, PYTHONIOENCODING="utf-8", RTC_TEST="1")
 
@@ -412,6 +414,128 @@ class MigrateIcsCase(unittest.TestCase):
         with self.assertRaises(ics.IcsError):
             calindex.rebuild(self.ws)
         self.assertEqual(_sha(calindex.index_path(self.ws)), idx_before, "坏源不得替换旧索引")
+
+
+class RebuildShadowClearsGhostCase(unittest.TestCase):
+    """#444：已迁移工作区重建影子视图必须按 .ics 集合替换 JSC 账本，不留幽灵事件。"""
+
+    GHOST_UID = "ghost@rtc-kit"
+    KEEP_UID = "keep@rtc-kit"
+
+    def setUp(self):
+        self.ws = Path(tempfile.mkdtemp(prefix="rtc-issue444-"))
+        (self.ws / "rules").mkdir()
+        (self.ws / "state").mkdir()
+        (self.ws / "rules" / "routines.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "timezone": "Asia/Shanghai",
+                    "tzOffset": "+08:00",
+                    "alarmWindows": [],
+                    "rollcalls": [],
+                    "phases": [],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        manifest = store.manifest_path(self.ws)
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        manifest.write_text(json.dumps({"version": 1, "entries": []}), encoding="utf-8")
+
+    def tearDown(self):
+        shutil.rmtree(self.ws, ignore_errors=True)
+
+    def _seed_ghost(self) -> None:
+        """只写 JSC 账本，不建任何 .ics：模拟迁移后留在账本里的幽灵事件。"""
+        envelope = store.empty_envelope()
+        store.upsert_event(
+            envelope,
+            store.legacy_to_jsc(
+                {
+                    "uid": self.GHOST_UID,
+                    "kind": "once",
+                    "start": "2026-12-01T10:00:00+08:00",
+                    "end": "2026-12-01T10:30:00+08:00",
+                    "rrule": None,
+                    "owner": "self",
+                    "deadline": None,
+                    "status": "scheduled",
+                    "reminderPolicy": {"preRemind": None, "ddlLadder": None, "snooze": None},
+                    "aliases": ["ghost"],
+                    "summary": "幽灵事件",
+                    "source": {"routineId": "ghost", "ledgerDate": None},
+                },
+                time_zone="Asia/Shanghai",
+            ),
+        )
+        store.save_store(self.ws, envelope)
+        self.assertTrue(store.is_migrated(self.ws))
+
+    @staticmethod
+    def _ics_event() -> dict[str, object]:
+        return {
+            "uid": RebuildShadowClearsGhostCase.KEEP_UID,
+            "kind": "once",
+            "start": "2026-12-02T09:00:00+08:00",
+            "end": "2026-12-02T09:30:00+08:00",
+            "rrule": None,
+            "owner": "self",
+            "deadline": None,
+            "status": "scheduled",
+            "reminderPolicy": {"preRemind": None, "ddlLadder": None, "snooze": None},
+            "aliases": ["keep"],
+            "summary": "保留事件",
+            "categories": [],
+            "tzid": None,
+            "dtstamp": "20261201T000000Z",
+        }
+
+    def test_rebuild_shadow_from_empty_ics_clears_jsc_ledger(self):
+        self._seed_ghost()
+        self.assertEqual(ics.load_all_events(self.ws), [])
+        self.assertEqual(
+            [e["uid"] for e in events.all_events(events.load_events(self.ws))],
+            [self.GHOST_UID],
+        )
+
+        self.assertEqual(migrate.rebuild_shadow_from_ics(self.ws), 0)
+
+        shadow = events.all_events(events.load_events(self.ws))
+        source = ics.load_all_events(self.ws)
+        self.assertEqual(shadow, [])
+        self.assertEqual({e["uid"] for e in shadow}, {e["uid"] for e in source})
+        ledger = store.load_store(self.ws)
+        self.assertEqual(store.all_events(ledger), [])
+        self.assertEqual(ledger["aliases"], {})
+        self.assertIsNone(store.find_uid(ledger, "ghost"))
+
+    def test_rebuild_shadow_keeps_only_ics_events(self):
+        self._seed_ghost()
+        ics.write_events(self.ws, [self._ics_event()])
+
+        migrate.rebuild_shadow_from_ics(self.ws)
+
+        shadow = events.all_events(events.load_events(self.ws))
+        source = ics.load_all_events(self.ws)
+        self.assertEqual({e["uid"] for e in shadow}, {e["uid"] for e in source})
+        self.assertEqual({e["uid"] for e in shadow}, {self.KEEP_UID})
+        ledger = store.load_store(self.ws)
+        self.assertIsNone(store.find_uid(ledger, "ghost"))
+        self.assertEqual(store.find_uid(ledger, "keep"), self.KEEP_UID)
+
+    def test_cli_to_ics_apply_with_empty_ics_clears_ghost_ledger(self):
+        self._seed_ghost()
+
+        rc, out, err = _run(
+            [sys.executable, str(MIGRATE), "--workspace", str(self.ws), "--to-ics", "--apply"]
+        )
+        self.assertEqual(rc, 0, err or out)
+
+        self.assertEqual(events.all_events(events.load_events(self.ws)), [])
+        self.assertEqual(ics.load_all_events(self.ws), [])
+        self.assertEqual(store.all_events(store.load_store(self.ws)), [])
 
 
 def _golden_routine() -> dict:
