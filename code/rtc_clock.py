@@ -8,7 +8,7 @@
 
 - ``ClockUnavailable``：拿不到可信时间时抛出的异常。
 - ``set_workspace(path)``：缓存跟着工作区走，落在 ``<workspace>/state/ntp-cache.json``。
-- ``set_persist_cache(enabled)``：只读命令（如 ``report``）关掉落盘，缓存 / 健康台账只留内存，不碰工作区磁盘。
+- ``set_persist_cache(enabled)``：只读命令（如 ``report``）关掉落盘，仅禁写缓存 / 健康台账，已有缓存仍可读。
 - ``now(tz)`` / ``utcnow()`` / ``timestamp()``：可信时间读数。
 - ``sync(force=...)``：强制或按需对齐，返回本轮状态字典。
 - ``state_info()``：给 status / now 展示用的精简状态。
@@ -171,6 +171,7 @@ def set_persist_cache(enabled: bool) -> None:
 
     只读命令（``report`` 等）调 ``set_persist_cache(False)``：本轮拿到的锚点
     与健康计数只留在进程内存，绝不写 ``state/ntp-cache.json`` / ``ntp-health.json``。
+    开关只管写盘：盘上已有的缓存 / 健康台账仍然可读（#459，TTL 内只读路径零网络）。
     关掉时顺手清空内存缓存，避免上一个工作区的锚点被带到下一个落点。
     """
     global _PERSIST, _CACHE, _HEALTH
@@ -186,7 +187,10 @@ def _ws() -> Path:
 
 
 def _persist_enabled() -> bool:
-    """只有显式设过工作区、且调用方没关掉落盘，才允许写缓存/健康文件。"""
+    """是否允许写缓存/健康文件：显式设过工作区、且调用方没关掉落盘。
+
+    只约束**写**；盘上已有缓存 / 健康台账的读取只看是否设过工作区（见 ``_read_cache``）。
+    """
     return _WORKSPACE is not None and _PERSIST
 
 
@@ -616,32 +620,37 @@ def _health_entry() -> dict[str, Any]:
     }
 
 
-def _read_health() -> dict[str, Any]:
-    """读健康台账；缺失 / 损坏 / 结构不对都退回空台账，不抛栈。
-
-    落盘模式以磁盘为准（损坏文件照样容忍）；只读命令关掉落盘后，健康计数
-    只活在进程内存里。
-    """
-    global _HEALTH
-    if not _persist_enabled():
-        return deepcopy(_HEALTH) if _HEALTH is not None else {"cursor": 0, "servers": {}}
+def _health_from_disk() -> dict[str, Any]:
+    """读磁盘健康台账；缺失 / 损坏 / 结构不对都退回空台账，不抛栈。"""
     try:
         raw = json.loads(_health_path().read_text(encoding="utf-8"))
     except (FileNotFoundError, ValueError, OSError):
-        health = {"cursor": 0, "servers": {}}
-        _HEALTH = deepcopy(health)
-        return health
+        return {"cursor": 0, "servers": {}}
     if not isinstance(raw, dict):
-        health = {"cursor": 0, "servers": {}}
-        _HEALTH = deepcopy(health)
-        return health
+        return {"cursor": 0, "servers": {}}
     servers = raw.get("servers")
     if not isinstance(servers, dict):
         servers = {}
     cursor = raw.get("cursor")
-    health = {"cursor": int(cursor) if isinstance(cursor, int) else 0, "servers": servers}
-    _HEALTH = deepcopy(health)
-    return health
+    return {"cursor": int(cursor) if isinstance(cursor, int) else 0, "servers": servers}
+
+
+def _read_health() -> dict[str, Any]:
+    """读健康台账；缺失 / 损坏 / 结构不对都退回空台账，不抛栈。
+
+    落盘模式以磁盘为准（损坏文件照样容忍）；只读命令关掉落盘后，内存计数优先，
+    没有内存值时仍读盘上已有台账（只读不写回，退避阶梯跨进程照样生效，#459）。
+    """
+    global _HEALTH
+    if _persist_enabled():
+        health = _health_from_disk()
+        _HEALTH = deepcopy(health)
+        return health
+    if _HEALTH is not None:
+        return deepcopy(_HEALTH)
+    if _WORKSPACE is None:
+        return {"cursor": 0, "servers": {}}
+    return _health_from_disk()
 
 
 def _atomic_write_bytes(path: Path, payload: bytes) -> None:
@@ -885,10 +894,14 @@ def _arbitrate(samples: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def _read_cache() -> dict[str, Any] | None:
+    """读磁盘缓存；落盘开关只管写，只读命令照样读已有缓存（#459）。
+
+    只有从未显式设过工作区时才不碰盘：那时拿 cwd 当落点只读，不认别处遗留的缓存。
+    """
     global _CACHE
     if _CACHE is not None:
         return _CACHE
-    if not _persist_enabled():
+    if _WORKSPACE is None:
         return None
     try:
         raw = json.loads(_cache_path().read_text(encoding="utf-8"))
@@ -1059,11 +1072,16 @@ def _result_from_cache(
 
 
 def state_info() -> dict[str, Any]:
-    """展示：source / offset / sourceIp（本地绑定）/ serverIp（对端）/ syncedAt / staleSec。"""
+    """展示：source / cache / offset / sourceIp（本地绑定）/ serverIp（对端）/ syncedAt / staleSec。
+
+    ``cache`` 与 ``sync()`` 返回的 ``cache`` 同义：本轮读数是否来自缓存锚点推进
+    （含只读命令在 TTL 内命中磁盘缓存，此时 ``source == "cache"``）。
+    """
     cache = _read_cache()
     if cache is None:
         return {
             "source": "none",
+            "cache": False,
             "offset": None,
             "sourceIp": None,
             "serverIp": None,
@@ -1071,8 +1089,10 @@ def state_info() -> dict[str, Any]:
             "staleSec": None,
         }
     window = _cache_window(cache)
+    source = _LAST_ROUTE or ("cache" if window["state"] == "fresh" else "ntp")
     return {
-        "source": _LAST_ROUTE or ("cache" if window["state"] == "fresh" else "ntp"),
+        "source": source,
+        "cache": source == "cache",
         "offset": cache.get("offset"),
         "sourceIp": cache.get("sourceIp"),
         "serverIp": cache.get("serverIp"),

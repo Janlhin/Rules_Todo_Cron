@@ -125,6 +125,7 @@ Windows 上 `IP_UNICAST_IF` 套接字选项直接报 `WinError 10014`（参数�
 |---|---|---|---|
 | `source` | string | 时间来源：`ntp` / `cache`（外部校准链路）或 `local-clock`（降级本机墙钟） | 时钟层整体不可用时命令自拼 `{"source": "local-clock", "calibrated": false}`，字段不缺省 |
 | `calibrated` | bool | `true` = 外部 NTP 校准正常；`false` = 外部 NTP 不可用，已降级本机墙钟（只读降级口径见上） | **强制字段，必含不缺省**：旧状态文件缺该键由 `_clock_info` `setdefault("calibrated", True)` 兜底；消费方对缺失按 `null` 容错（OpenPrism#266 预留），缺字段不视为契约破坏 |
+| `cache` | bool | `true` = 本次读数来自缓存锚点推进（TTL 内，含只读命令命中磁盘缓存）；`false` = 非缓存（本轮外部 NTP / 无缓存 / 未取到时钟）。与 `clock` 子命令 `--json` 的 `cache` 同义，且恒有 `cache == (source == "cache")` | 可选字段（#459）；降级块 `{"source": "local-clock", "calibrated": false}` 不带该键，旧消费方忽略 |
 
 新增字段属向后兼容变更，不动缝 B `contractVersion` 主版本；条目变更须同步
 `code/rtc_http.py` 契约注释与 `code/tests/test_rtc_http.py`（`NowContractTest`）。
@@ -179,9 +180,14 @@ lastOffset, lastRtt, lastStratum, lastIp}}}`。
 - **重启识别**：monotonic 回退，或 monotonic 推进与墙钟推进差超过 60s，视为重启，
   旧缓存作废并重查。
 - `now()` 不会每调一次就探网；新鲜期内直接读缓存，过期才对齐一轮。
-- **只读命令不落盘**：`report` 这类只读命令通过 `set_persist_cache(False)` 把锚点缓存与健康
-  台账留在进程内存，不写 `state/ntp-cache.json` / `state/ntp-health.json`；命令结束即清空，
-  保证只读前后工作区字节不变。
+- **只读命令不落盘**：`now` / `status` / `status --context` / `checkup` / `report` 这类只读命令
+  通过 `set_persist_cache(False)` 关掉时钟台账**写盘**：本轮新拿到的锚点缓存与健康计数只留进程
+  内存，不写 `state/ntp-cache.json` / `state/ntp-health.json`，命令结束即清空，保证只读前后
+  工作区字节不变（#372）。这个开关只禁止写：盘上已有的缓存与健康台账仍然可读（#459），
+  所以写命令（如 `plan`）同步落盘后，`cacheTtlSec` 内只读命令直接命中磁盘缓存、不产生网络
+  探测，输出 `clock.source="cache"` / `clock.cache=true`；离线且缓存超出 `maxStaleSec` 时
+  仍按 §6 只读降级口径返回 `calibrated=false`（降级块 `{"source": "local-clock", "calibrated": false}`），
+  不抛异常、不写盘。只读路径即使探测过一轮，更新后的健康计数也只进内存、不回写磁盘。
 
 ## 9. 诊断用法
 

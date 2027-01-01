@@ -37,6 +37,7 @@ _FIXTURE_DT = datetime(2026, 11, 18, 6, 0, tzinfo=timezone(timedelta(hours=8)))
 
 FAKE_INFO = {
     "source": "cache",
+    "cache": True,
     "offset": 0.012,
     "sourceIp": "203.0.113.10",
     "syncedAt": "2026-11-18T05:59:55+08:00",
@@ -157,6 +158,7 @@ class TestClockDisplay(RtcCase, FakeClockMixin):
         data = json.loads(out)
         clock = data["clock"]
         self.assertEqual(clock["source"], "cache")
+        self.assertIs(clock["cache"], True)
         self.assertEqual(clock["offset"], 0.012)
         self.assertEqual(clock["ok"], 78)
         self.assertEqual(clock["fail"], 2)

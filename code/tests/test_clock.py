@@ -588,6 +588,105 @@ class TestCache(ClockCase):
             self.assertIn(field, payload)
 
 
+class TestReadonlyReadsDiskCache(ClockCase):
+    """#459：落盘开关只禁写——只读路径照样读盘上已有缓存，TTL 内零网络，state 不被改动。"""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.addCleanup(rtc.set_persist_cache, True)
+
+    def _snapshot_state(self) -> dict[str, bytes]:
+        return {p.name: p.read_bytes() for p in sorted((self.ws / "state").iterdir()) if p.is_file()}
+
+    def _write_command_sync(self) -> None:
+        """模拟写命令：同步一次并把 ntp-cache.json / ntp-health.json 落盘。"""
+        samples = self.make_synth_pool(4)
+        self.install_synth_query(samples)
+        rtc.set_persist_cache(True)
+        result = rtc.sync()
+        self.assertEqual(result["source"], "ntp")
+        self.assertIs(result["cache"], False)
+        self.assertTrue((self.ws / "state" / "ntp-cache.json").is_file())
+        self.assertTrue((self.ws / "state" / "ntp-health.json").is_file())
+
+    def test_readonly_hits_disk_cache_written_by_write_command(self) -> None:
+        self._write_command_sync()
+        before = self._snapshot_state()
+
+        rtc.set_persist_cache(False)
+        self.assertFalse(rtc._persist_enabled())
+        rtc._LAST_ROUTE = None  # 模拟新起的只读命令进程：本轮还没 sync 过
+
+        def no_network(*_args: object, **_kwargs: object) -> None:
+            raise AssertionError("TTL 内只读路径不得再打网络")
+
+        rtc._query_source = no_network  # type: ignore[assignment]
+        rtc.resolve_ips = no_network  # type: ignore[assignment]
+
+        info = rtc.state_info()
+        self.assertEqual(info["source"], "cache")
+        self.assertIs(info["cache"], True)
+        self.assertIsNotNone(info["offset"])
+
+        now = rtc.utcnow()
+        self.assertIsNotNone(now.tzinfo)
+        self.assertLess(abs((datetime.now(UTC) - now).total_seconds()), 5.0)
+
+        result = rtc.sync(force=False)
+        self.assertEqual(result["source"], "cache")
+        self.assertIs(result["cache"], True)
+        self.assertEqual(result["offset"], info["offset"])
+        self.assertEqual(self._snapshot_state(), before, "只读路径不得改写 state/ 下任何文件")
+
+    def test_readonly_probe_path_keeps_ledgers_in_memory(self) -> None:
+        """缓存 stale 迫使只读 sync 真探一轮（离线全失败）：仍不写盘，按旧锚点推进。"""
+        self._write_command_sync()
+        before = self._snapshot_state()
+        cache = rtc._read_cache()
+        assert cache is not None
+        rtc._LIMITS["cacheTtlSec"] = 0
+        rtc._LIMITS["maxStaleSec"] = 300
+        rtc._mono = lambda: float(cache["anchorMonotonic"]) + 10.0
+        rtc.set_persist_cache(False)
+        rtc._LAST_ROUTE = None  # 模拟新起的只读命令进程
+        # 盘上已有健康台账照样可读（退避阶梯跨进程生效），只是不回写。
+        self.assertIn("ntp0.example", rtc._read_health()["servers"])
+        called: list[str] = []
+
+        def offline(source: dict[str, object]) -> None:
+            called.append(str(source["host"]))
+            return None
+
+        rtc._query_source = offline  # type: ignore[assignment]
+        result = rtc.sync(force=False)
+        self.assertTrue(called, "stale 缓存应先尝试一轮探测")
+        self.assertEqual(result["source"], "cache")
+        self.assertIs(result["cache"], True)
+        self.assertEqual(self._snapshot_state(), before, "只读探测不得写缓存 / 健康台账")
+
+    def test_readonly_expired_cache_offline_degrades_uncalibrated(self) -> None:
+        """离线 + 缓存过期：按现有降级口径返回 calibrated=false，不抛异常、不写盘。"""
+        self._write_command_sync()
+        before = self._snapshot_state()
+        cache = rtc._read_cache()
+        assert cache is not None
+        rtc._LIMITS["cacheTtlSec"] = 0
+        rtc._LIMITS["maxStaleSec"] = 0
+        rtc._mono = lambda: float(cache["anchorMonotonic"]) + 10.0
+        rtc._query_source = lambda source: None  # type: ignore[assignment]
+        rtc.set_persist_cache(False)
+        rtc._LAST_ROUTE = None  # 模拟新起的只读命令进程
+
+        with mock.patch.dict(os.environ):
+            os.environ.pop("RTC_TEST", None)
+            now, calibrated = rtc.now_read()
+            self.assertFalse(calibrated)
+            self.assertIsNotNone(now.tzinfo)
+            with self.assertRaises(rtc.ClockUnavailable):
+                rtc.utcnow()
+        self.assertEqual(self._snapshot_state(), before, "离线降级不得写 state（含健康台账）")
+
+
 class TestSourceAddress(ClockCase):
     def test_bind_failure_falls_back_to_default_route(self) -> None:
         self.wire_fake_servers([("a.ntp", "mainland", {})])
@@ -916,6 +1015,27 @@ class TestNoWorkspacePollution(unittest.TestCase):
         self.assertTrue(rtc._persist_enabled())
         rtc._write_health({"cursor": 0, "servers": {}})
         self.assertTrue((self.cwd / "state" / "ntp-health.json").is_file())
+
+    def test_unset_workspace_does_not_read_cwd_cache(self) -> None:
+        """允许读盘的前提是显式设过工作区：未设时不认 cwd 下可能遗留的缓存。"""
+        state = self.cwd / "state"
+        state.mkdir()
+        now_utc = datetime.now(UTC)
+        cache = {
+            "anchorUtc": now_utc.isoformat(),
+            "anchorMonotonic": time.monotonic(),
+            "bootTime": now_utc.timestamp(),
+            "offset": 0.0,
+            "sourceIp": "default",
+            "serverIp": "203.0.113.1",
+            "syncedAt": now_utc.isoformat(),
+            "regions": ["mainland"],
+            "quorum": 3,
+            "samples": [],
+        }
+        (state / "ntp-cache.json").write_text(json.dumps(cache), encoding="utf-8")
+        self.assertIsNone(rtc._read_cache())
+        self.assertEqual(rtc.state_info()["source"], "none")
 
 
 if __name__ == "__main__":

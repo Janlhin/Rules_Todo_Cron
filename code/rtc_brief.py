@@ -55,8 +55,10 @@ def _sanitize_untrusted(text: Any) -> str:
 def _readonly_clock() -> Iterator[None]:
     """只读命令统一关掉时钟台账落盘（ntp-cache.json / ntp-health.json）。
 
-    ``set_persist_cache(False)`` 是进程级开关：保存并恢复原值，保证同一进程内
-    先跑只读命令、再跑写命令时不会把写命令的时钟落盘能力一起关掉（#372）。
+    ``set_persist_cache(False)`` 是进程级开关，只禁止**写**这两个台账；盘上已有
+    缓存 / 健康台账仍然可读，TTL 内只读路径直接命中缓存、不打网络（#459）。
+    保存并恢复原值，保证同一进程内先跑只读命令、再跑写命令时不会把写命令的
+    时钟落盘能力一起关掉（#372）。
     """
     prev = bool(getattr(rtc_clock, "_PERSIST", True))
     rtc_clock.set_persist_cache(False)

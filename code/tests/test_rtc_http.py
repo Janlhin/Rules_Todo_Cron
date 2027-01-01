@@ -206,6 +206,10 @@ class NowContractTest(RtcHttpCase):
         clock = data["clock"]
         self.assertIsInstance(clock, dict)
         self.assertIsInstance(clock.get("calibrated"), bool)
+        # #459：校准态下 clock.cache 为 bool，与 source 同义（cache ⇔ source == "cache"）。
+        if clock.get("source") != "local-clock":
+            self.assertIsInstance(clock.get("cache"), bool)
+            self.assertIs(clock["cache"], clock["source"] == "cache")
 
     def test_now_degrades_with_calibrated_false_when_clock_unavailable(self) -> None:
         with mock.patch.object(rtc_clock, "now", side_effect=rtc_clock.ClockUnavailable("no source")):

@@ -101,3 +101,64 @@ class TestContextNoWrites(RtcCase):
             changed = {name for name in before.keys() | after.keys() if before.get(name) != after.get(name)}
             self.assertTrue(changed <= allowed, f"{' '.join(cmd)} 改写了 state：{sorted(changed)}")
             before = after
+
+
+class TestReadonlyHitsDiskCache(RtcCase):
+    """#459：写命令同步落盘的缓存，只读命令 TTL 内直接命中（clock.cache=true）且不改 state。"""
+
+    def setUp(self):
+        super().setUp()
+        self.write_routine(base_routine())
+        now_utc = datetime.now(UTC)
+        cache = {
+            "anchorUtc": now_utc.isoformat(),
+            "anchorMonotonic": time.monotonic(),
+            "bootTime": now_utc.timestamp(),
+            "offset": 0.012,
+            "sourceIp": "203.0.113.10",
+            "serverIp": "203.0.113.11",
+            "syncedAt": now_utc.isoformat(),
+            "regions": ["mainland", "hongkong", "europe"],
+            "quorum": 3,
+            "samples": [],
+        }
+        (self.ws / "state" / "ntp-cache.json").write_text(json.dumps(cache), encoding="utf-8")
+        # status --json 无账本时只走文本分支；先用伪造时刻排一份计划当只读前置状态。
+        rc, _, err = self.cli("plan", now="2026-12-05T06:00:00+08:00")
+        self.assertEqual(rc, 0, err)
+
+    def test_now_and_status_read_disk_cache_and_leave_state_untouched(self):
+        before = _snapshot(self.ws / "state")
+        rc, out, err = self.cli("now", "--json")
+        self.assertEqual(rc, 0, err)
+        data = json.loads(out)
+        clock = data["clock"]
+        self.assertEqual(clock["source"], "cache")
+        self.assertIs(clock["cache"], True)
+        self.assertIs(clock["calibrated"], True)
+        self.assertFalse(any("未校准" in w for w in data["warnings"]))
+        # now 按 #208 只追加时基留痕；时钟台账（ntp-cache.json / ntp-health.json）不得变动。
+        after = _snapshot(self.ws / "state")
+        allowed = {"time-read.jsonl", "time-read.jsonl.lock", "rtc.db"}
+        changed = {name for name in before.keys() | after.keys() if before.get(name) != after.get(name)}
+        self.assertTrue(changed <= allowed, f"now 改写了不该改的文件：{sorted(changed - allowed)}")
+
+        rc, out, err = self.cli("status", "--json")
+        self.assertEqual(rc, 0, err)
+        clock = json.loads(out)["clock"]
+        self.assertEqual(clock["source"], "cache")
+        self.assertIs(clock["cache"], True)
+        self.assertEqual(_snapshot(self.ws / "state"), after, "status --json 改写了 state")
+
+        rc, out, err = self.cli("checkup", "--json")
+        self.assertEqual(rc, 0, err)
+        clock = json.loads(out)["time"]["clock"]
+        self.assertEqual(clock["source"], "cache")
+        self.assertIs(clock["cache"], True)
+        self.assertEqual(_snapshot(self.ws / "state"), after, "checkup 改写了 state")
+
+        rc, out, err = self.cli("status", "--context")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("时钟 cache", out)
+        self.assertNotIn("未校准", out)
+        self.assertEqual(_snapshot(self.ws / "state"), after, "status --context 改写了 state")
