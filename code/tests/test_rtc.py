@@ -644,6 +644,15 @@ class TestCountdown(RtcCase):
         rc, out, _ = self.cli("due", now="2026-05-09T20:00:00+08:00")
         self.assertIn("限时活动", out, "倒计时任务次日仍应提醒")
 
+    def test_replan_same_day_keeps_ack(self):
+        """rtc_once.py 每加一条提醒都跑 `plan --force`：今天确认过的倒计时不能因此再响。"""
+        self.cli("plan", now="2026-05-08T06:00:00+08:00")
+        self.cli("due", now="2026-05-08T20:00:00+08:00")
+        self.cli("ack", "--window", "zzz", "--text", "好了", now="2026-05-08T20:01:00+08:00")
+        self.cli("plan", "--force", now="2026-05-08T20:02:00+08:00")
+        rc, out, _ = self.cli("due", now="2026-05-08T20:05:00+08:00")
+        self.assertEqual((rc, out), (0, ""))
+
     def test_stops_after_valid_until(self):
         self.cli("plan", now="2026-05-11T06:00:00+08:00")
         self.assertEqual(self.state().get("windows"), [], "有效期过后不再生成窗口")

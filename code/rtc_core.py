@@ -2019,9 +2019,7 @@ def carry_forward(
         if pstate == "ringing" and not reset_ringing:
             merged.append(p)
             continue
-        keep = bool(pstate) and pstate in TERMINAL
-        if keep and w.get("dueDate") and pstate != "cancelled":
-            keep = False  # 倒计时：每天重新开始，直到截止日（但被取消的不重开）
+        keep = bool(pstate) and pstate in TERMINAL  # 倒计时也一样：跨日才重新开始，今天确认过就不再响
         if keep and w.get("checklist"):
             # 清单：只有全部打完才保留终态；没打完就次日继续（勾选状态带过去）
             done = set(w.get("checked") or [])
