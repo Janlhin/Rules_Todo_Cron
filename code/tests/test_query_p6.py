@@ -32,7 +32,6 @@ sys.path.insert(0, str(REPO / "code"))
 import rtc_core as core  # noqa: E402
 import rtc_events as events  # noqa: E402
 import rtc_history as history  # noqa: E402
-import rtc_ics as ics  # noqa: E402
 
 RTC = REPO / "code" / "rtc.py"
 REPORT = REPO / "code" / "rtc_report.py"
@@ -519,7 +518,7 @@ class TestExport(_WorkspaceCase):
             ]
         )
 
-    def test_export_dir_year_files_roundtrip(self):
+    def test_export_dir_year_files(self):
         self.seed_export_fixture()
         out_dir = self.ws / "out"
         rc, _, err = self.cli("export", "--ics", str(out_dir))
@@ -527,36 +526,30 @@ class TestExport(_WorkspaceCase):
         files = sorted(p.name for p in out_dir.glob("*.ics"))
         self.assertEqual(files, ["2026.ics", "2027.ics"])
 
-        ev26 = ics.parse_events((out_dir / "2026.ics").read_text(encoding="utf-8"))
-        ev27 = ics.parse_events((out_dir / "2027.ics").read_text(encoding="utf-8"))
-        u26 = {e["uid"] for e in ev26}
-        u27 = {e["uid"] for e in ev27}
-        # 跨年周期事件两年文件都在；一次性事件只落 start 年。
-        self.assertIn("once-ny@rtc-kit", u26)
-        self.assertIn("daily-open@rtc-kit", u26)
-        self.assertIn("daily-open@rtc-kit", u27)
-        self.assertIn("bob@rtc-kit", u27)
-        self.assertNotIn("bob@rtc-kit", u26)
+        y26 = (out_dir / "2026.ics").read_text(encoding="utf-8")
+        y27 = (out_dir / "2027.ics").read_text(encoding="utf-8")
+        # 跨年周期事件两年文件都在（次年留交叉段）；一次性事件只落 start 年。
+        self.assertIn("UID:once-ny@rtc-kit", y26)
+        self.assertIn("UID:daily-open@rtc-kit", y26)
+        self.assertIn("X-RTC-CROSS-YEAR:2026", y27)
+        self.assertIn("UID:daily-open@rtc-kit", y27)
+        self.assertIn("UID:bob@rtc-kit", y27)
+        self.assertNotIn("UID:bob@rtc-kit", y26)
 
-        once = next(e for e in ev26 if e["uid"] == "once-ny@rtc-kit")
-        # 逗号 / 分号转义后读回原文。
-        self.assertEqual(once["summary"], "跨年, 复盘; 年终总结")
-        daily = next(e for e in ev26 if e["uid"] == "daily-open@rtc-kit")
-        # RRULE 原样写出、原样读回。
-        self.assertEqual(daily["rrule"], "FREQ=DAILY")
-        bob = next(e for e in ev27 if e["uid"] == "bob@rtc-kit")
-        self.assertEqual(bob["owner"], "other:bob")
+        # 逗号 / 分号转义与 RRULE / owner 属性原样写出。
+        self.assertIn(r"SUMMARY:跨年\, 复盘\; 年终总结", y26)
+        self.assertIn("RRULE:FREQ=DAILY", y26)
+        self.assertIn("X-RTC-OWNER:other:bob", y27)
 
     def test_export_single_file_holds_all_events(self):
         self.seed_export_fixture()
         target = self.ws / "one.ics"
         rc, _, err = self.cli("export", "--ics", str(target))
         self.assertEqual(rc, 0, err)
-        evs = ics.parse_events(target.read_text(encoding="utf-8"))
-        self.assertEqual(
-            {e["uid"] for e in evs},
-            {"once-ny@rtc-kit", "daily-open@rtc-kit", "bob@rtc-kit"},
-        )
+        text = target.read_text(encoding="utf-8")
+        for uid in ("once-ny@rtc-kit", "daily-open@rtc-kit", "bob@rtc-kit"):
+            self.assertIn(f"UID:{uid}", text)
+        self.assertEqual(text.count("BEGIN:VEVENT"), 3)
 
     def test_export_stdout_pure_calendar(self):
         self.seed_export_fixture()
@@ -565,7 +558,7 @@ class TestExport(_WorkspaceCase):
         self.assertEqual(err, "")
         self.assertTrue(out.startswith("BEGIN:VCALENDAR"))
         self.assertTrue(out.rstrip().endswith("END:VCALENDAR"))
-        self.assertTrue(ics.parse_events(out))
+        self.assertEqual(out.count("BEGIN:VEVENT"), 3)
 
     def test_export_stdout_has_no_double_cr(self):
         self.seed_export_fixture()

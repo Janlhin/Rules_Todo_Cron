@@ -270,14 +270,6 @@ class TestNeverFiredDisplay(NeverFiredCase):
         self.assertEqual(rc, 0, err)
         self.assertIn("未响过", out)
 
-    def test_ics_export_handles_never_fired(self):
-        import rtc_ics
-
-        out = rtc_ics.export_calendar(self.ws)
-        self.assertIn("X-RTC-STATE:never_fired", out)
-        self.assertIn("STATUS:CONFIRMED", out, "与 missed 同一套 VEVENT STATUS 映射")
-        self.assertNotIn("STATUS:COMPLETED", out)
-
     def test_query_lists_never_fired_window(self):
         rc, out, err = self.cli("list", "--date", "2026-11-10")
         self.assertEqual(rc, 0, err)

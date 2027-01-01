@@ -136,9 +136,6 @@ class _WorkspaceCase(unittest.TestCase):
     def cli(self, *args: str) -> tuple[int, str, str]:
         return _run([sys.executable, str(RTC), "--workspace", str(self.ws), *args])
 
-    def ics_events(self) -> list[dict]:
-        return ics.load_all_events(self.ws)
-
     def ledger_events(self) -> list[dict]:
         """事件账本（旧字典形状）：L1 #414 起真相是 rtc.db 的 ``events`` 表。"""
         return events.all_events(events.load_events(self.ws))
