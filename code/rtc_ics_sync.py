@@ -60,6 +60,15 @@ def _read_json(path: Path) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
+def _file_sig(path: Path) -> tuple[int, int, int, int] | None:
+    """轻量文件指纹（size / mtime_ns / ctime_ns / ino），用于临界区内避免重复全文件哈希。"""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino)
+
+
 def _ledger_index(state: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
     for w in (state or {}).get("windows") or []:
@@ -268,6 +277,7 @@ def _sync_routine_to_jsc(workspace: Path, routine: dict[str, Any], ref_day: date
         except (json.JSONDecodeError, jsc.JSCalendarError) as exc:
             raise ics.IcsError(f"JSCalendar 账本无效，停止同步：{exc}") from exc
         digest = core.file_digest(path)
+        sig = _file_sig(path)
         existing = store.all_events(envelope)
         by_alias: dict[str, dict[str, Any]] = {}
         routine_uids: set[str] = set()
@@ -300,7 +310,9 @@ def _sync_routine_to_jsc(workspace: Path, routine: dict[str, Any], ref_day: date
         envelope["aliases"] = {
             alias: e["uid"] for e in envelope["events"] for alias in e.get("x-rtc:aliases") or []
         }
-        if digest is None or core.file_digest(path) != digest:
+        # 临界区内只做一次全文件摘要；落盘前先用 O(1) 指纹排除未变动的常见路径，
+        # 仅当指纹变化时再复核摘要，保持与外部改写的 CAS 语义等价（#438）。
+        if sig != _file_sig(path) and (digest is None or core.file_digest(path) != digest):
             raise core.Conflict(f"{path.name} 在读取之后被改动过")
         store.save_store(workspace, envelope)
     return int(_calindex().rebuild(workspace))

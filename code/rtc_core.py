@@ -355,10 +355,18 @@ def load_json(path: Path) -> Any:
 
 
 def file_digest(path: Path) -> str | None:
-    """文件内容摘要。检测「读取之后被手改过」——比 rev 更严，适合人会编辑的文件。"""
+    """文件内容摘要（256 KiB 流式分块，峰值内存有界；#438）。
+
+    检测「读取之后被手改过」——比 rev 更严，适合人会编辑的文件。
+    """
     if not path.exists():
         return None
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    def _digest() -> str:
+        with path.open("rb") as fh:
+            return hashlib.file_digest(fh, "sha256").hexdigest()
+
+    return _wait_out_sharing(_digest)
 
 
 _LOCK_WAIT_S = 10
