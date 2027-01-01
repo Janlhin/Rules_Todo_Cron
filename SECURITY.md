@@ -21,6 +21,7 @@ Rules_Todo_Cron 是一套本地规则包与确定性 Python 脚本：Markdown �
 
 - 投递渠道与目标由宿主决定；本仓不校验宿主侧的推送链路与凭据保管。
 - 规则包是模板：填好的个人作息、路径、投递目标属于运行时数据，不应入库。
+- main 分支保护当前未启用 Include administrators（单人维护豁免）；豁免事实、替代约束与失效条件见 [D-030](DECISIONS.md)（正文见 [docs/decisions/governance.md](docs/decisions/governance.md)）。
 
 ## 安全默认
 
