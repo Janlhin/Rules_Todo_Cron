@@ -141,6 +141,16 @@ class EscapingFoldingCase(unittest.TestCase):
         with self.assertRaises(ics.IcsError):
             ics._validate_tzid("Asia/Shanghai\r\nBEGIN:VEVENT")
 
+    def test_quoted_param_split(self):
+        name, params, value = ics._split_property(
+            'ATTACH;FMTTYPE="text/plain;charset=utf-8";VALUE=URI:https://example.com/a.ics'
+        )
+        self.assertEqual(name, "ATTACH")
+        self.assertEqual(params["FMTTYPE"], "text/plain;charset=utf-8")
+        self.assertEqual(params["VALUE"], "URI")
+        self.assertEqual(value, "https://example.com/a.ics")
+
+
 class TimezoneSerializationCase(unittest.TestCase):
     def test_dtstamp_always_utc_compact(self):
         """DTSTAMP 必须是 RFC 5545 的 UTC 紧凑格式，不能带小数秒或 +08:00 偏移。"""
@@ -191,6 +201,118 @@ class TimezoneSerializationCase(unittest.TestCase):
         self.assertIn("DTSTART:20260920T020000", mor)
         self.assertNotIn("DTSTART:20260101T000000", mor, "摩洛哥被误判成固定 +01:00 时区")
         self.assertGreaterEqual(mor.count("BEGIN:STANDARD") + mor.count("BEGIN:DAYLIGHT"), 3)
+
+    def test_vtimezone_in_render_calendar_and_tzid_properties(self):
+        ev = make_event(tzid="Asia/Shanghai")
+        text = ics.render_calendar([ev], year=2026)
+        self.assertIn("BEGIN:VTIMEZONE", text)
+        self.assertIn("TZID:Asia/Shanghai", text)
+        self.assertIn("DTSTART;TZID=Asia/Shanghai:20261118T070000", text)
+        self.assertIn("DTEND;TZID=Asia/Shanghai:20261118T072500", text)
+        self.assertIn("X-RTC-TZID:Asia/Shanghai", text)
+
+    def test_utc_and_fixed_offset_dt_paths(self):
+        ev = make_event(
+            start="2026-11-18T07:00:00+00:00",
+            end="2026-11-18T07:15:00+00:00",
+            tzid="UTC",
+        )
+        lines = ics.event_to_vevent(ev)
+        self.assertEqual(_prop_line(lines, "DTSTART"), "DTSTART:20261118T070000Z")
+        self.assertEqual(_prop_line(lines, "DTEND"), "DTEND:20261118T071500Z")
+
+        ev = make_event(
+            start="2026-11-18T15:00:00",
+            end="2026-11-18T15:30:00",
+            tzOffset="+08:00",
+        )
+        lines = ics.event_to_vevent(ev)
+        self.assertEqual(_prop_line(lines, "DTSTART"), "DTSTART:20261118T070000Z")
+        self.assertEqual(_prop_line(lines, "DTEND"), "DTEND:20261118T073000Z")
+
+
+class VtodoExportCase(unittest.TestCase):
+    def test_task_to_vtodo_statuses_due_category_and_rrule(self):
+        rows = [
+            {
+                "id": "td-1",
+                "title": "开会, 讨论; 项目",
+                "status": "open",
+                "due_date": "2026-12-20",
+                "category": "工作;甲",
+                "updated_ts": "2026-12-01T01:02:03+08:00",
+            },
+            {
+                "id": "td-2",
+                "title": "完成",
+                "status": "done",
+                "done_ts": "2026-12-01T02:03:04+08:00",
+                "updated_ts": "2026-12-01T02:03:04+08:00",
+            },
+            {"id": "td-3", "title": "跳过", "status": "skipped", "updated_ts": "2026-12-01T01:02:03+08:00"},
+            {
+                "id": "td-daily-standup",
+                "title": "站会",
+                "status": "open",
+                "updated_ts": "2026-12-01T01:02:03+08:00",
+            },
+        ]
+        text = ics.render_tasks_calendar(rows)
+        lines = _unfold(text)
+        self.assertTrue(text.startswith("BEGIN:VCALENDAR\r\n"))
+        self.assertIn("METHOD:PUBLISH", lines)
+        self.assertIn("UID:td-1@rtc-kit", lines)
+        self.assertIn(r"SUMMARY:开会\, 讨论\; 项目", lines)
+        self.assertIn("DUE;VALUE=DATE:20261220", lines)
+        self.assertIn(r"CATEGORIES:工作\;甲", lines)
+        self.assertIn("STATUS:COMPLETED", lines)
+        self.assertIn("COMPLETED:20261130T180304Z", lines)
+        self.assertIn("STATUS:CANCELLED", lines)
+        self.assertIn("STATUS:NEEDS-ACTION", lines)
+        self.assertIn("RRULE:FREQ=DAILY", lines)
+        self.assertTrue(text.rstrip("\r\n").endswith("END:VCALENDAR"))
+
+    def test_vtodo_folds_long_title_and_rejects_bad_due(self):
+        row = {"id": "td-long", "title": "待办" * 40, "status": "open", "updated_ts": "2026-12-01T01:02:03Z"}
+        text = ics.render_tasks_calendar([row])
+        lines = text.split("\r\n")
+        self.assertTrue(any(ln.startswith(" ") for ln in lines))
+        for ln in lines:
+            self.assertLessEqual(len(ln.encode("utf-8")), 75)
+        self.assertIn("SUMMARY:" + "待办" * 40, _unfold(text))
+
+        with self.assertRaises(ics.IcsError):
+            ics.task_to_vtodo({"id": "td-bad", "title": "坏日期", "status": "open", "due_date": "2026/12/20"})
+
+
+class RenderCalendarCase(unittest.TestCase):
+    def test_cross_year_recurring_and_special_chars(self):
+        events = [
+            make_event(
+                uid="cross@rtc-kit",
+                start="2026-12-31T23:00:00+08:00",
+                end="2027-01-01T00:30:00+08:00",
+                summary="跨年, 复盘; 总结\\完成\n下一行",
+            ),
+            make_event(
+                uid="daily@rtc-kit",
+                kind="recurring",
+                rrule="FREQ=DAILY;INTERVAL=2;COUNT=5",
+                start="2026-12-30T09:00:00+08:00",
+                end="2026-12-30T09:30:00+08:00",
+                status="done",
+            ),
+        ]
+        text = ics.render_calendar(events, year=2026)
+        lines = _unfold(text)
+        self.assertIn("UID:cross@rtc-kit", lines)
+        self.assertIn(r"SUMMARY:跨年\, 复盘\; 总结\\完成\n下一行", lines)
+        self.assertIn("DTSTART:20261231T150000Z", lines)
+        self.assertIn("DTEND:20261231T163000Z", lines)
+        self.assertIn("RRULE:FREQ=DAILY;INTERVAL=2;COUNT=5", lines)
+        self.assertIn("X-RTC-KIND:recurring", lines)
+        self.assertEqual(sum(1 for ln in lines if ln.startswith("STATUS:")), 1, "周期事件不写 VEVENT STATUS")
+
 
 if __name__ == "__main__":
     unittest.main()
