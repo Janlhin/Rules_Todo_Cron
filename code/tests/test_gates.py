@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""门禁回归测试：覆盖率口径、70% 边界、Git 读失败不当放行。
+"""门禁回归测试：覆盖率口径、70% 边界、Git 读失败不当放行、文档标题锚点校验。
 
-这三条都是外部复现包实测出来的判定错误。脚本本身是 PowerShell，
+前三条都是外部复现包实测出来的判定错误。脚本本身是 PowerShell，
 所以用例通过子进程跑真实门禁，而不是复制一份逻辑来互相印证。
 """
 
@@ -18,6 +18,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 GATE = REPO / "scripts" / "check-coverage.ps1"
 MARKERS = REPO / "scripts" / "check-conflict-markers.ps1"
+DOC_LINKS = REPO / "scripts" / "check-doc-links.ps1"
 PWSH = shutil.which("pwsh") or shutil.which("powershell")
 
 
@@ -141,6 +142,67 @@ class TestConflictMarkerGate(unittest.TestCase):
             )
             result = run_pwsh(["-File", str(root / "scripts" / "check-conflict-markers.ps1")], env=env)
             self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+
+
+@unittest.skipUnless(PWSH and shutil.which("git"), "本机没有 PowerShell 或 Git")
+class TestDocAnchorGate(unittest.TestCase):
+    def _gate(self, docs: dict[str, str]) -> subprocess.CompletedProcess:
+        with tempfile.TemporaryDirectory(prefix="gate-anchor-") as temp:
+            root = Path(temp)
+            (root / "scripts").mkdir()
+            shutil.copy2(DOC_LINKS, root / "scripts" / "check-doc-links.ps1")
+            for name, content in docs.items():
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content, encoding="utf-8")
+            for args in (
+                ["git", "-c", "core.symlinks=false", "init", str(root)],
+                ["git", "-C", str(root), "add", *docs],
+            ):
+                self.assertEqual(subprocess.run(args, capture_output=True).returncode, 0)
+            env = dict(
+                os.environ,
+                GIT_CONFIG_COUNT="1",
+                GIT_CONFIG_KEY_0="safe.directory",
+                GIT_CONFIG_VALUE_0=str(root),
+            )
+            return run_pwsh(["-File", str(root / "scripts" / "check-doc-links.ps1")], env=env)
+
+    def test_valid_anchors_pass_with_github_slug_rules(self):
+        result = self._gate(
+            {
+                "README.md": (
+                    "# 总览\n\n"
+                    "## 5. 校验入口\n\n"
+                    "[页内](#5-校验入口) [跨文件](docs/guide.md#规范-说明) "
+                    "[重复二](#重复标题-1)\n\n"
+                    "## 重复标题\n\n## 重复标题\n\n"
+                    "```md\n## 围栏里的标题\n```\n"
+                ),
+                "docs/guide.md": "# 规范 说明\n\n[返回](../README.md#总览)\n",
+            }
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_broken_file_anchor_is_rejected(self):
+        result = self._gate(
+            {
+                "README.md": "# 总览\n\n[目标](docs/guide.md#写错的锚点)\n",
+                "docs/guide.md": "# 规范说明\n",
+            }
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("README.md → docs/guide.md#写错的锚点", result.stderr)
+
+    def test_broken_in_page_anchor_is_rejected(self):
+        result = self._gate({"README.md": "# 总览\n\n[页内](#不存在的锚点)\n"})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("README.md → #不存在的锚点", result.stderr)
+
+    def test_fenced_heading_is_not_an_anchor(self):
+        result = self._gate({"README.md": "# 总览\n\n[围栏](#围栏内的标题)\n\n```md\n## 围栏内的标题\n```\n"})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("README.md → #围栏内的标题", result.stderr)
 
 
 if __name__ == "__main__":
