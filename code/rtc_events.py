@@ -488,24 +488,28 @@ def save_events(workspace: Path, envelope: dict[str, Any]) -> None:
 
     if store.is_migrated(workspace):
         jsc_env = store.load_store(workspace, strict=True)
-        baseline = {str(ev["uid"]): store.jsc_to_legacy(ev) for ev in store.all_events(jsc_env)}
+        # 一次建 uid 索引，替代逐条 get_event / upsert_event 的线性扫描（#432）。
+        by_uid = store.uid_index(jsc_env)
         for old in all_events(envelope):
             uid = str(old["uid"])
-            orig = store.get_event(jsc_env, uid)
-            base = baseline.get(uid)
-            if orig is not None and base is not None:
-                if old == base:
+            orig = by_uid.get(uid)
+            if orig is not None:
+                # 未变更事件直接跳过，baseline 只在实际变更 uid 上计算（#432）。
+                if store.legacy_dict_key(old) == store.legacy_projection_key(orig):
                     continue
+                base = store.jsc_to_legacy(orig)
                 try:
-                    store.upsert_event(jsc_env, _patch_jsc_event(orig, base, old))
+                    patched = _patch_jsc_event(orig, base, old)
                 except Exception as e:
                     raise ValueError(f"事件 {uid!r} 写回 JSCalendar 失败：{e}") from e
+                store.upsert_indexed(by_uid, jsc_env, patched)
             else:
                 time_zone = str(old.get("tzid") or _routine_timezone(workspace))
                 try:
-                    store.upsert_event(jsc_env, store.legacy_to_jsc(old, time_zone=time_zone))
+                    created = store.legacy_to_jsc(old, time_zone=time_zone)
                 except Exception as e:
                     raise ValueError(f"事件 {uid!r} 转 JSCalendar 失败：{e}") from e
+                store.upsert_indexed(by_uid, jsc_env, created)
         store.save_store(workspace, jsc_env)
         return
 

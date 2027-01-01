@@ -18,7 +18,9 @@ tick 热路径上。
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from datetime import UTC, datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, cast
 
@@ -44,9 +46,13 @@ __all__ = [
     "get_event",
     "find_uid",
     "upsert_event",
+    "uid_index",
+    "upsert_indexed",
     "is_migrated",
     "legacy_to_jsc",
     "jsc_to_legacy",
+    "legacy_projection_key",
+    "legacy_dict_key",
 ]
 
 #: 旧账本状态枚举 → JSC status 枚举（RFC 8984：confirmed / cancelled / tentative）。
@@ -168,6 +174,32 @@ def upsert_event(envelope: dict[str, Any], event: dict[str, Any]) -> None:
             break
     else:
         events.append(event)
+    aliases = envelope.setdefault("aliases", {})
+    for alias in _event_aliases(event):
+        aliases[alias] = uid
+
+
+def uid_index(envelope: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """按 uid 为账本建一次索引；供批量写路径 O(1) 定位事件。"""
+    return {str(ev["uid"]): ev for ev in all_events(envelope) if isinstance(ev, dict) and "uid" in ev}
+
+
+def upsert_indexed(index: dict[str, dict[str, Any]], envelope: dict[str, Any], event: dict[str, Any]) -> None:
+    """按 uid 索引 O(1) 落一条 JSC 对象，并刷新旧身份 → uid 正向别名索引。
+
+    已存在的 uid 原地更新对象（保持 ``events`` 列表位置与 ``index`` 引用有效）；
+    不存在则追加进 ``events`` 并登记索引。校验与别名口径同 ``upsert_event``。
+    """
+    jsc.validate_event(event)
+    uid = str(event["uid"])
+    existing = index.get(uid)
+    if existing is not None:
+        if existing is not event:
+            existing.clear()
+            existing.update(event)
+    else:
+        envelope.setdefault("events", []).append(event)
+        index[uid] = event
     aliases = envelope.setdefault("aliases", {})
     for alias in _event_aliases(event):
         aliases[alias] = uid
@@ -369,8 +401,94 @@ def _native_rrule(event: dict[str, Any]) -> str | None:
     return text if {"interval": 1, **restored} == {"interval": 1, **rule} else None
 
 
+#: JSC 对象内容指纹 → 不可变旧字典投影键的有界缓存。读路径投影过的对象，写路径
+#: 重新加载后仍可按内容命中，O(1) 判定「未变更」并跳过，无需重建全库 baseline。
+_PROJECTION_KEY_CACHE_MAX = 2048
+_PROJECTION_KEY_CACHE: OrderedDict[Any, str] = OrderedDict()
+
+
+def _freeze(value: Any) -> Any:
+    """把嵌套 dict/list 归一成不可变元组，用作内容指纹（杜绝可变引用串味）。"""
+    if isinstance(value, dict):
+        return tuple(sorted((k, _freeze(v)) for k, v in value.items()))
+    if isinstance(value, list):
+        return tuple(_freeze(v) for v in value)
+    return value
+
+
+def _legacy_key_text(legacy: dict[str, Any]) -> str:
+    """旧字典投影的不可变可比较键；字段覆盖 ``_legacy_projection`` 与 ``_patch_jsc_event``。"""
+    import json
+
+    return json.dumps(
+        (
+            legacy.get("uid"),
+            legacy.get("kind"),
+            legacy.get("start"),
+            legacy.get("end"),
+            legacy.get("rrule"),
+            legacy.get("owner"),
+            legacy.get("deadline"),
+            legacy.get("status"),
+            legacy.get("reminderPolicy"),
+            legacy.get("aliases"),
+            legacy.get("summary"),
+            legacy.get("expectFires"),
+            legacy.get("categories"),
+            legacy.get("tzid"),
+            legacy.get("dtstamp"),
+            legacy.get("unknown"),
+            legacy.get("rev"),
+            legacy.get("crossYear"),
+            legacy.get("createdAt"),
+            legacy.get("updatedAt"),
+            legacy.get("title"),
+            legacy.get("description"),
+            legacy.get("source"),
+        ),
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+
+
+def _cache_projection_key(fingerprint: Any, legacy: dict[str, Any]) -> None:
+    _PROJECTION_KEY_CACHE[fingerprint] = _legacy_key_text(legacy)
+    _PROJECTION_KEY_CACHE.move_to_end(fingerprint)
+    if len(_PROJECTION_KEY_CACHE) > _PROJECTION_KEY_CACHE_MAX:
+        _PROJECTION_KEY_CACHE.popitem(last=False)
+
+
+def legacy_projection_key(event: dict[str, Any]) -> str:
+    """JSC 对象的旧字典投影键；命中缓存时不调用 ``jsc_to_legacy``。
+
+    缓存未命中时才走唯一投影实现 ``_legacy_projection``，语义与 ``jsc_to_legacy`` 同源。
+    """
+    fingerprint = _freeze(event)
+    hit = _PROJECTION_KEY_CACHE.get(fingerprint)
+    if hit is not None:
+        _PROJECTION_KEY_CACHE.move_to_end(fingerprint)
+        return hit
+    legacy = _legacy_projection(event)
+    _cache_projection_key(fingerprint, legacy)
+    return _PROJECTION_KEY_CACHE[fingerprint]
+
+
+def legacy_dict_key(legacy: dict[str, Any]) -> str:
+    """旧字典的同序可比较键；缺失字段与 ``None`` 归一，口径同 ``legacy_projection_key``。"""
+    return _legacy_key_text(legacy)
+
+
 def jsc_to_legacy(event: dict[str, Any]) -> dict[str, Any]:
     """把 JSC 对象还原成旧 Event 字典形状（兼容既有读取 / 导出路径）。"""
+    legacy = _legacy_projection(event)
+    # 只缓存不可变投影键，绝不共享可变字典给调用方；写路径据此跳过未变更对象。
+    _cache_projection_key(_freeze(event), legacy)
+    return legacy
+
+
+def _legacy_projection(event: dict[str, Any]) -> dict[str, Any]:
+    """``jsc_to_legacy`` 的实现体：旧字典投影的唯一真相。"""
     time_zone = str(event.get("timeZone") or "Etc/UTC")
     wall = event["start"]
     start_iso = _aware_wall_to_iso(wall, time_zone)
@@ -430,6 +548,7 @@ def _unit(part: str, unit: str) -> int:
     return int(match.group(1)) if match else 0
 
 
+@lru_cache(maxsize=512)
 def _duration_to_timedelta(duration: str) -> timedelta:
     """名义时长口径：年按 365 天、月按 30 天，与 ICS 桥接 ``_parse_duration`` 一致。"""
     if not jsc._valid_duration(duration):
