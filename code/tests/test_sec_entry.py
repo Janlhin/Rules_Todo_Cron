@@ -29,7 +29,8 @@ import rtc_due_wake as due_wake  # noqa: E402
 import rtc_events as events  # noqa: E402
 import rtc_gateway as gw  # noqa: E402
 import rtc_ics as ics  # noqa: E402
-import rtc_jscalendar_ics as jsc_ics  # noqa: E402
+import rtc_jscalendar as jsc  # noqa: E402
+import rtc_jscalendar_store as store  # noqa: E402
 import rtc_remote_sync as rs  # noqa: E402
 import rtc_report as report  # noqa: E402
 
@@ -221,8 +222,8 @@ class H3IcsInjectionCase(WsCase):
         self.assertNotIn("BEGIN:VEVENT\r\n", "\n".join(ics.event_to_vevent(bad_unknown)))
 
     def test_jscalendar_byday_rejects_crlf(self) -> None:
-        with self.assertRaises(jsc_ics.IcsConversionError):
-            jsc_ics._rule_to_rrule({"frequency": "weekly", "byDay": ["MO\r\nBEGIN:VEVENT"]})
+        with self.assertRaises(jsc.JSCalendarError):
+            store._rule_to_rrule({"frequency": "weekly", "byDay": ["MO\r\nBEGIN:VEVENT"]})
 
 
 class M2GatewayChannelCase(WsCase):
