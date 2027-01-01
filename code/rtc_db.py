@@ -58,6 +58,7 @@ AUDIT_REL = Path("state") / "audit.jsonl"
 AUDIT_ARCHIVE_REL = Path("state") / "archive"
 TIME_READ_REL = Path("state") / "time-read.jsonl"
 JSC_REL = Path("state") / "jscalendar.json"
+JSC_MANIFEST_REL = Path("state") / "legacy" / "MANIFEST.json"
 SCHEDULE_REL = Path("state") / "schedule"
 TASKS_REL = Path("state") / "tasks.db"
 HISTORY_REL = Path("state") / "history.db"
@@ -491,10 +492,13 @@ def prepare_write(workspace: Path) -> sqlite3.Connection:
         raise sqlite3.Error("rtc.db 打不开")
     try:
         con.execute("BEGIN IMMEDIATE")
-        if not _is_initialized(con):
+        fresh = not _is_initialized(con)
+        if fresh:
             _import_all_legacy(workspace, con)
             _mark_initialized(con)
         con.execute("COMMIT")
+        if fresh:
+            bump_jsc_catalog_generation()
     except BaseException:
         with _suppress_rollback(con):
             con.execute("ROLLBACK")
@@ -1715,6 +1719,37 @@ def jsc_store_exists(workspace: Path) -> bool:
             con.close()
 
 
+#: 本进程写路径代数：每次 JSC 账本提交自增，令进程内目录缓存的失效键变化。
+_jsc_catalog_generation = 0
+
+
+def bump_jsc_catalog_generation() -> None:
+    """写路径提交 JSC 账本后自增，保证同进程缓存立即失效。"""
+    global _jsc_catalog_generation
+    _jsc_catalog_generation += 1
+
+
+def jsc_catalog_sig(workspace: Path) -> tuple[object, ...] | None:
+    """目录缓存失效键；返回 ``None`` 表示未迁移。
+
+    只读文件签名，不打开 SQLite 连接，以免热路径每次 tick 重复付建连成本：
+    - 本进程写路径提交：``_jsc_catalog_generation`` 自增；
+    - 外部进程改动 ``rtc.db``：DB 主文件 + ``-wal`` 的大小与 mtime_ns 变化；
+    - 外部改动 ``jscalendar.json`` 镜像：镜像的大小与 mtime_ns 变化
+      （与 ``_mirror_changed`` 使用的 ``_path_sig`` 同一口径）。
+
+    签名先于读账本计算，避免读后写把旧目录缓存在新键下。
+    """
+    if not (workspace / JSC_MANIFEST_REL).is_file():
+        return None
+    mirror_sig = _path_sig(workspace / JSC_REL) if (workspace / JSC_REL).is_file() else ""
+    db_sig = _path_sig(db_path(workspace)) if db_exists(workspace) else ""
+    # 镜像缺失时才有必要核对 DB 是否真的已初始化（与 is_migrated 同口径）。
+    if not mirror_sig and (not db_sig or not jsc_store_exists(workspace)):
+        return None
+    return (mirror_sig, db_sig, _jsc_catalog_generation)
+
+
 def read_jsc_store(workspace: Path) -> dict[str, Any] | None:
     """读 JSC 信封。DB 不存在 / 无数据且无旧文件时返回 None（由调用方兜空信封）。"""
     path = workspace / JSC_REL
@@ -1768,6 +1803,7 @@ def write_jsc_store(workspace: Path, envelope: dict[str, Any]) -> None:
             os.replace(tmp, path)
             _mark_mirror(con, JSC_REL, path)
             con.execute("COMMIT")
+            bump_jsc_catalog_generation()
         except BaseException:
             if tmp.exists():
                 tmp.unlink()

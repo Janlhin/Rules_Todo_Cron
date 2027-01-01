@@ -322,11 +322,13 @@ def load_events(workspace: Path, *, strict: bool = False) -> dict[str, Any]:
     ``strict=True`` 供写路径使用：文件存在但读不懂 / 形状不对时抛 ``ValueError``，
     防止把损坏账本当空信封落盘覆盖。
     """
+    import rtc_db as state_db
     import rtc_jscalendar_store as store
 
-    if store.is_migrated(workspace):
+    sig = state_db.jsc_catalog_sig(workspace)
+    if sig is not None:
         env = empty_envelope()
-        env["events"] = store.load_catalog(workspace, strict=strict)
+        env["events"] = store.load_catalog_with_sig(workspace, sig, strict=strict)
         for ev in env["events"]:
             for alias in ev.get("aliases") or []:
                 env["aliases"][str(alias)] = str(ev["uid"])
