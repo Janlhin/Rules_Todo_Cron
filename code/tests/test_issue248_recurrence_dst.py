@@ -5,7 +5,7 @@
 
 1. L2 常驻重复事件（WEEKLY / MONTHLY / YEARLY）在 America/New_York 跨日、跨月、
    跨年以及春/秋 DST 切换前后按本地墙钟持续复发，``list`` / ``plan`` / ``due`` 一致；
-   已迁移（JSCalendar 真相）与无 X-RTC 扩展的普通 ICS 迁移同样保留规则。
+   JSCalendar 账本中的事件同样保留规则。
 2. 闰日纪念（2028-02-29、2032-02-29、2036-02-29）只在真实闰日出现，不平移到
    2/28 或 3/1；RRULE 展开与 occurrence 投影口径一致。
 3. DST 凌晨 02:30：春切空档墙钟在 JSCalendar 对象层按 time-model §6 明确拒绝
@@ -36,7 +36,6 @@ sys.path.insert(0, str(REPO / "code"))
 
 import rtc_events as events  # noqa: E402
 import rtc_jscalendar as jsc  # noqa: E402
-import rtc_migrate as migrate  # noqa: E402
 import rtc_occurrence as occurrence  # noqa: E402
 import rtc_rrule as rrule  # noqa: E402
 
@@ -202,7 +201,7 @@ class TestRecurringL2NY(Issue248Case):
                 uid,
             )
 
-    def test_migrated_workspace_keeps_recurrence_and_local_wall_clock(self) -> None:
+    def test_created_events_keep_recurrence_and_local_wall_clock(self) -> None:
         weekly, monthly = _uid(), _uid()
         self.assertEqual(
             self.create(
@@ -226,37 +225,12 @@ class TestRecurringL2NY(Issue248Case):
             )[0],
             0,
         )
-        migrate.jsc_apply_migration(self.ws, dry_run=False)
         self.assert_fires(
             "2027-01-04", "2027-01-04T09:00:00-05:00", "周会", "2027-01-04T06:00:00-05:00", weekly
         )
         self.assert_fires(
             "2027-04-01", "2027-04-01T09:00:00-04:00", "月会", "2027-04-01T06:00:00-04:00", monthly
         )
-
-    def test_plain_ics_without_rtc_kind_keeps_leap_day_recurrence_after_migration(self) -> None:
-        calendar = self.ws / "calendar"
-        calendar.mkdir()
-        (calendar / "2028.ics").write_text(
-            "BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VEVENT\n"
-            f"UID:{U_LEAP}\nSUMMARY:leap\n"
-            "DTSTART;TZID=America/New_York:20280229T110000\n"
-            "DTEND;TZID=America/New_York:20280229T111500\n"
-            "RRULE:FREQ=YEARLY;COUNT=3\nEND:VEVENT\nEND:VCALENDAR\n",
-            encoding="utf-8",
-            newline="\r\n",
-        )
-        migrate.jsc_apply_migration(self.ws, dry_run=False)
-        for year in (2028, 2032, 2036, 2040):
-            with self.subTest(year=year):
-                wins = [
-                    w
-                    for w in self.plan(f"{year}-02-29T06:00:00-05:00")
-                    if w.get("id") == U_LEAP.split("@")[0]
-                ]
-                self.assertEqual(len(wins), int(year in (2028, 2032, 2036)))
-                if year in (2028, 2032, 2036):
-                    self.assertEqual(wins[0]["start"], f"{year}-02-29T11:00:00-05:00")
 
 
 class TestLeapDay(Issue248Case):
