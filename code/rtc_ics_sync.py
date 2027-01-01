@@ -31,6 +31,7 @@ from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
 from types import ModuleType
 from typing import Any
+from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import rtc_clock  # noqa: E402
@@ -216,14 +217,21 @@ def sync_envelope_to_ics(workspace: Path, envelope: dict[str, Any]) -> int:
 
 
 def _routine_events(
-    workspace: Path, routine: dict[str, Any], ref_day: date, by_alias: dict[str, dict[str, Any]]
+    workspace: Path,
+    routine: dict[str, Any],
+    ref_day: date,
+    by_alias: dict[str, dict[str, Any]],
+    *,
+    zone: ZoneInfo | None = None,
 ) -> Iterator[tuple[dict[str, Any], dict[str, Any] | None]]:
     """两种存储共用窗口投影，沿用已匹配的 uid。"""
     state = _read_json(workspace / STATE_REL)
     ledger = _ledger_index(state)
     tz_offset = str(routine.get("tzOffset") or events.DEFAULT_OFFSET)
     tzid_raw = str(routine.get("timezone") or "").strip() or None
-    effective_tzid = tzid_raw if events._load_zone(tzid_raw) is not None else None
+    if zone is None and tzid_raw is not None:
+        zone = events._load_zone(tzid_raw)
+    effective_tzid = tzid_raw if zone is not None else None
     ledger_date = str(state.get("planDate")) if state and state.get("planDate") else None
 
     for w in routine.get("alarmWindows") or []:
@@ -239,6 +247,7 @@ def _routine_events(
             tzid=effective_tzid,
             ledger_date=ledger_date,
             existing_uid=(prior or {}).get("uid"),
+            zone=zone,
         )
         ev["summary"] = str(w.get("label") or ev["uid"])
         ev["tzid"] = effective_tzid
@@ -249,25 +258,54 @@ def _routine_events(
         yield ev, prior
 
 
-def _sync_routine_to_jsc(workspace: Path, routine: dict[str, Any], ref_day: date) -> int:
-    """只替换窗口投影。其他事件不经旧格式转换，保留原生字段和扩展。"""
+def _reuse_projection_timestamps(ev: dict[str, Any], prior: dict[str, Any] | None) -> None:
+    """沿用既有窗口记录的创建/更新/dtstamp，使无变化投影与账本逐字段一致。"""
+    if prior is None:
+        return
+    for key in ("createdAt", "updatedAt", "dtstamp"):
+        value = prior.get(f"x-rtc:{key}")
+        if value is not None:
+            ev[key] = value
+
+
+def _sync_routine_to_jsc(
+    workspace: Path,
+    routine: dict[str, Any],
+    ref_day: date,
+    *,
+    zone_name: str | None = None,
+    zone: ZoneInfo | None = None,
+) -> int:
+    """只替换窗口投影。其他事件不经旧格式转换，保留原生字段和扩展。
+
+    投影与既有窗口事件逐字段一致时整次同步 no-op：不重写账本、不重建索引。
+    有变更时仅替换变更窗口的 uid / 别名，并增量刷新日历索引。
+    """
     # 函数内懒加载 core，避免 core → ics_sync → core 的模块级环。
     import rtc_core as core  # noqa: PLC0415
+
+    if zone_name is None:
+        zone_name = str(routine.get("timezone") or "").strip() or "Asia/Shanghai"
+    if zone is None:
+        zone = events._load_zone(zone_name)
 
     path = store.store_path(workspace)
     # 与事件写路径共用同一把排他锁：读账本、构建投影、复核摘要、落盘全程在锁内，
     # 不让并发 create 在读取之后、写回之前把事件落进账本却被整份覆盖。
     with core._exclusive_file_lock(path):
         # 读路径允许跳过坏记录，写回时不能用过滤后的结果覆盖原件。
+        # 无变化路径不落盘，先做轻量形状校验；真正写回前再逐条过契约校验。
         try:
             envelope = _read_json(path)
             if not envelope or not isinstance(envelope.get("events"), list):
                 raise ics.IcsError("JSCalendar 账本格式错误，停止同步")
             for event in envelope["events"]:
-                jsc.validate_event(event)
+                if not isinstance(event, dict) or "uid" not in event or "start" not in event:
+                    raise ics.IcsError("JSCalendar 账本含缺 uid/start 的事件")
         except (json.JSONDecodeError, jsc.JSCalendarError) as exc:
             raise ics.IcsError(f"JSCalendar 账本无效，停止同步：{exc}") from exc
-        digest = core.file_digest(path)
+        sig = path.stat()
+        stat_sig = (sig.st_size, sig.st_mtime_ns, sig.st_ctime_ns)
         existing = store.all_events(envelope)
         by_alias: dict[str, dict[str, Any]] = {}
         routine_uids: set[str] = set()
@@ -281,33 +319,76 @@ def _sync_routine_to_jsc(workspace: Path, routine: dict[str, Any], ref_day: date
                 by_alias.setdefault(aliases[0], event)
 
         projected = store.empty_envelope()
-        zone = events._routine_timezone(workspace)
-        for ev, prior in _routine_events(workspace, routine, ref_day, by_alias):
+        live_uids: set[str] = set()
+        changed_objs: list[dict[str, Any]] = []
+        replaced: dict[str, dict[str, Any]] = {}
+        for ev, prior in _routine_events(workspace, routine, ref_day, by_alias, zone=zone):
             try:
-                obj = store.legacy_to_jsc(ev, time_zone=zone)
+                _reuse_projection_timestamps(ev, prior)
+                obj = store.legacy_to_jsc(ev, time_zone=zone_name)
                 store.upsert_event(projected, obj)
             except jsc.JSCalendarError as exc:
                 # 秋季重复时刻等不能无歧义投影，保留原记录，不影响其他窗口。
                 routine_uids.discard(ev["uid"])
                 print(f"routine: {ev['uid']} 无法投影到 JSCalendar：{exc}", file=sys.stderr)
                 continue
+            live_uids.add(obj["uid"])
             if prior is not None:
                 routine_uids.add(prior["uid"])
+                if obj == prior:
+                    continue
+                replaced[prior["uid"]] = prior
+            changed_objs.append(obj)
 
+        removed_uids = routine_uids - live_uids
+        # 仍做一致性复核：文件大小或时间戳变动（含 os.replace）即判并发写入，
+        # 复用读取时的内容摘要，避免无变化路径再读一遍整份账本。
+        try:
+            after = path.stat()
+        except OSError as exc:
+            raise core.Conflict(f"{path.name} 在读取之后被改动过") from exc
+        if (after.st_size, after.st_mtime_ns, after.st_ctime_ns) != stat_sig:
+            raise core.Conflict(f"{path.name} 在读取之后被改动过")
+        if not changed_objs and not removed_uids:
+            return len(existing)
+
+        try:
+            for event in envelope["events"]:
+                jsc.validate_event(event)
+        except jsc.JSCalendarError as exc:
+            raise ics.IcsError(f"JSCalendar 账本无效，停止同步：{exc}") from exc
         envelope["events"] = [e for e in existing if e["uid"] not in routine_uids] + store.all_events(
             projected
         )
-        envelope["aliases"] = {
-            alias: e["uid"] for e in envelope["events"] for alias in e.get("x-rtc:aliases") or []
-        }
-        if digest is None or core.file_digest(path) != digest:
-            raise core.Conflict(f"{path.name} 在读取之后被改动过")
+        # 只调整受影响 uid 的别名，不重建整份 aliases 全表。
+        aliases = envelope.get("aliases")
+        if isinstance(aliases, dict):
+            for uid in removed_uids | set(replaced):
+                for alias in [a for a, target in aliases.items() if target == uid]:
+                    del aliases[alias]
+            for event in changed_objs:
+                for alias in store._event_aliases(event):
+                    aliases[alias] = str(event["uid"])
+        else:
+            envelope["aliases"] = {
+                alias: e["uid"] for e in envelope["events"] for alias in e.get("x-rtc:aliases") or []
+            }
         store.save_store(workspace, envelope)
-    return int(_calindex().rebuild(workspace))
+    return int(
+        _calindex().update(
+            workspace,
+            [store.jsc_to_legacy(e) for e in changed_objs],
+            sorted(removed_uids),
+        )
+    )
 
 
 def _project_routine(
-    workspace: Path, routine: dict[str, Any], ref_day: date
+    workspace: Path,
+    routine: dict[str, Any],
+    ref_day: date,
+    *,
+    zone: ZoneInfo | None = None,
 ) -> tuple[list[dict[str, Any]], ics.CalendarSnapshot]:
     """把当前 routine 窗口投影合并进现有 ``.ics``；返回 (待写事件列表, 读取时快照)。"""
     existing, snapshot = ics.load_all_events_with_snapshot(workspace)
@@ -318,7 +399,7 @@ def _project_routine(
 
     merged: list[dict[str, Any]] = []
     projected_uids: set[str] = set()
-    for ev, prior in _routine_events(workspace, routine, ref_day, by_alias):
+    for ev, prior in _routine_events(workspace, routine, ref_day, by_alias, zone=zone):
         if prior is not None:
             ev = _shadow_to_ics(ev, prior)
             ev["uid"] = prior["uid"]
@@ -388,10 +469,13 @@ def sync_routine_windows_to_ics(workspace: Path, *, as_of: date | None = None) -
     routine = _read_json(workspace / ROUTINE_REL)
     if not routine:
         return 0
-    ref_day = as_of or rtc_clock.now(events.resolve_tz(routine)).date()
+    # 一次窗口同步只解析一次 routines.json 与一次 ZoneInfo，后续投影全程复用。
+    zone_name = str(routine.get("timezone") or "").strip() or "Asia/Shanghai"
+    zone = events._load_zone(zone_name)
+    ref_day = as_of or rtc_clock.now(events.resolve_tz(routine, zone=zone)).date()
     if migrated:
-        return _sync_routine_to_jsc(workspace, routine, ref_day)
-    merged, snapshot = _project_routine(workspace, routine, ref_day)
+        return _sync_routine_to_jsc(workspace, routine, ref_day, zone_name=zone_name, zone=zone)
+    merged, snapshot = _project_routine(workspace, routine, ref_day, zone=zone)
     written = ics.write_events(workspace, merged, expected_snapshot=snapshot)
     _remove_stale_year_files(workspace, written)
     _calindex().rebuild(workspace)

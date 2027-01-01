@@ -177,7 +177,8 @@ def is_migrated(workspace: Path) -> bool:
     """已迁移：归档 manifest 在位，且统一库（或旧 JSON 镜像）里有 JSC 账本。"""
     if not manifest_path(workspace).exists():
         return False
-    return state_db.jsc_store_exists(workspace) or store_path(workspace).exists()
+    # 先查兼容 JSON 镜像（常见形态）：命中即可免去一次 sqlite 连接与建表检查。
+    return store_path(workspace).exists() or state_db.jsc_store_exists(workspace)
 
 
 def load_catalog(workspace: Path, *, strict: bool = False) -> list[dict[str, Any]]:
