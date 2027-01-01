@@ -10,7 +10,7 @@ A failed scheduler cannot reliably report itself through the same broken path.
 ### Record what is known
 
 Keep the existing append-only, one-sentence scene -> consequence -> next-action entry in errors.md.
-Separate observed facts from hypotheses.
+Separate measured facts from inference: a measured claim carries the verbatim command, its exit code and an output summary — missing any of the three, it is not measured; an inference must be explicitly labelled as inference and never written as fact or passed off as a measurement.
 Record only evidence actually obtained; mark proposed verification as not run.
 Unexpected disagreement between system files still means stop, record and tell the user; do not repair those files as part of reporting.
 
