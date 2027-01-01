@@ -98,6 +98,7 @@ __all__ = [
     "INDEX_NAME",
     "index_path",
     "rebuild",
+    "update",
     "all_events",
     "get_event",
     "events_for_year",
@@ -767,6 +768,61 @@ def _source_events(workspace: Path) -> list[dict[str, Any]]:
     return ics.load_all_events(workspace)
 
 
+def _event_index_values(ev: dict[str, Any]) -> tuple[Any, ...]:
+    """旧事件字典 → ``calendar_events`` / 镜像 ``events`` 的 17 列参数。"""
+    return (
+        str(ev["uid"]),
+        ev.get("kind"),
+        str(ev["start"]),
+        str(ev.get("end") or ""),
+        ev.get("rrule"),
+        ev.get("owner"),
+        ev.get("deadline"),
+        ev.get("status"),
+        ev.get("summary"),
+        json.dumps(ev.get("categories") or [], ensure_ascii=False),
+        json.dumps(ev.get("aliases") or [], ensure_ascii=False),
+        ev.get("tzid"),
+        ev.get("dtstamp"),
+        str(ev.get("rev")) if ev.get("rev") is not None else None,
+        str(ev.get("crossYear")) if ev.get("crossYear") else None,
+        json.dumps(ev, ensure_ascii=False),
+        _year_of(str(ev["start"])),
+    )
+
+
+_EVENT_COLS = (
+    "uid, kind, start, end, rrule, owner, deadline, status, summary, "
+    "categories, aliases, tzid, dtstamp, rev, cross_year, raw_json, source_year"
+)
+
+
+def _apply_index_changes(
+    con: sqlite3.Connection,
+    events_table: str,
+    aliases_table: str,
+    changed: list[dict[str, Any]],
+    removed: list[str],
+) -> None:
+    """在单个连接里按 uid 删除旧行/别名并写入新行，不触碰未变更事件。"""
+    affected = set(removed) | {str(ev["uid"]) for ev in changed}
+    for uid in affected:
+        con.execute(f"DELETE FROM {aliases_table} WHERE uid=?", (uid,))
+        con.execute(f"DELETE FROM {events_table} WHERE uid=?", (uid,))
+    params = ",".join("?" for _ in range(17))
+    for ev in changed:
+        con.execute(
+            f"INSERT INTO {events_table} ({_EVENT_COLS}) VALUES ({params})",
+            _event_index_values(ev),
+        )
+        uid = str(ev["uid"])
+        for alias in ev.get("aliases") or []:
+            con.execute(
+                f"INSERT OR IGNORE INTO {aliases_table} (alias, uid) VALUES (?,?)",
+                (str(alias), uid),
+            )
+
+
 def rebuild(workspace: Path) -> int:
     """从零扫描全部事件定义重建索引，返回灌入的事件条数。
 
@@ -780,36 +836,14 @@ def rebuild(workspace: Path) -> int:
         con.execute("DELETE FROM calendar_events")
         con.execute("DELETE FROM calendar_aliases")
         for ev in events_list:
-            uid = str(ev["uid"])
             con.execute(
-                """INSERT INTO calendar_events
-                   (uid, kind, start, end, rrule, owner, deadline, status, summary,
-                    categories, aliases, tzid, dtstamp, rev, cross_year, raw_json, source_year)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (
-                    uid,
-                    ev.get("kind"),
-                    str(ev["start"]),
-                    str(ev.get("end") or ""),
-                    ev.get("rrule"),
-                    ev.get("owner"),
-                    ev.get("deadline"),
-                    ev.get("status"),
-                    ev.get("summary"),
-                    json.dumps(ev.get("categories") or [], ensure_ascii=False),
-                    json.dumps(ev.get("aliases") or [], ensure_ascii=False),
-                    ev.get("tzid"),
-                    ev.get("dtstamp"),
-                    str(ev.get("rev")) if ev.get("rev") is not None else None,
-                    str(ev.get("crossYear")) if ev.get("crossYear") else None,
-                    json.dumps(ev, ensure_ascii=False),
-                    _year_of(str(ev["start"])),
-                ),
+                f"INSERT INTO calendar_events ({_EVENT_COLS}) VALUES ({','.join('?' for _ in range(17))})",
+                _event_index_values(ev),
             )
             for alias in ev.get("aliases") or []:
                 con.execute(
                     "INSERT OR IGNORE INTO calendar_aliases (alias, uid) VALUES (?,?)",
-                    (str(alias), uid),
+                    (str(alias), str(ev["uid"])),
                 )
         con.execute("COMMIT")
     except BaseException:
@@ -819,6 +853,51 @@ def rebuild(workspace: Path) -> int:
         con.close()
     state_db.mirror_calendar_index(workspace)
     return len(events_list)
+
+
+def update(workspace: Path, changed: list[dict[str, Any]], removed: list[str]) -> int:
+    """只增量刷新变更事件的日历索引与兼容镜像，返回索引事件总数。
+
+    与 ``rebuild`` 同一口径：统一库 ``calendar_*`` 表与兼容镜像在
+    ``rtc.db`` 的 ``BEGIN IMMEDIATE`` 事务内同步更新；镜像缺失 / 被外部改动
+    时回退全量 ``rebuild``，绝不把陈旧镜像标成已同步。
+    """
+    if not changed and not removed:
+        return len(_source_events(workspace))
+    mirror = index_path(workspace)
+    con = state_db.prepare_write(workspace)
+    tmp: Path | None = None
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        if not mirror.is_file() or state_db._mirror_changed(con, state_db.CALINDEX_REL, mirror):
+            con.rollback()
+            con.close()
+            return rebuild(workspace)
+        _apply_index_changes(con, "calendar_events", "calendar_aliases", changed, removed)
+        fd, tmp_name = tempfile.mkstemp(dir=str(mirror.parent), prefix=".calendar-index.", suffix=".tmp")
+        os.close(fd)
+        tmp = Path(tmp_name)
+        shutil.copyfile(mirror, tmp)
+        mcon = sqlite3.connect(tmp)
+        try:
+            _apply_index_changes(mcon, "events", "aliases", changed, removed)
+            mcon.commit()
+        finally:
+            mcon.close()
+        os.replace(tmp, mirror)
+        tmp = None
+        state_db._mark_mirror(con, state_db.CALINDEX_REL, mirror)
+        count = con.execute("SELECT COUNT(*) FROM calendar_events").fetchone()[0]
+        con.execute("COMMIT")
+        return int(count)
+    except BaseException:
+        with state_db._suppress_rollback(con):
+            con.execute("ROLLBACK")
+        raise
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+        con.close()
 
 
 def _row_to_event(row: sqlite3.Row) -> dict[str, Any]:

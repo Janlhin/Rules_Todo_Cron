@@ -709,6 +709,119 @@ class TestMigratedWindowWrites(_WorkspaceCase):
         self.assertLess(calls.index("lock"), calls.index("read"))
         self.assertLess(calls.index("read"), calls.index("save"))
 
+    def test_no_change_sync_skips_save_and_index_rebuild(self):
+        self.write_routine()
+        jsc_migrate.jsc_apply_migration(self.ws)
+        rc, _, err, _ = self.create_once()
+        self.assertEqual(rc, 0, err)
+        sync.sync_routine_windows_to_ics(self.ws)
+        path = store.store_path(self.ws)
+        before = path.read_bytes()
+        with (
+            mock.patch.object(store, "save_store") as save,
+            mock.patch.object(calindex, "rebuild") as rebuild,
+        ):
+            count = sync.sync_routine_windows_to_ics(self.ws)
+        self.assertEqual(count, 2)
+        save.assert_not_called()
+        rebuild.assert_not_called()
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_window_sync_reads_routines_and_zone_once(self):
+        routine = _fixture_routine()
+        routine["alarmWindows"] = [
+            {
+                "id": f"w{i}",
+                "label": f"窗口{i}",
+                "start": f"{6 + i:02d}:00",
+                "end": f"{6 + i:02d}:25",
+                "dateTypes": ["workday"],
+            }
+            for i in range(3)
+        ]
+        self.write_routine(routine)
+        jsc_migrate.jsc_apply_migration(self.ws)
+        real_read = sync._read_json
+        routines_reads: list[Path] = []
+
+        def tracking_read(path: Path):
+            if path.name == "routines.json":
+                routines_reads.append(path)
+            return real_read(path)
+
+        with (
+            mock.patch.object(sync, "_read_json", side_effect=tracking_read),
+            mock.patch.object(events, "_load_zone", wraps=events._load_zone) as load_zone,
+        ):
+            sync.sync_routine_windows_to_ics(self.ws)
+        self.assertEqual(len(routines_reads), 1)
+        self.assertEqual(load_zone.call_count, 1)
+
+    def test_changed_sync_updates_only_changed_window_aliases(self):
+        routine = _fixture_routine()
+        routine["alarmWindows"].append(
+            {
+                "id": "extra",
+                "label": "额外",
+                "start": "10:00",
+                "end": "10:25",
+                "dateTypes": ["workday"],
+            }
+        )
+        self.write_routine(routine)
+        jsc_migrate.jsc_apply_migration(self.ws)
+        rc, _, err, _ = self.create_once()
+        self.assertEqual(rc, 0, err)
+        sync.sync_routine_windows_to_ics(self.ws)
+        before = store.load_store(self.ws)
+        routine["alarmWindows"][0]["start"] = "08:05"
+        self.write_routine(routine)
+        real_save = store.save_store
+        saves: list[dict] = []
+
+        def capture_save(ws: Path, envelope: dict):
+            saves.append(json.loads(json.dumps(envelope)))
+            return real_save(ws, envelope)
+
+        with mock.patch.object(store, "save_store", side_effect=capture_save):
+            sync.sync_routine_windows_to_ics(self.ws)
+        self.assertEqual(len(saves), 1)
+        after = store.load_store(self.ws)
+        expected = {a: e["uid"] for e in store.all_events(after) for a in e.get("x-rtc:aliases") or []}
+        self.assertEqual(after["aliases"], expected)
+        self.assertEqual(after["aliases"]["extra"], before["aliases"]["extra"])
+        self.assertEqual(store.find_uid(after, "wake"), store.find_uid(before, "wake"))
+        self.assertEqual(calindex.diff_with_source(self.ws), [])
+
+    def test_removed_window_drops_alias_and_index_entry(self):
+        routine = _fixture_routine()
+        routine["alarmWindows"].append(
+            {
+                "id": "extra",
+                "label": "额外",
+                "start": "10:00",
+                "end": "10:25",
+                "dateTypes": ["workday"],
+            }
+        )
+        self.write_routine(routine)
+        jsc_migrate.jsc_apply_migration(self.ws)
+        rc, _, err, _ = self.create_once()
+        self.assertEqual(rc, 0, err)
+        sync.sync_routine_windows_to_ics(self.ws)
+        extra_uid = store.find_uid(store.load_store(self.ws), "extra")
+        self.assertIsNotNone(extra_uid)
+        self.assertIsNotNone(calindex.get_event(self.ws, extra_uid))
+
+        routine["alarmWindows"] = [w for w in routine["alarmWindows"] if w["id"] != "extra"]
+        self.write_routine(routine)
+        sync.sync_routine_windows_to_ics(self.ws)
+        after = store.load_store(self.ws)
+        self.assertIsNone(store.find_uid(after, "extra"))
+        self.assertIsNone(store.get_event(after, extra_uid))
+        self.assertIsNone(calindex.get_event(self.ws, extra_uid))
+        self.assertEqual(calindex.diff_with_source(self.ws), [])
+
 
 class TestCalindexConsistency(_WorkspaceCase):
     """G：索引可删可重建，重建后与直扫 ``calendar/*.ics`` 逐条一致。"""

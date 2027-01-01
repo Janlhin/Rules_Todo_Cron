@@ -125,24 +125,31 @@ def recurrence_start(start: datetime, tzid: str | None) -> datetime:
     return start.astimezone(zone) if zone else start
 
 
-def resolve_tz(routine: dict[str, Any] | None) -> tzinfo:
+def resolve_tz(routine: dict[str, Any] | None, *, zone: ZoneInfo | None = None) -> tzinfo:
     """按时刻表解析运行时区：优先 IANA 名，回退固定偏移，最后 ``+08:00``。
 
     与 ``rtc_core.resolve_tz`` 保持同一口径，但这里不产生 NOTICES，方便
-    迁移 / ICS 投影在只读路径上复用。
+    迁移 / ICS 投影在只读路径上复用。``zone`` 为调用方已解析的时区对象，
+    用于一次窗口同步内复用，避免重复 ``ZoneInfo`` 构造。
     """
     data = routine if isinstance(routine, dict) else {}
-    zone = _load_zone(str(data.get("timezone") or "").strip() or None)
+    if zone is None:
+        zone = _load_zone(str(data.get("timezone") or "").strip() or None)
     if zone is not None:
         return zone
     return _parse_offset(str(data.get("tzOffset") or DEFAULT_OFFSET))
 
 
 def _compose_template_iso(
-    day: str, hhmm: str, offset: str, tzid: str | None = None
+    day: str,
+    hhmm: str,
+    offset: str,
+    tzid: str | None = None,
+    *,
+    zone: ZoneInfo | None = None,
 ) -> tuple[str, str | None]:
     """模板投影时刻：配置了可加载 IANA 时区时按其当日偏移计算，否则退回固定偏移。"""
-    zi = _load_zone(tzid)
+    zi = zone if zone is not None else _load_zone(tzid)
     if zi is not None:
         d = date.fromisoformat(day)
         t = time.fromisoformat(hhmm)
@@ -150,7 +157,9 @@ def _compose_template_iso(
     return compose_local_iso(day, hhmm, offset), None
 
 
-def _until_date_time(until: str, offset: str, tzid: str | None = None) -> str:
+def _until_date_time(
+    until: str, offset: str, tzid: str | None = None, *, zone: ZoneInfo | None = None
+) -> str:
     """``validUntil``（``YYYY-MM-DD``）→ 当日 23:59:59 带偏移的 RRULE UNTIL 时刻。
 
     P3 展开器只认 date-time；date-only ``UNTIL=YYYYMMDD`` 会被兜成当天 00:00:00，
@@ -161,14 +170,18 @@ def _until_date_time(until: str, offset: str, tzid: str | None = None) -> str:
         d = date.fromisoformat(until)
     except ValueError:
         return until.replace("-", "")
-    zi = _load_zone(tzid)
+    zi = zone if zone is not None else _load_zone(tzid)
     tz = zi if zi is not None else _parse_offset(offset)
     dt = datetime.combine(d, time(23, 59, 59), tzinfo=tz)
     return dt.strftime("%Y%m%dT%H%M%S%z")
 
 
 def rrule_for_window(
-    w: dict[str, Any], *, tz_offset: str = DEFAULT_OFFSET, tzid: str | None = None
+    w: dict[str, Any],
+    *,
+    tz_offset: str = DEFAULT_OFFSET,
+    tzid: str | None = None,
+    zone: ZoneInfo | None = None,
 ) -> str | None:
     """旧窗口 → RFC 5545 RRULE 字符串；一次性窗口返回 ``None``。
 
@@ -202,7 +215,7 @@ def rrule_for_window(
 
     until = w.get("validUntil")
     if until:
-        parts.append(f"UNTIL={_until_date_time(str(until), tz_offset, tzid)}")
+        parts.append(f"UNTIL={_until_date_time(str(until), tz_offset, tzid, zone=zone)}")
     return ";".join(parts)
 
 
@@ -241,6 +254,7 @@ def map_window(
     ledger_date: str | None = None,
     existing_uid: str | None = None,
     now: datetime | None = None,
+    zone: ZoneInfo | None = None,
 ) -> dict[str, Any]:
     """把一条旧 routine 窗口（可叠加当天账本实例）投影成 Event 字典。
 
@@ -260,12 +274,12 @@ def map_window(
         day = str(w.get("validFrom") or as_of.isoformat())
         start_hhmm = str(w.get("start") or "09:00")
         end_hhmm = str(w.get("end") or start_hhmm)
-        start, event_tzid = _compose_template_iso(day, start_hhmm, tz_offset, tzid)
+        start, event_tzid = _compose_template_iso(day, start_hhmm, tz_offset, tzid, zone=zone)
         end_day = day
         # validUntil 是循环寿命，不是每次 occurrence 的结束日；跨夜才顺延一天。
         if end_hhmm < start_hhmm:
             end_day = (date.fromisoformat(day) + timedelta(days=1)).isoformat()
-        end, _ = _compose_template_iso(end_day, end_hhmm, tz_offset, tzid)
+        end, _ = _compose_template_iso(end_day, end_hhmm, tz_offset, tzid, zone=zone)
 
     deadline = w.get("dueDate") or (ledger or {}).get("dueDate") or None
 
@@ -274,7 +288,7 @@ def map_window(
         "kind": kind,
         "start": start,
         "end": end,
-        "rrule": None if kind == "once" else rrule_for_window(w, tz_offset=tz_offset, tzid=tzid),
+        "rrule": None if kind == "once" else rrule_for_window(w, tz_offset=tz_offset, tzid=tzid, zone=zone),
         "owner": DEFAULT_OWNER,
         "deadline": str(deadline) if deadline else None,
         "status": _status(w, ledger),
