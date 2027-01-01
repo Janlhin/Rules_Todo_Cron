@@ -1780,6 +1780,88 @@ def write_jsc_store(workspace: Path, envelope: dict[str, Any]) -> None:
         con.close()
 
 
+def write_jsc_store_delta(workspace: Path, envelope: dict[str, Any], changed_uids: Iterable[str]) -> None:
+    """只把变更 uid 写进 ``events`` / ``event_aliases`` 表，再同步 JSON 兼容镜像。
+
+    签名不匹配（镜像缺失或被外部改动）时退回 ``write_jsc_store`` 全量重建；
+    事务 / fsync / ``os.replace`` 的持久化口径与全量写完全一致（#430）。
+    """
+    path = workspace / JSC_REL
+    if not path.is_file():
+        write_jsc_store(workspace, envelope)
+        return
+    by_uid = {
+        str(ev["uid"]): ev for ev in (envelope.get("events") or []) if isinstance(ev, dict) and ev.get("uid")
+    }
+    uids = list(dict.fromkeys(str(uid) for uid in changed_uids if str(uid) in by_uid))
+    con = prepare_write(workspace)
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        if _mirror_changed(con, JSC_REL, path):
+            con.execute("ROLLBACK")
+            con.close()
+            write_jsc_store(workspace, envelope)
+            return
+        for uid in uids:
+            con.execute("DELETE FROM event_aliases WHERE uid=?", (uid,))
+            con.execute("DELETE FROM events WHERE uid=?", (uid,))
+        for uid in uids:
+            ev = by_uid[uid]
+            raw_aliases = ev.get("x-rtc:aliases")
+            aliases = [str(a) for a in raw_aliases] if isinstance(raw_aliases, list) else []
+            con.execute(
+                "INSERT OR REPLACE INTO events(uid, kind, start, end, time_zone, title, status, "
+                "raw_json, updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                (
+                    uid,
+                    ev.get("x-rtc:kind") or "once",
+                    ev.get("start"),
+                    None if ev.get("duration") in (None, "PT0S") else ev.get("end"),
+                    ev.get("timeZone"),
+                    ev.get("title"),
+                    ev.get("status"),
+                    _json_text(ev),
+                    ev.get("updatedAt") or ev.get("x-rtc:updatedAt") or ev.get("x-rtc:createdAt"),
+                ),
+            )
+            for alias in aliases:
+                con.execute("INSERT OR IGNORE INTO event_aliases(alias, uid) VALUES(?,?)", (alias, uid))
+        env_aliases = envelope.get("aliases")
+        if isinstance(env_aliases, dict) and uids:
+            uid_set = set(uids)
+            for alias, uid in env_aliases.items():
+                if alias and uid and str(uid) in uid_set:
+                    con.execute(
+                        "INSERT OR IGNORE INTO event_aliases(alias, uid) VALUES(?,?)",
+                        (str(alias), str(uid)),
+                    )
+        if isinstance(envelope.get("generatedAt"), str):
+            _set_meta(con, "jsc_generated_at", envelope["generatedAt"])
+        if isinstance(envelope.get("version"), (int, str)):
+            _set_meta(con, "jsc_version", str(envelope["version"]))
+        _set_meta(con, "jsc_initialized", "1")
+        payload = _json_text(_read_jsc_db(con), indent=2)
+        tmp = _tmp_path(path, prefix=".jsc.")
+        try:
+            with tmp.open("wb") as fh:
+                fh.write(payload.encode("utf-8"))
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
+            _mark_mirror(con, JSC_REL, path)
+            con.execute("COMMIT")
+        except BaseException:
+            if tmp.exists():
+                tmp.unlink()
+            raise
+    except BaseException:
+        with _suppress_rollback(con):
+            con.execute("ROLLBACK")
+        raise
+    finally:
+        con.close()
+
+
 # --------------------------------------------------------------------------- #
 # 待办 tasks 表 + tasks.db 兼容镜像
 # --------------------------------------------------------------------------- #
@@ -2111,6 +2193,60 @@ def mirror_history(workspace: Path) -> None:
             )
 
     _mirror_under_write_lock(workspace, HISTORY_REL, path, reader, build)
+
+
+_HISTORY_EVENT_COLUMNS = (
+    "id",
+    "ts",
+    "date",
+    "window_id",
+    "item_id",
+    "kind",
+    "from_date",
+    "to_date",
+    "note",
+    "actor",
+    "source",
+)
+
+
+def mirror_history_event(workspace: Path, row: dict[str, Any]) -> None:
+    """``events`` 表只追加一行时同步兼容镜像，不整库重建（#430）。
+
+    镜像缺失或被外部改动时退回 ``mirror_history`` 全量同步；签名与事务口径同
+    ``apply_calendar_index_delta``。
+    """
+    path = workspace / HISTORY_REL
+    con = prepare_write(workspace)
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        if not path.is_file() or _mirror_changed(con, HISTORY_REL, path):
+            con.execute("ROLLBACK")
+            con.close()
+            mirror_history(workspace)
+            return
+        mcon = sqlite3.connect(path, timeout=10.0)
+        try:
+            mcon.execute("BEGIN IMMEDIATE")
+            mcon.execute(
+                "INSERT INTO events(id, ts, date, window_id, item_id, kind, from_date, to_date, "
+                "note, actor, source) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                [row.get(c) for c in _HISTORY_EVENT_COLUMNS],
+            )
+            mcon.execute("COMMIT")
+        except BaseException:
+            mcon.rollback()
+            raise
+        finally:
+            mcon.close()
+        _mark_mirror(con, HISTORY_REL, path)
+        con.execute("COMMIT")
+    except BaseException:
+        with _suppress_rollback(con):
+            con.execute("ROLLBACK")
+        raise
+    finally:
+        con.close()
 
 
 # --------------------------------------------------------------------------- #

@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import sqlite3
 import sys
@@ -223,6 +224,132 @@ class CalindexCase(unittest.TestCase):
         self.assertEqual(calindex.refresh(self.ws, updated, changed_uids={str(changed["uid"])}), len(updated))
         self.assertEqual(calindex.diff_with_source(self.ws), [])
         self._assert_mirror_matches_unified()
+
+
+class TestEventWriteIncrementalMirrors(unittest.TestCase):
+    """#430：事件写命令只增量更新 JSC / 历史 / 日历镜像，不整表重写。"""
+
+    def setUp(self):
+        self.ws = Path(tempfile.mkdtemp(prefix="rtc-evwrite430-"))
+        (self.ws / "rules").mkdir()
+        (self.ws / "state" / "legacy").mkdir(parents=True)
+        (self.ws / "state" / "legacy" / "MANIFEST.json").write_text("{}", encoding="utf-8")
+        (self.ws / "rules" / "routines.json").write_text(
+            '{"version":1,"timezone":"Asia/Shanghai","tzOffset":"+08:00","alarmWindows":[]}',
+            encoding="utf-8",
+        )
+        import rtc_core as core
+        import rtc_event_cmd as event_cmd
+        import rtc_events as events
+        import rtc_jscalendar_store as store
+
+        self.core = core
+        self.event_cmd = event_cmd
+        self.events = events
+        self.store = store
+        self.old_ws = core.WORKSPACE
+        core.WORKSPACE = self.ws
+        env = store.empty_envelope()
+        for i in range(6):
+            legacy = _ev(
+                f"aaaaaaaa-1111-4aaa-8aaa-{i:012d}@rtc-kit",
+                "2027-06-01T09:00:00+08:00",
+                "2027-06-01T09:30:00+08:00",
+            )
+            store.upsert_event(env, store.legacy_to_jsc(legacy, time_zone="Asia/Shanghai"))
+        store.save_store(self.ws, env)
+        calindex.rebuild(self.ws)
+        state_db.mirror_history(self.ws)
+
+    def tearDown(self):
+        self.core.WORKSPACE = self.old_ws
+        shutil.rmtree(self.ws, ignore_errors=True)
+
+    def _create(self) -> str:
+        import argparse
+
+        args = argparse.Namespace(
+            title="新增",
+            start="2027-06-02T10:00:00+08:00",
+            end="2027-06-02T10:30:00+08:00",
+            rrule=None,
+            when=None,
+            owner=None,
+            deadline=None,
+            now="2026-11-28T10:00:00+08:00",
+            uid=None,
+            pre_remind=None,
+            ddl_ladder=None,
+            snooze=None,
+        )
+        self.assertEqual(self.event_cmd.cmd_event_create(args), 0)
+        return self.events.all_events(self.events.load_events(self.ws, strict=True))[-1]["uid"]
+
+    def _assert_mirrors_sync(self) -> None:
+        con = state_db.connect(self.ws)
+        assert con is not None
+        try:
+            for rel, mirror in (
+                (self.store.JSC_REL, self.store.store_path(self.ws)),
+                (state_db.HISTORY_REL, self.ws / state_db.HISTORY_REL),
+                (state_db.CALINDEX_REL, self.ws / state_db.CALINDEX_REL),
+            ):
+                self.assertFalse(state_db._mirror_changed(con, rel, mirror), rel.as_posix())
+            raw = {
+                r["uid"]: json.loads(r["raw_json"]) for r in con.execute("SELECT uid, raw_json FROM events")
+            }
+            self.assertEqual(len(raw), 7)
+            mirror_raw = {
+                str(ev["uid"]): ev
+                for ev in json.loads(self.store.store_path(self.ws).read_text(encoding="utf-8"))["events"]
+            }
+            self.assertEqual(raw, mirror_raw)
+            hist_unified = con.execute("SELECT * FROM history_events ORDER BY id").fetchall()
+            mcon = sqlite3.connect(self.ws / state_db.HISTORY_REL)
+            try:
+                hist_mirror = mcon.execute("SELECT * FROM events ORDER BY id").fetchall()
+            finally:
+                mcon.close()
+            self.assertEqual([tuple(r) for r in hist_unified], hist_mirror)
+        finally:
+            con.close()
+
+    def test_create_updates_mirrors_incrementally(self):
+        """单条 create 不触发 JSC / 历史 / 日历整表重写，镜像与统一库逐条一致。"""
+        seen: list[str] = []
+        real = state_db.prepare_write
+
+        class Tracking:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def execute(self, sql, *a, **kw):
+                seen.append(sql.strip())
+                return self._inner.execute(sql, *a, **kw)
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        with mock.patch.object(state_db, "prepare_write", side_effect=lambda ws: Tracking(real(ws))):
+            uid = self._create()
+        self.assertFalse(
+            any(
+                s in {"DELETE FROM events", "DELETE FROM history_events", "DELETE FROM calendar_events"}
+                for s in seen
+            )
+        )
+        self.assertEqual(
+            self.event_cmd._validate_envelope(self.events.load_events(self.ws, strict=True)), None
+        )
+        self._assert_mirrors_sync()
+        self.assertIsNotNone(self.store.get_event(self.store.load_store(self.ws, strict=True), uid))
+
+    def test_create_rebuilds_mirror_when_missing(self):
+        """兼容镜像被删后写命令退回全量同步，签名与内容恢复一致。"""
+        for rel in (self.store.JSC_REL, state_db.HISTORY_REL, state_db.CALINDEX_REL):
+            (self.ws / rel).unlink()
+        self._create()
+        self._assert_mirrors_sync()
 
 
 if __name__ == "__main__":

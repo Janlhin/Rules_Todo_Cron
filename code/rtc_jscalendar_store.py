@@ -18,6 +18,7 @@ tick 热路径上。
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
@@ -123,17 +124,23 @@ def load_store(workspace: Path, *, strict: bool = False) -> dict[str, Any]:
     return raw
 
 
-def save_store(workspace: Path, envelope: dict[str, Any]) -> None:
+def save_store(
+    workspace: Path, envelope: dict[str, Any], *, changed_uids: Iterable[str] | None = None
+) -> None:
     """落 JSC 账本：统一库 ``events`` 表为真相，同步回写旧 JSON 镜像兼容。
 
     信封 ``generatedAt`` 刷新；原子性由 ``rtc_db.write_jsc_store`` 保证
-    （库内事务 + 临时文件 fsync + ``os.replace``）。
+    （库内事务 + 临时文件 fsync + ``os.replace``）。传入 ``changed_uids`` 时走
+    ``write_jsc_store_delta``，只更新变更 uid 的库内行（#430）。
     """
     for ev in envelope.get("events") or []:
         if isinstance(ev, dict) and ev.get("x-rtc:unknown") == []:
             ev["x-rtc:unknown"] = None
     envelope["generatedAt"] = rtc_clock.now().astimezone().isoformat()
-    state_db.write_jsc_store(workspace, envelope)
+    if changed_uids is None:
+        state_db.write_jsc_store(workspace, envelope)
+    else:
+        state_db.write_jsc_store_delta(workspace, envelope, changed_uids)
 
 
 def all_events(envelope: dict[str, Any]) -> list[dict[str, Any]]:

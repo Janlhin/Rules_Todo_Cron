@@ -171,15 +171,31 @@ def log_event(
     con = _connect()
     try:
         cols_sql = "ts, date, window_id, item_id, kind, from_date, to_date, note, actor, source"
-        con.execute(
+        cur = con.execute(
             f"""INSERT INTO {events_t} ({cols_sql})
                VALUES (?,?,?,?,?,?,?,?,?,?)""",
             (stamp, day, window_id, item_id, kind, from_date, to_date, note, actor, source),
         )
+        row_id = cur.lastrowid
         con.commit()
     finally:
         con.close()
-    _mirror_history()
+    state_db.mirror_history_event(
+        core.WORKSPACE,
+        {
+            "id": row_id,
+            "ts": stamp,
+            "date": day,
+            "window_id": window_id,
+            "item_id": item_id,
+            "kind": kind,
+            "from_date": from_date,
+            "to_date": to_date,
+            "note": note,
+            "actor": actor,
+            "source": source,
+        },
+    )
 
 
 def rows_for_day(day: str) -> list[dict[str, Any]]:
