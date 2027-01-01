@@ -109,6 +109,7 @@
 | AI 代码审查 | 未接入 | 误报率未测；接入前先做历史 PR 回放，未达标不启用合并阻断 |
 | 发布前七项审查 | 不适用 | 本轮不分发制品；一旦产出可分发物即按发布前流程执行 |
 | 重复代码度量 | 已启用 | `pylint duplicate-code`，重复率 < 3%，见 `docs/decisions/governance.md` D-026 |
+| TypeScript 编译期校验 | 豁免 | `types/jscalendar.ts` 是 `contract/jscalendar.schema.json` 的生成镜像，无手写 TS；正确性由 `generate_types.py --check` 与 `code/tests/test_schema_types.py` 的漂移/形状门禁保证，不引入 `tsconfig.json` 与 tsc，理由与复核条件见 `docs/decisions/governance.md` D-030 |
 
 ## 校验矩阵（本项目）
 

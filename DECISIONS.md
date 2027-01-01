@@ -35,3 +35,4 @@
 | D-027 | 锁协议已收敛为持久 sidecar + 操作系统持锁，T-012 以双进程实机验收收口 | [docs/decisions/governance.md](docs/decisions/governance.md) |
 | D-028 | 一次性提醒登记时创建宿主原生 one-shot 任务，实现准点投递（方案 E） | [docs/decisions/interaction-and-host.md](docs/decisions/interaction-and-host.md) |
 | D-029 | code/ 受限模块归并（修订 D-008）：rtc_due→rtc_wake、calindex/jsc 迁移→rtc_migrate，模块数 39→36 | [docs/decisions/governance.md](docs/decisions/governance.md) |
+| D-030 | `types/jscalendar.ts` 登记为生成镜像，豁免 tsc 编译期校验（#453） | [docs/decisions/governance.md](docs/decisions/governance.md) |
