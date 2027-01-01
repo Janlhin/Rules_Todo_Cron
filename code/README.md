@@ -12,7 +12,7 @@
 | `rtc_metrics.py` | 指标账本：建表 / 同步 / 导出 / report | 仅标准库 |
 | `rtc_history.py` | 执行历史适配层：真相在 `state/rtc.db` 的 history 四表（windows / daily / checklist / events），`state/history.db` 为兼容镜像；同步、事件、回填 | 仅标准库 |
 | `rtc_events.py` | L2 事件模型：旧窗口投影成一等公民 Event、双向别名表（影子账本；#116 旧 `.ics` 设计层，迁移后读写委派 JSCalendar 账本） | 仅标准库 |
-| `rtc_ics.py` | RFC 5545 iCalendar：旧当天状态只读导出；P2 双向层——`calendar/<YYYY>.ics` 序列化/解析、一年一文件、跨年交叉段；`load_all_events_with_snapshot` / `write_events(expected_snapshot=...)` 提供整年覆盖写的 CAS 保护（#125） | 仅标准库 |
+| `rtc_ics.py` | RFC 5545 **导出层（只写）**：`event_to_vevent` / `render_calendar`（事件 VEVENT，供 `export --ics`）与 `task_to_vtodo` / `render_tasks_calendar`（任务 VTODO，供 `tasks export --ics`）；不解析、不回读、不写回 `.ics`（D-030 / #417） | 仅标准库 |
 | `rtc_recovery.py` | 停摆恢复：陈旧心跳 + 账本滞后双证据识别、停摆期间错过的窗口归档、恢复提示文本 | 仅标准库 |
 | `rtc_wake.py` | due 触发入口（无参 cron 调用，原 `rtc_due.py` 并入）+ 重启唤醒素材生成器（issue #104）：errors.md 待复盘 + 账本对账 + 未完成汇报，只读不调模型；同一停摆幂等一次 | 仅标准库 |
 | `rtc_event_cmd.py` | L2 P5 事件级 CRUD：`create` / `edit` / `complete` / `cancel`（含当天 `--undo`）+ owner / deadline / reminderPolicy；`create --when` 接 NLU 短语（惰性 import `rtc_nlu`）；事件写命令层，不进 tick 热路径 | 仅标准库 |
@@ -22,10 +22,6 @@
 | `rtc_occurrence.py` | 事件账本 recurring 事件的当天实例化适配层：展开 occurrence、去重 `(uid, start)`，喂给既有 plan/due/ack 机器 | 仅标准库 |
 
 为什么 `rtc.py` 只有几十行：`import rtc` 拿到的是 `rtc_core` 这个模块对象（`sys.modules` 别名），所以 `rtc_wake.py`（due 入口，原 rtc_due.py 并入）/ `rtc_plan.py` 调 `rtc.main()`、以及测试里替换 `rtc.atomic_write` 这类动作全部照旧有效。**不要**把它改回 `from rtc_core import *`——那样会变成两个命名空间，替换失效。
-
-### .ics 整年覆盖写的 CAS（#125）
-
-`write_events` 按年份整文件覆盖，所以「读全部事件 → 改 → 写回」的调用方可能与另一个写入者互相丢事件。需要这种保护的调用方用 `load_all_events_with_snapshot(ws)` 一次拿到事件与同刻摘要，再 `write_events(ws, events, expected_snapshot=snapshot)`；摘要不符时抛 `IcsConflict` 且不写任何文件，调用方必须重读重试。不传 `expected_snapshot` 时保持旧语义（整年覆盖），现有 CLI 与测试不受影响。
 
 ## rtc.py
 
@@ -48,7 +44,7 @@ python rtc.py --workspace <dir> history  --month 2026-12 # 那个月的结果汇
 python rtc.py --workspace <dir> list --date 2026-12-15   # 那天的事件 + 旧窗口（只读合并视图）
 python rtc.py --workspace <dir> list --year 2026 --q 报告 --kind once --owner self
 python rtc.py --workspace <dir> show <uid 或旧 id>       # 单事件全字段（含别名/提醒策略/DDL/状态）
-python rtc.py --workspace <dir> export --ics <目录或文件> # RFC 5545 .ics 导出（复用 P2 rtc_ics；不给路径走 stdout）
+python rtc.py --workspace <dir> export --ics <目录或文件> # RFC 5545 .ics 导出（复用 rtc_ics 导出栈；不给路径走 stdout）
 python rtc.py --workspace <dir> postpone --window travel --to 2026-12-16  # 把提醒挪到别的日子
 python rtc.py --workspace <dir> cancel   --window travel                # 取消一个安排
 python rtc.py --workspace <dir> complete --window travel --text "打完了"  # 完成 + 停用
