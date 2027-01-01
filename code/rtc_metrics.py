@@ -1,7 +1,7 @@
 """执行情况的统计账本：建表、同步、文本导出、report。
 
 统一库 ``state/rtc.db`` 是真相；旧 ``state/metrics.db`` 是兼容镜像，每次写库提交并
-关闭后由适配层同步回去。只读旁路：输入只读 workspace 的 alarms.json 与快照目录。
+关闭后由适配层同步回去。只读旁路：输入只读 ``rtc.db`` 的 ``schedule_snapshots`` 表。
 """
 
 from __future__ import annotations
@@ -44,8 +44,8 @@ def _mirror_metrics() -> None:
 def metrics_sync(state: dict[str, Any]) -> int:
     """把当天状态 + 历史 + 每日快照灌进 metrics 索引，返回本次处理的快照行数。
 
-    这是**派生索引**，不是真相；真丢了下次 sync 能重建。快照按文件指纹
-    （mtime_ns, size）增量处理：没动过的天直接跳过，不再每天全量重扫。
+    这是**派生索引**，不是真相；真丢了下次 sync 能重建。快照直接读
+    ``rtc.db`` 的 ``schedule_snapshots`` 表。
     """
     daily_t = _daily_table(True)
     schedule_t = _schedule_table(True)
@@ -86,78 +86,60 @@ def metrics_sync(state: dict[str, Any]) -> int:
                 ),
             )
         snap_count = 0
-        if core.SCHEDULE_DIR.exists():
-            # 快照只增不改：按 (mtime_ns, size) 指纹跳过没动过的天，把 O(天数²) 全量重扫
-            # 压成 O(新增天数)。指纹记在统一库 meta 表（派生索引的一部分，可重建）。
-            sig_key = "metrics.sched_sigs"
+        for day in state_db.schedule_dates(core.WORKSPACE):
             try:
-                old_sigs = json.loads(state_db._get_meta(con, sig_key) or "{}")
-            except ValueError:
-                old_sigs = {}
-            if not isinstance(old_sigs, dict):
-                old_sigs = {}
-            new_sigs: dict[str, list[int]] = {}
-            for f in sorted(core.SCHEDULE_DIR.glob("*.json")):
-                try:
-                    st = f.stat()
-                except OSError:
+                s = state_db.read_schedule_snapshot(core.WORKSPACE, day)
+            except (OSError, ValueError):
+                continue
+            if not isinstance(s, dict):
+                continue
+            for w in s.get("windows", []):
+                con.execute(
+                    f"""INSERT INTO {schedule_t} (date, window, label, start, end, expect,
+                                            one_off, valid_from, valid_until)
+                       VALUES (?,?,?,?,?,?,?,?,?)
+                       ON CONFLICT(date, window) DO UPDATE SET
+                         label=excluded.label, start=excluded.start, end=excluded.end,
+                         expect=excluded.expect, one_off=excluded.one_off,
+                         valid_from=excluded.valid_from, valid_until=excluded.valid_until""",
+                    (
+                        s.get("date"),
+                        w["id"],
+                        w.get("label"),
+                        w.get("start"),
+                        w.get("end"),
+                        int(w.get("expectFires", 0)),
+                        1 if w.get("oneOff") else 0,
+                        w.get("validFrom"),
+                        w.get("validUntil"),
+                    ),
+                )
+                snap_count += 1
+            # 「有结果但已不在计划里」的条目（如当天被推迟走的窗口）也要进索引，
+            # 否则查历史时那一项凭空消失。
+            planned = {w["id"] for w in s.get("windows", [])}
+            for wid, r in (s.get("results") or {}).items():
+                if wid in planned:
                     continue
-                sig = [st.st_mtime_ns, st.st_size]
-                new_sigs[f.name] = sig
-                if old_sigs.get(f.name) == sig:
-                    continue
-                try:
-                    s = json.loads(f.read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    continue
-                for w in s.get("windows", []):
-                    con.execute(
-                        f"""INSERT INTO {schedule_t} (date, window, label, start, end, expect,
-                                                one_off, valid_from, valid_until)
-                           VALUES (?,?,?,?,?,?,?,?,?)
-                           ON CONFLICT(date, window) DO UPDATE SET
-                             label=excluded.label, start=excluded.start, end=excluded.end,
-                             expect=excluded.expect, one_off=excluded.one_off,
-                             valid_from=excluded.valid_from, valid_until=excluded.valid_until""",
-                        (
-                            s.get("date"),
-                            w["id"],
-                            w.get("label"),
-                            w.get("start"),
-                            w.get("end"),
-                            int(w.get("expectFires", 0)),
-                            1 if w.get("oneOff") else 0,
-                            w.get("validFrom"),
-                            w.get("validUntil"),
-                        ),
-                    )
-                    snap_count += 1
-                # 「有结果但已不在计划里」的条目（如当天被推迟走的窗口）也要进索引，
-                # 否则查历史时那一项凭空消失。
-                planned = {w["id"] for w in s.get("windows", [])}
-                for wid, r in (s.get("results") or {}).items():
-                    if wid in planned:
-                        continue
-                    con.execute(
-                        f"""INSERT INTO {schedule_t} (date, window, label, start, end, expect,
-                                                one_off, valid_from, valid_until)
-                           VALUES (?,?,?,?,?,?,?,?,?)
-                           ON CONFLICT(date, window) DO UPDATE SET
-                             label=excluded.label, start=NULL, end=NULL""",
-                        (
-                            s.get("date"),
-                            wid,
-                            r.get("label") or wid,
-                            None,
-                            None,
-                            int(r.get("expect") or 0),
-                            0,
-                            None,
-                            None,
-                        ),
-                    )
-                    snap_count += 1
-            state_db._set_meta(con, sig_key, json.dumps(new_sigs, separators=(",", ":")))
+                con.execute(
+                    f"""INSERT INTO {schedule_t} (date, window, label, start, end, expect,
+                                            one_off, valid_from, valid_until)
+                       VALUES (?,?,?,?,?,?,?,?,?)
+                       ON CONFLICT(date, window) DO UPDATE SET
+                         label=excluded.label, start=NULL, end=NULL""",
+                    (
+                        s.get("date"),
+                        wid,
+                        r.get("label") or wid,
+                        None,
+                        None,
+                        int(r.get("expect") or 0),
+                        0,
+                        None,
+                        None,
+                    ),
+                )
+                snap_count += 1
         con.commit()
     finally:
         con.close()
