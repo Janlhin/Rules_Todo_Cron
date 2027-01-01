@@ -40,6 +40,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "code"))
 
 import rtc_core as core  # noqa: E402
+import rtc_db  # noqa: E402
 import rtc_events as events  # noqa: E402
 import rtc_ics as ics  # noqa: E402
 import rtc_ics_sync as sync  # noqa: E402
@@ -142,6 +143,10 @@ class _WorkspaceCase(unittest.TestCase):
     def ics_events(self) -> list[dict]:
         return ics.load_all_events(self.ws)
 
+    def ledger_events(self) -> list[dict]:
+        """事件账本（旧字典形状）：L1 #414 起真相是 rtc.db 的 ``events`` 表。"""
+        return events.all_events(events.load_events(self.ws))
+
     def write_routine(self, routine: dict | None = None) -> None:
         (self.ws / "rules" / "routines.json").write_text(
             json.dumps(routine or _fixture_routine(), ensure_ascii=False, indent=2),
@@ -224,16 +229,18 @@ class TestTimezoneWrite(_WorkspaceCase):
 
 
 class TestEventDoubleWrite(_WorkspaceCase):
-    """A：事件 create/edit/complete/cancel/undo 落账后 .ics 立即反映，uid 不换。"""
+    """A（L1 #414）：事件 create/edit/complete/cancel/undo 落 JSCalendar 账本，uid 不换；
+    默认路径不再双写 ``calendar/*.ics``（``.ics`` 只是导出出口）。"""
 
-    def test_create_writes_ics_immediately(self):
+    def test_create_lands_in_jsc_ledger_without_ics(self):
         rc, _, err, _ = self.create_once()
         self.assertEqual(rc, 0, err)
-        stored = self.ics_events()
+        stored = self.ledger_events()
         self.assertEqual(len(stored), 1)
         self.assertEqual(stored[0]["summary"], "看牙")
+        self.assertFalse((self.ws / "calendar").exists(), "默认路径不得再写 calendar/*.ics")
 
-    def test_edit_updates_ics_and_keeps_uid(self):
+    def test_edit_updates_ledger_and_keeps_uid(self):
         rc, _, err, uid = self.create_once()
         self.assertEqual(rc, 0, err)
         rc, _, err = self.cli(
@@ -250,17 +257,19 @@ class TestEventDoubleWrite(_WorkspaceCase):
             NOW,
         )
         self.assertEqual(rc, 0, err)
-        stored = self.ics_events()
+        stored = self.ledger_events()
         self.assertEqual(len(stored), 1)
         self.assertEqual(stored[0]["uid"], uid)
-        self.assertEqual(stored[0]["summary"], "拔牙")
+        self.assertEqual(stored[0]["title"], "拔牙")
         self.assertIn("2026-12-02", stored[0]["start"])
+        raw = store.get_event(store.load_store(self.ws), uid)
+        self.assertIsNotNone(raw)
+        self.assertEqual(raw["title"], "拔牙")
 
-    def test_move_to_next_year_removes_stale_year_file(self):
+    def test_move_to_next_year_updates_ledger(self):
         rc, _, err, uid = self.create_once()
         self.assertEqual(rc, 0, err)
-        cal = ics.calendar_dir(self.ws)
-        self.assertTrue((cal / "2026.ics").exists())
+        self.assertIn("2026", self.ledger_events()[0]["start"])
 
         rc, _, err = self.cli(
             "edit",
@@ -274,33 +283,34 @@ class TestEventDoubleWrite(_WorkspaceCase):
             NOW,
         )
         self.assertEqual(rc, 0, err)
-        self.assertFalse((cal / "2026.ics").exists(), "旧年份不得残留幽灵事件")
-        self.assertTrue((cal / "2027.ics").exists())
-        self.assertEqual(len(self.ics_events()), 1)
+        stored = self.ledger_events()
+        self.assertEqual([e["uid"] for e in stored], [uid])
+        self.assertIn("2027-01-05", stored[0]["start"])
+        self.assertFalse((self.ws / "calendar").exists(), "运行时不写 .ics 年份文件")
 
     def test_complete_reflects_done(self):
         rc, _, err, uid = self.create_once()
         self.assertEqual(rc, 0, err)
         rc, _, err = self.cli("complete", "--uid", uid, "--now", NOW)
         self.assertEqual(rc, 0, err)
-        self.assertEqual(self.ics_events()[0]["status"], "done")
+        self.assertEqual(self.ledger_events()[0]["status"], "done")
 
     def test_cancel_reflects_cancelled(self):
         rc, _, err, uid = self.create_once()
         self.assertEqual(rc, 0, err)
         rc, _, err = self.cli("cancel", "--uid", uid, "--now", NOW)
         self.assertEqual(rc, 0, err)
-        self.assertEqual(self.ics_events()[0]["status"], "cancelled")
+        self.assertEqual(self.ledger_events()[0]["status"], "cancelled")
 
-    def test_cancel_undo_restores_ics(self):
+    def test_cancel_undo_restores_ledger(self):
         rc, _, err, uid = self.create_once()
         self.assertEqual(rc, 0, err)
         self.cli("cancel", "--uid", uid, "--now", NOW)
         rc, _, err = self.cli("cancel", "--uid", uid, "--undo", "--now", NOW)
         self.assertEqual(rc, 0, err)
-        self.assertEqual(self.ics_events()[0]["status"], "scheduled")
+        self.assertEqual(self.ledger_events()[0]["status"], "scheduled")
 
-    def test_cross_year_segment_written_to_next_year_file(self):
+    def test_cross_year_event_persists_in_ledger(self):
         rc, _, err = self.cli(
             "create",
             "--title",
@@ -313,37 +323,38 @@ class TestEventDoubleWrite(_WorkspaceCase):
             NOW,
         )
         self.assertEqual(rc, 0, err)
-        cal = ics.calendar_dir(self.ws)
-        self.assertTrue((cal / "2026.ics").exists())
-        next_year = (cal / "2027.ics").read_text(encoding="utf-8")
-        self.assertIn("X-RTC-CROSS-YEAR:2026", next_year)
+        stored = self.ledger_events()
+        self.assertEqual(len(stored), 1)
+        self.assertIn("2026-12-31T23:00:00", stored[0]["start"])
+        self.assertIn("2027-01-01T00:30:00", stored[0]["end"])
+        self.assertFalse((self.ws / "calendar").exists(), "跨年不再写交叉年份 .ics")
 
-    def test_sync_rerun_bytes_identical(self):
+    def test_sync_rerun_ledger_unchanged(self):
         rc, _, err, _ = self.create_once()
         self.assertEqual(rc, 0, err)
-        cal = ics.calendar_dir(self.ws)
-        before = {p.name: p.read_bytes() for p in cal.glob("*.ics")}
+        before = self.ledger_events()
         sync.sync_envelope_to_ics(self.ws, events.load_events(self.ws))
-        after = {p.name: p.read_bytes() for p in cal.glob("*.ics")}
-        self.assertEqual(before, after)
+        sync.sync_envelope_to_ics(self.ws, events.load_events(self.ws))
+        self.assertEqual(self.ledger_events(), before)
+        self.assertFalse((self.ws / "calendar").exists())
 
     def test_write_failure_leaves_no_half_file_and_heals(self):
         rc, _, err, _ = self.create_once()
         self.assertEqual(rc, 0, err)
+        sync.rebuild_ics_from_shadow(self.ws)
         cal = ics.calendar_dir(self.ws)
         good = next(cal.glob("*.ics")).read_bytes()
-        envelope = events.load_events(self.ws)
 
         def boom(*_args: object, **_kwargs: object) -> list[Path]:
             raise OSError("disk full")
 
         with mock.patch.object(ics, "write_events", side_effect=boom), self.assertRaises(OSError):
-            sync.sync_envelope_to_ics(self.ws, envelope)
+            sync.rebuild_ics_from_shadow(self.ws)
 
         self.assertEqual(list(cal.glob("*.tmp")), [])
         self.assertEqual(next(cal.glob("*.ics")).read_bytes(), good)
-        # 下一次写命令重读后自愈。
-        sync.sync_envelope_to_ics(self.ws, envelope)
+        # 下一次重建重读账本后自愈。
+        sync.rebuild_ics_from_shadow(self.ws)
         self.assertEqual(len(self.ics_events()), 1)
 
 
@@ -364,7 +375,8 @@ class TestReconcileAndRebuild(_WorkspaceCase):
         rc, _, err = self.cli("export")
         self.assertEqual(rc, 0, err)
 
-    def test_export_rejects_event_missing_in_ics(self):
+    def test_export_exports_ledger_without_ics_reconcile(self):
+        # L0（D-030）：export 不再与 .ics 对账（退出码 3 的漂移分支下线），账本里的事件都导出。
         rc, _, err, _ = self.create_once()
         self.assertEqual(rc, 0, err)
         extra = _event(
@@ -374,12 +386,14 @@ class TestReconcileAndRebuild(_WorkspaceCase):
             end="2026-12-03T10:30:00+08:00",
         )
         self._append_shadow_event(extra)
-        rc, _, err = self.cli("export")
-        self.assertEqual(rc, 3)
-        self.assertIn("对账不一致", err)
-        self.assertIn("bbbb", err)
+        rc, out, err = self.cli("export")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("SUMMARY:看牙", out)
+        self.assertIn("SUMMARY:第二件事", out)
+        self.assertNotIn("对账不一致", err)
 
-    def test_diff_detects_stale_field(self):
+    def test_diff_is_noop_when_jsc_is_truth(self):
+        # JSC 账本是唯一真相；.ics 只是导出出口，旧影子 ↔ .ics 对账恒为空清单。
         rc, _, err, uid = self.create_once()
         self.assertEqual(rc, 0, err)
         envelope = events.load_events(self.ws)
@@ -388,8 +402,9 @@ class TestReconcileAndRebuild(_WorkspaceCase):
                 ev["start"] = "2026-12-05T09:00:00+08:00"
                 ev["end"] = "2026-12-05T09:30:00+08:00"
         events.save_events(self.ws, envelope)
-        issues = sync.diff_shadow_vs_ics(self.ws)
-        self.assertTrue(any("时刻不一致" in i for i in issues), issues)
+        self.assertEqual(sync.diff_shadow_vs_ics(self.ws), [])
+        moved = next(e for e in self.ledger_events() if e["uid"] == uid)
+        self.assertIn("2026-12-05", moved["start"])
 
     def test_rebuild_idempotent_bytes(self):
         rc, _, err, _ = self.create_once()
@@ -414,6 +429,7 @@ class TestReconcileAndRebuild(_WorkspaceCase):
         rc, _, err, _ = self.create_once()
         self.assertEqual(rc, 0, err)
         cal = ics.calendar_dir(self.ws)
+        cal.mkdir(parents=True, exist_ok=True)
         stale = cal / "2025.ics"
         stale.write_text("BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n", encoding="utf-8", newline="")
         sync.rebuild_ics_from_shadow(self.ws)
@@ -447,21 +463,22 @@ class TestRecurringSemantics(_WorkspaceCase):
 
 
 class TestWindowDoubleWrite(_WorkspaceCase):
-    """A：窗口级时刻表改动后 .ics 立即反映，沿用原 uid / 别名。"""
+    """A（L1 #414）：窗口级时刻表改动后投影进 JSCalendar 账本，沿用原 uid / 别名。"""
 
     def _migrate(self) -> str:
         self.write_routine()
-        migrate.apply_migration_to_ics(self.ws, self.ws / "_bak")
-        return self.ics_events()[0]["uid"]
+        sync.sync_routine_windows_to_ics(self.ws)
+        return self.ledger_events()[0]["uid"]
 
-    def test_set_time_reflects_in_ics(self):
+    def test_set_time_reflects_in_ledger(self):
         old_uid = self._migrate()
         rc, _, err = self.cli("set-time", "--window", "wake", "--start", "08:05", "--end", "08:30")
         self.assertEqual(rc, 0, err)
-        stored = self.ics_events()
+        stored = self.ledger_events()
         self.assertEqual(len(stored), 1)
         self.assertEqual(stored[0]["uid"], old_uid)
         self.assertIn("08:05", stored[0]["start"])
+        self.assertFalse((self.ws / "calendar").exists(), "默认路径不得再写 calendar/*.ics")
 
     def test_disable_then_enable_keeps_uid(self):
         old_uid = self._migrate()
@@ -469,7 +486,7 @@ class TestWindowDoubleWrite(_WorkspaceCase):
         self.assertEqual(rc, 0, err)
         rc, _, err = self.cli("enable", "--window", "wake", "--now", NOW)
         self.assertEqual(rc, 0, err)
-        stored = self.ics_events()
+        stored = self.ledger_events()
         self.assertEqual(len(stored), 1)
         self.assertEqual(stored[0]["uid"], old_uid)
 
@@ -490,14 +507,14 @@ class TestWindowDoubleWrite(_WorkspaceCase):
             }
         )
         self.write_routine(routine)
-        migrate.apply_migration_to_ics(self.ws, self.ws / "_bak")
-        old = next(e for e in self.ics_events() if e["summary"] == "看牙")
+        sync.sync_routine_windows_to_ics(self.ws, as_of=date(2026, 11, 20))
+        old = next(e for e in self.ledger_events() if e["summary"] == "看牙")
         rc, _, err = self.cli("complete", "--window", "dentist", "--now", NOW)
         self.assertEqual(rc, 0, err)
-        stored = next(e for e in self.ics_events() if e["uid"] == old["uid"])
+        stored = next(e for e in self.ledger_events() if e["uid"] == old["uid"])
         self.assertEqual(stored["status"], "cancelled")
 
-    def test_window_sync_removes_stale_year_file(self):
+    def test_window_sync_switches_year_keeps_uid(self):
         routine = _fixture_routine()
         routine["alarmWindows"] = [
             {
@@ -515,11 +532,8 @@ class TestWindowDoubleWrite(_WorkspaceCase):
             }
         ]
         self.write_routine(routine)
-        cal = ics.calendar_dir(self.ws)
-        cal.mkdir()
         sync.sync_routine_windows_to_ics(self.ws, as_of=date(2026, 12, 1))
-        self.assertTrue((cal / "2026.ics").exists())
-        first = self.ics_events()
+        first = self.ledger_events()
         self.assertEqual(len(first), 1)
         self.assertIn("2026-12-01", first[0]["start"])
 
@@ -527,12 +541,11 @@ class TestWindowDoubleWrite(_WorkspaceCase):
         routine["alarmWindows"][0]["validUntil"] = "2027-01-05"
         self.write_routine(routine)
         sync.sync_routine_windows_to_ics(self.ws, as_of=date(2027, 1, 5))
-        self.assertFalse((cal / "2026.ics").exists(), "旧年份不得残留幽灵事件")
-        self.assertTrue((cal / "2027.ics").exists())
-        stored = self.ics_events()
+        stored = self.ledger_events()
         self.assertEqual(len(stored), 1)
         self.assertEqual(stored[0]["uid"], first[0]["uid"])
         self.assertIn("2027-01-05", stored[0]["start"])
+        self.assertFalse((self.ws / "calendar").exists(), "窗口投影不再写 .ics 年份文件")
 
 
 class TestMigratedWindowWrites(_WorkspaceCase):
@@ -682,7 +695,7 @@ class TestMigratedWindowWrites(_WorkspaceCase):
         jsc_migrate.jsc_apply_migration(self.ws)
         calls: list[str] = []
         real_lock = core._exclusive_file_lock
-        real_read = sync._read_json
+        real_read = rtc_db.read_jsc_store
         real_save = store.save_store
 
         @contextlib.contextmanager
@@ -691,10 +704,9 @@ class TestMigratedWindowWrites(_WorkspaceCase):
             with real_lock(path):
                 yield
 
-        def tracking_read(path: Path):
-            if path.name == "jscalendar.json":
-                calls.append("read")
-            return real_read(path)
+        def tracking_read(ws: Path):
+            calls.append("read")
+            return real_read(ws)
 
         def tracking_save(ws: Path, envelope: dict):
             calls.append("save")
@@ -702,7 +714,7 @@ class TestMigratedWindowWrites(_WorkspaceCase):
 
         with (
             mock.patch.object(core, "_exclusive_file_lock", side_effect=tracking_lock),
-            mock.patch.object(sync, "_read_json", side_effect=tracking_read),
+            mock.patch.object(rtc_db, "read_jsc_store", side_effect=tracking_read),
             mock.patch.object(store, "save_store", side_effect=tracking_save),
         ):
             sync.sync_routine_windows_to_ics(self.ws)
@@ -718,7 +730,7 @@ class TestCalindexConsistency(_WorkspaceCase):
         self.assertEqual(rc, 0, err)
         self.assertEqual(calindex.diff_with_source(self.ws), [])
         indexed = {e["uid"] for e in calindex.all_events(self.ws)}
-        truth = {e["uid"] for e in ics.load_all_events(self.ws)}
+        truth = {e["uid"] for e in self.ledger_events()}
         self.assertEqual(indexed, truth)
 
     def test_deleted_index_rebuild_matches_source(self):
@@ -730,7 +742,7 @@ class TestCalindexConsistency(_WorkspaceCase):
         sync.rebuild_ics_from_shadow(self.ws)
         self.assertEqual(calindex.diff_with_source(self.ws), [])
         indexed = {e["uid"] for e in calindex.all_events(self.ws)}
-        truth = {e["uid"] for e in ics.load_all_events(self.ws)}
+        truth = {e["uid"] for e in self.ledger_events()}
         self.assertEqual(indexed, truth)
 
     def test_index_consistent_after_window_sync(self):
@@ -741,31 +753,35 @@ class TestCalindexConsistency(_WorkspaceCase):
         self.assertEqual(calindex.diff_with_source(self.ws), [])
 
 
-class TestLegacyShadowTitles(_WorkspaceCase):
-    """12-05 之前的影子账本没有 title/summary：标题只存在于 .ics 的 SUMMARY。
+class TestLedgerTitles(_WorkspaceCase):
+    """L1 #414：标题以 JSCalendar 账本为准，旧 ``.ics`` 只是导出出口不再参与对账。
 
-    真实边界（27 条 legacy 事件）：影子标题为空时，``export`` 不该把「影子空 vs
-    .ics 起床」当漂移直接 exit 3；``rebuild-ics`` 应把 SUMMARY 回填进影子 title，
-    让 ``list`` 不再长期空白。
+    - ``export`` 按账本渲染 SUMMARY，不为旧 ``.ics`` 的差异报漂移（历史「影子空标题」口径
+      随影子账本一起退役）。
+    - ``rebuild-ics`` 只在账本标题为空时从 ``.ics`` 的 SUMMARY 回填，已有标题一律不动。
     """
 
     UID = "bbbbbbbb-2222-4bbb-8bbb-000000000002@rtc-kit"
 
-    def _seed(self) -> None:
+    def _seed(self, title: str | None = None) -> None:
         self.write_routine()
         ics.write_events(self.ws, [_event(uid=self.UID, summary="起床")])
-        events.save_events(self.ws, {"version": 1, "events": [_event(uid=self.UID)], "aliases": {}})
+        event = _event(uid=self.UID) if title is None else _event(uid=self.UID, title=title)
+        events.save_events(self.ws, {"version": 1, "events": [event], "aliases": {}})
 
-    def test_export_ignores_empty_shadow_title(self):
+    def test_export_uses_ledger_not_stale_ics_title(self):
         self._seed()
         rc, out, err = self.cli("export")
         self.assertEqual(rc, 0, err)
         self.assertNotIn("标题不一致", err)
-        self.assertIn("SUMMARY:起床", out)
+        # 账本里这条事件没有标题：导出按账本兜底成 uid，不采用旧 .ics 的「起床」。
+        self.assertIn(f"SUMMARY:{self.UID}", out)
+        self.assertNotIn("SUMMARY:起床", out)
+        self.assertEqual(sync.diff_shadow_vs_ics(self.ws), [])
 
-    def test_rebuild_backfills_title_into_shadow(self):
+    def test_rebuild_backfills_title_into_ledger(self):
         self._seed()
-        rc, out, err = self.cli("rebuild-ics")
+        rc, _, err = self.cli("rebuild-ics")
         self.assertEqual(rc, 0, err)
         stored = events.all_events(events.load_events(self.ws))
         self.assertEqual(len(stored), 1)

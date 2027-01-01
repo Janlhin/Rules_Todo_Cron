@@ -28,6 +28,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "code"))
 import rtc_events as events  # noqa: E402
 import rtc_ics as ics  # noqa: E402
+import rtc_jscalendar_store as store  # noqa: E402
 import rtc_migrate as calindex  # noqa: E402
 import rtc_migrate as migrate  # noqa: E402
 
@@ -157,6 +158,9 @@ class MigrateIcsCase(unittest.TestCase):
 
         source = ics.load_all_events(self.ws)
         self.assertEqual(len(source), 2)
+        # L1 #414：迁移末尾把影子视图重建进 JSC 账本（rtc.db events）后，索引以账本为准
+        # 重灌即与账本逐条一致。
+        self.assertEqual(calindex.rebuild(self.ws), 2)
         self.assertEqual(calindex.diff_with_source(self.ws), [])
 
         # 旧文件留在原地，字节不变。
@@ -247,24 +251,27 @@ class MigrateIcsCase(unittest.TestCase):
         self.assertEqual([e["uid"] for e in ics.load_all_events(self.ws)], [old_ev["uid"]])
 
     def test_shadow_view_rebuilt_from_ics_matches_source(self):
-        # C4：--to-ics 完成后从 .ics 重建 events.json 派生视图；适配器读到的核心字段与真相一致。
+        # C4：--to-ics 完成后从 .ics 重建派生视图到 JSC 账本；适配器读到的核心字段与真相一致。
         migrate.apply_migration_to_ics(self.ws, self.backup, as_of=self.as_of)
 
         source = {e["uid"]: e for e in ics.load_all_events(self.ws)}
         envelope = events.load_events(self.ws)
         shadow = {e["uid"]: e for e in events.all_events(envelope)}
+        raw = {e["uid"]: e for e in store.all_events(store.load_store(self.ws))}
 
-        self.assertEqual(set(shadow), set(source), "影子视图事件集合必须与 .ics 一致")
+        self.assertEqual(set(shadow), set(source), "派生视图事件集合必须与 .ics 一致")
         compare = ("kind", "start", "end", "rrule", "owner", "deadline", "status", "aliases")
         for uid, src in source.items():
             with self.subTest(uid=uid):
                 ev = shadow[uid]
                 for key in compare:
                     self.assertEqual(ev.get(key), src.get(key), f"{uid} 字段 {key} 不一致")
-                # 扩展字段留在 .ics 真相层，不进契约形状的派生视图。
-                self.assertNotIn("summary", ev)
-                self.assertNotIn("tzid", ev)
-                self.assertNotIn("unknown", ev)
+                # L1 #414：扩展字段（summary/categories/unknown/tzid）不进契约形状的账本对象；
+                # 标题只落 JSC 标准字段 ``title``，不再复制一份 ``x-rtc:summary``。
+                jobj = raw[uid]
+                self.assertEqual(jobj.get("title"), src.get("title") or src.get("summary"))
+                for ext in ("x-rtc:summary", "x-rtc:categories", "x-rtc:unknown", "x-rtc:tzid"):
+                    self.assertNotIn(ext, jobj, f"{uid} 不该把 {ext} 写进账本对象")
                 self.assertIn("reminderPolicy", ev)
 
         if HAVE_JSONSCHEMA:
@@ -290,10 +297,12 @@ class MigrateIcsCase(unittest.TestCase):
                 self.assertEqual(ev1.get(key), ev2.get(key), f"{uid} {key} 重跑漂移")
 
     def test_rollback_ics_restores_or_removes_shadow(self):
-        # 迁移前无影子账本；apply 重建后回滚，影子产物应一并删除。
+        # L1 #414：迁移产物是 JSC 账本（rtc.db events），旧影子 events.json 不再生成；
+        # 回滚后也不得凭空冒出旧影子文件。
         self.assertFalse(events.events_path(self.ws).exists())
         migrate.apply_migration_to_ics(self.ws, self.backup, as_of=self.as_of)
-        self.assertTrue(events.events_path(self.ws).exists())
+        self.assertEqual(len(events.all_events(events.load_events(self.ws))), 2)
+        self.assertFalse(events.events_path(self.ws).exists())
 
         stamp_dir = next(self.backup.glob("*-to-ics"))
         migrate.rollback_ics(self.ws, stamp_dir)
@@ -400,18 +409,18 @@ class MigrateIcsCase(unittest.TestCase):
         )
 
     def test_truncated_vevent_is_rejected_not_empty(self):
-        # 截掉 END:VEVENT：解析必须报错，重建索引不得提交空结果。
+        # 截掉 END:VEVENT：解析必须报错。L1 #414 起 .ics 只是导出出口，索引从 JSC 账本
+        # 重建：坏 .ics 不影响重建，也不会把空结果灌进索引。
         migrate.apply_migration_to_ics(self.ws, self.backup, as_of=self.as_of)
         cal_file = next(ics.calendar_dir(self.ws).glob("*.ics"))
         text = cal_file.read_text(encoding="utf-8")
         cal_file.write_text(text[: text.rindex("END:VEVENT")], encoding="utf-8")
-        idx_before = _sha(calindex.index_path(self.ws))
 
         with self.assertRaises(ics.IcsError):
             ics.load_all_events(self.ws)
-        with self.assertRaises(ics.IcsError):
-            calindex.rebuild(self.ws)
-        self.assertEqual(_sha(calindex.index_path(self.ws)), idx_before, "坏源不得替换旧索引")
+        self.assertEqual(calindex.rebuild(self.ws), 2)
+        self.assertEqual(len(calindex.all_events(self.ws)), 2, "重建不得提交空索引")
+        self.assertEqual(calindex.diff_with_source(self.ws), [])
 
 
 def _golden_routine() -> dict:
