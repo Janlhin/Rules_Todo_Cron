@@ -185,7 +185,13 @@ def _shadow_to_ics(ev: dict[str, Any], existing: dict[str, Any] | None) -> dict[
 
 
 def _remove_stale_year_files(workspace: Path, written: list[Path]) -> None:
-    """完整事件集合写回后，清掉不再有任何事件的旧年份 .ics，避免幽灵事件残留。"""
+    """完整事件集合写回后，清掉不再有任何事件的旧年份 .ics，避免幽灵事件残留。
+
+    ``written`` 为空表示本轮一个年份文件都没写（待写事件集合为空）：这时不清理
+    任何文件，否则空集合会把 ``calendar/*.ics`` 全部删光（#442 第二道拦截）。
+    """
+    if not written:
+        return
     written_names = {p.name for p in written}
     cal = ics.calendar_dir(workspace)
     if not cal.exists():
@@ -356,6 +362,46 @@ def _backfill_titles(envelope: dict[str, Any], truth_by_uid: dict[str, dict[str,
     return filled
 
 
+def _legacy_truth_leftovers(workspace: Path) -> list[str]:
+    """账本之外仍留在磁盘上的旧真相文件（相对路径）；只读探测，不写任何东西。
+
+    已迁移工作区的 ``events.load_events`` 只读 JSCalendar 账本，不再回看
+    ``calendar/*.ics`` 与 ``state/events.json``。这两处还有东西，就说明账本之外
+    仍有用户数据，空账本重建会把它们当陈旧数据清掉（#442）。
+    """
+    leftovers: list[str] = []
+    cal = ics.calendar_dir(workspace)
+    if cal.exists():
+        leftovers.extend(p.relative_to(workspace).as_posix() for p in sorted(cal.glob("*.ics")))
+    shadow_path = events.events_path(workspace)
+    if shadow_path.exists():
+        try:
+            shadow = _read_json(shadow_path)
+        except (OSError, ValueError, TypeError):
+            # 读不懂的旧账本同样算「还有数据」：文件在就不能当空。
+            shadow = None
+        if shadow is None or events.all_events(shadow):
+            leftovers.append(shadow_path.relative_to(workspace).as_posix())
+    return leftovers
+
+
+def _refuse_empty_rebuild(workspace: Path) -> None:
+    """重建源为空而旧数据仍在时拒绝重建（#442）。
+
+    否则 ``write_events(ws, [])`` 不写任何年份文件，紧接着的陈旧年份清理会把
+    ``calendar/*.ics`` 全删光，且命令返回 0——不可逆的数据丢失。
+    """
+    leftovers = _legacy_truth_leftovers(workspace)
+    if not leftovers:
+        return
+    raise ics.IcsError(
+        f"JSCalendar 账本为空，但旧数据仍在：{'、'.join(leftovers)}；"
+        "重建会把它们当陈旧年份清掉，已拒绝。请先恢复账本"
+        "（state/rtc.db 的 events 表或 state/jscalendar.json，可从 state/backup 备份恢复），"
+        "或确认旧文件已废弃后手工移走再重跑 rebuild-ics"
+    )
+
+
 def rebuild_ics_from_shadow(workspace: Path) -> int:
     """幂等：从影子账本整份重建 ``calendar/<YYYY>.ics``，清掉没有事件的陈旧年份文件。
 
@@ -363,6 +409,8 @@ def rebuild_ics_from_shadow(workspace: Path) -> int:
     - 序列化仍走 ``write_events``：临时文件 + ``os.replace`` + 快照 CAS；中途失败
       不留半截 ``.ics``。
     - 重建后刷新索引；连跑两次产出的年份文件字节完全一致。
+    - 重建源（JSCalendar 账本 / 影子账本）为空而旧文件仍在时抛 ``IcsError`` 拒绝
+      重建，什么都不写（#442）。
     """
     envelope = events.load_events(workspace, strict=True)
     existing, snapshot = ics.load_all_events_with_snapshot(workspace)
@@ -371,6 +419,8 @@ def rebuild_ics_from_shadow(workspace: Path) -> int:
     if backfilled:
         events.save_events(workspace, envelope)
     merged = [_shadow_to_ics(ev, by_uid.get(str(ev["uid"]))) for ev in events.all_events(envelope)]
+    if not merged:
+        _refuse_empty_rebuild(workspace)
     written = ics.write_events(workspace, merged, expected_snapshot=snapshot)
     _remove_stale_year_files(workspace, written)
     _calindex().rebuild(workspace)

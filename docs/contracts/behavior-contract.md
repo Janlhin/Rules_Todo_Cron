@@ -165,7 +165,7 @@ tick 之间，`now <= end` 精确比较**必然**失败，窗口永不投递并�
 - **标题与摘要**：`SUMMARY` 取值顺序 `title` → `summary` → `UID`，不再把 UUID 写进标题。12-05 之前的影子账本不存标题，标题只存在于 `.ics` 的 `SUMMARY`：`rebuild-ics` 会把 `SUMMARY` 回填进影子 `title`（已有标题一律不动），对账时空影子标题视为 legacy、不算漂移。
 - **时刻与时区写出**：能加载 IANA 时区时写 `DTSTART;TZID=<IANA>` / `DTEND;TZID=<IANA>`；加载不了（如 Windows 缺 `tzdata`）按该事件固定偏移换算成**正确的 UTC `Z`**。**不允许把墙钟直接当 `Z` 写出去**——那是导入手机日历整体偏 8 小时的根因。
 - **周期事件的日程定义**：`kind=recurring` 的 VEVENT 只表达定义，不写当日 `STATUS` / `X-RTC-STATUS`；一次性事件的 `done` / `cancelled` 仍写 `CONFIRMED` / `CANCELLED`（`done` 不写 `COMPLETED`，见 #169）。当日执行状态留在 `alarms.json` / `history`，不污染日程定义。
-- **条数对账与重建**：`list` / `export` 共用一条读路径（`calendar/*.ics` 在就直扫，否则回退影子账本）。`export` 先对账 `uid` 集合、起止瞬时、标题、`kind`、别名；漂移时退出码 `3` + stderr 逐条列出缺失 / 陈旧条目，**不静默少导**。`rebuild-ics` 从影子整份幂等重建，清掉没有事件的陈旧年份文件，连跑两次产物字节一致。
+- **条数对账与重建**：`list` / `export` 共用一条读路径（`calendar/*.ics` 在就直扫，否则回退影子账本）。`export` 先对账 `uid` 集合、起止瞬时、标题、`kind`、别名；漂移时退出码 `3` + stderr 逐条列出缺失 / 陈旧条目，**不静默少导**。`rebuild-ics` 从影子整份幂等重建，清掉没有事件的陈旧年份文件，连跑两次产物字节一致。重建源（JSCalendar 账本 / 影子账本）为空而 `calendar/*.ics` 或 `state/events.json` 仍有数据时（#442），`rebuild-ics` 拒绝重建：退出码 `3` + stderr 说明原因，`calendar/*.ics` 与 `state/events.json` 字节不变（不静默清空旧日历）；陈旧年份清理在一次都没写出年份文件时同样不删任何文件。
 - **索引一致性**：上述三条写路径后都重建 `state/calendar-index.db`；删掉索引（含 WAL / SHM）后重建，与直扫 `calendar/*.ics` 逐条一致。跨年事件在结束年份文件保留 `X-RTC-CROSS-YEAR` 交叉段，合并查询按 `UID` 去重。
 
 ### 3.4 `due --dry-run`：只读预演（#170）
@@ -522,6 +522,7 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 | `.ics` 双写 / SUMMARY 取 title / TZID / 周期语义 / 对账 / rebuild-ics / 索引一致 | `test_ics_write_path.py` `TestEventDoubleWrite`、`TestSummaryOrder`、`TestTimezoneWrite`、`TestRecurringSemantics`、`TestReconcileAndRebuild`、`TestCalindexConsistency` |
 | 窗口级 `complete` 落账后 `.ics` 同步（一次性窗口投影为 cancelled，UID 不变） | `test_ics_write_path.py` `TestWindowDoubleWrite.test_complete_oneoff_window_reflects_cancelled_and_keeps_uid` |
 | legacy 影子无 title：export 不误报漂移、rebuild-ics 回填标题 | `TestLegacyShadowTitles` |
+| 重建源为空而旧文件仍在：rebuild-ics 拒绝（非 0 + stderr），`calendar/*.ics` 与 `state/events.json` 字节不变（#442） | `test_ics_write_path.py` `TestEmptyLedgerGuard` |
 | 任务库 DB 真相：schema / 迁移 18 行对齐 / 命令面 / 幂等 / 审计 / 导出视图 / 容错 / prep 幂等 / 注入摘要 | `test_tasks_db.py` 各用例 |
 
 ## 7.1 RRULE 周期规则语义（`code/rtc_rrule.py`）
