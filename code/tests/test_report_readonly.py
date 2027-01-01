@@ -71,7 +71,7 @@ class TestReportDoesNotWriteLedger(RtcCase):
         self.assertNotIn(CACHE_NAME, leftover)
         self.assertNotIn(HEALTH_NAME, leftover)
         # 只读命令也不该顺手建业务账本。
-        self.assertNotIn("alarms.json", leftover)
+        self.assertNotIn("rtc.db", leftover)
 
     def test_report_bad_date_does_not_create_ledger(self):
         self.write_routine(base_routine())

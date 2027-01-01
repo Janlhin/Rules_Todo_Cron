@@ -26,6 +26,7 @@ REPO = Path(__file__).resolve().parents[2]
 CODE = REPO / "code"
 sys.path.insert(0, str(CODE))
 import rtc_reschedule  # noqa: E402
+from test_rtc import db_ledger_file  # noqa: E402
 
 RTC = CODE / "rtc.py"
 SH = ZoneInfo("Asia/Shanghai")
@@ -192,8 +193,9 @@ class AckTextRescheduleCase(unittest.TestCase):
         return p.returncode, p.stdout, p.stderr
 
     def state(self) -> dict:
-        p = self.ws / "state" / "alarms.json"
-        return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+        import rtc_db as state_db
+
+        return state_db.read_alarm_state(self.ws, "current") or {}
 
     def window(self, wid: str) -> dict:
         return next((w for w in self.state().get("windows", []) if w["id"] == wid), {})
@@ -246,7 +248,7 @@ class AckTextRescheduleCase(unittest.TestCase):
         self.assertEqual(self.state()["rev"], rev_before)
 
     def test_decimal_reply_does_not_change_schedule_or_ledger(self):
-        paths = [self.ws / "rules" / "routines.json", self.ws / "state" / "alarms.json"]
+        paths = [self.ws / "rules" / "routines.json", db_ledger_file(self.ws)]
         before = [p.read_bytes() for p in paths]
         for text in ("推迟1.5小时", "推迟0.5小时", "推迟1.5分钟", "推迟１．５小时"):
             with self.subTest(text=text):
@@ -257,7 +259,7 @@ class AckTextRescheduleCase(unittest.TestCase):
                 self.assertEqual([p.read_bytes() for p in paths], before)
 
     def test_separator_runs_do_not_change_schedule_or_ledger(self):
-        paths = [self.ws / "rules" / "routines.json", self.ws / "state" / "alarms.json"]
+        paths = [self.ws / "rules" / "routines.json", db_ledger_file(self.ws)]
         before = [p.read_bytes() for p in paths]
         for text in ("推迟1,,5小时", "推迟1。。5小时", "推迟1，。5分钟", "推迟1!?5小时"):
             with self.subTest(text=text):

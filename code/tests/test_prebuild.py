@@ -7,7 +7,7 @@ import json
 import sqlite3
 import unittest
 
-from test_rtc import RtcCase, base_routine
+from test_rtc import RtcCase, base_routine, db_ledger_file  # noqa: E402
 
 
 def routine_with_tz(timezone: str = "Asia/Shanghai", tz_offset: str = "+08:00", **over) -> dict:
@@ -26,8 +26,9 @@ def _ledger_ids(state: dict) -> list[str]:
 
 
 def _next_state(ws) -> dict:
-    p = ws / "state" / "alarms.next.json"
-    return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+    from test_rtc import db_state
+
+    return db_state(ws, "next")
 
 
 class TestPrebuildNextDay(RtcCase):
@@ -48,8 +49,9 @@ class TestPrebuildNextDay(RtcCase):
         self.write_routine(r)
 
     def next_state(self) -> dict:
-        p = self.ws / "state" / "alarms.next.json"
-        return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+        from test_rtc import db_state
+
+        return db_state(self.ws, "next")
 
     def test_plan_at_six_prebuilds_tomorrow_window_pending(self):
         rc, _, _ = self.cli("plan", now="2026-11-19T06:00:00+08:00")
@@ -72,7 +74,7 @@ class TestPrebuildNextDay(RtcCase):
         self.assertEqual(out, "")
         self.assertEqual(self.state()["planDate"], "2026-11-20")
         self.assertEqual(self.window("night")["state"], "pending")
-        self.assertFalse((self.ws / "state" / "alarms.next.json").exists())
+        self.assertFalse(db_ledger_file(self.ws, "next").exists())
 
         rc, out, _ = self.cli("due", now="2026-11-20T00:30:00+08:00")
         self.assertEqual(rc, 0)
@@ -165,7 +167,7 @@ class TestPrebuildDstTransition(RtcCase):
         state = self.state()
         self.assertEqual(state["planDate"], day)
         self.assertEqual(state["generatedBy"], "rtc-plan:prebuilt")
-        self.assertFalse((self.ws / "state" / "alarms.next.json").exists())
+        self.assertFalse(db_ledger_file(self.ws, "next").exists())
         self.assertEqual(_ledger_ids(state), ["dawn"], "激活后账本不丢窗口、也不重复")
         self.assertEqual(self.window("dawn")["state"], "pending")
 

@@ -7,7 +7,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from test_rtc import RtcCase, base_routine, rtc
+from test_rtc import RtcCase, base_routine, rtc  # noqa: E402
 
 
 class _SealCase(RtcCase):
@@ -68,14 +68,14 @@ class TestPostponeSeal(_SealCase):
     def test_rollback_reseals_too(self):
         """回滚后的内容也得盖章：不然「回滚成功」反而留下一条假手改。"""
         rtc.set_workspace(self.ws)
-        orig = rtc.atomic_write
+        orig = rtc.write_alarm_slot
 
-        def conflict(path, *a, **kw):
-            if path == rtc.STATE:
+        def conflict(slot, data, *a, **kw):
+            if slot == "current":
                 raise rtc.Conflict("injected: state changed concurrently")
-            return orig(path, *a, **kw)
+            return orig(slot, data, *a, **kw)
 
-        with patch.object(rtc, "atomic_write", conflict):
+        with patch.object(rtc, "write_alarm_slot", conflict):
             rc = rtc.cmd_postpone(
                 argparse.Namespace(
                     window="wake",
@@ -100,15 +100,15 @@ class TestDisableTransaction(_SealCase):
     def test_disable_rolls_back_routine_on_state_conflict(self):
         rtc.set_workspace(self.ws)
         before = json.loads(self.routine_file().read_text(encoding="utf-8"))
-        orig = rtc.atomic_write
+        orig = rtc.write_alarm_slot
 
-        def conflict(path, *a, **kw):
-            if path == rtc.STATE:
+        def conflict(slot, data, *a, **kw):
+            if slot == "current":
                 raise rtc.Conflict("injected: state changed concurrently")
-            return orig(path, *a, **kw)
+            return orig(slot, data, *a, **kw)
 
         err = io.StringIO()
-        with patch.object(rtc, "atomic_write", conflict), contextlib.redirect_stderr(err):
+        with patch.object(rtc, "write_alarm_slot", conflict), contextlib.redirect_stderr(err):
             rc = rtc.cmd_disable(argparse.Namespace(window="wake", now="2026-11-18T08:00:00+08:00"))
         self.assertEqual(rc, 2)
         self.assertIn("已回滚", err.getvalue())

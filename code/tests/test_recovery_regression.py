@@ -20,6 +20,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "code"))
 import rtc  # noqa: E402
+from test_rtc import db_ledger_file  # noqa: E402
 
 
 def routine() -> dict:
@@ -94,17 +95,23 @@ class RecoveryRegression(unittest.TestCase):
     def test_recovery_write_conflict_keeps_due_contract(self):
         """恢复归档写入撞 rev 冲突时，due 仍应静默退出 0，不能冒出 exit 2。"""
         self.prepare_outage()
-        orig = rtc.atomic_write
+        orig = rtc.write_alarm_slot
 
-        def fake(path, data, expected_rev=None, expected_digest=None):
-            if path == rtc.STATE and any(
+        def fake(slot, data, *, expected_rev=None, expected_digest=None, on_published=None):
+            if slot == "current" and any(
                 h.get("missedReason") == "host_outage" for h in data.get("history", [])
             ):
                 raise rtc.Conflict("injected: recovery write conflict")
-            return orig(path, data, expected_rev, expected_digest)
+            return orig(
+                slot,
+                data,
+                expected_rev=expected_rev,
+                expected_digest=expected_digest,
+                on_published=on_published,
+            )
 
-        rtc.atomic_write = fake
-        self.addCleanup(lambda: setattr(rtc, "atomic_write", orig))
+        rtc.write_alarm_slot = fake
+        self.addCleanup(lambda: setattr(rtc, "write_alarm_slot", orig))
 
         rc, out, err = self.run_due("2026-11-11T09:00:00+08:00")
         self.assertEqual(rc, 0, "冲突时 due 必须退出 0，不能把 Conflict 冒到 main 变成 exit 2")
@@ -115,46 +122,58 @@ class RecoveryRegression(unittest.TestCase):
     def test_recovery_retries_after_archive_conflict(self):
         """归档冲突时账本尚未推进，下一 tick 仍能重试，不能永久丢掉停摆记录。"""
         self.prepare_outage()
-        orig = rtc.atomic_write
+        orig = rtc.write_alarm_slot
 
-        def fake(path, data, expected_rev=None, expected_digest=None):
-            if path == rtc.STATE and any(
+        def fake(slot, data, *, expected_rev=None, expected_digest=None, on_published=None):
+            if slot == "current" and any(
                 h.get("missedReason") == "host_outage" for h in data.get("history", [])
             ):
                 raise rtc.Conflict("injected: recovery write conflict")
-            return orig(path, data, expected_rev, expected_digest)
+            return orig(
+                slot,
+                data,
+                expected_rev=expected_rev,
+                expected_digest=expected_digest,
+                on_published=on_published,
+            )
 
-        rtc.atomic_write = fake
-        self.addCleanup(lambda: setattr(rtc, "atomic_write", orig))
+        rtc.write_alarm_slot = fake
+        self.addCleanup(lambda: setattr(rtc, "write_alarm_slot", orig))
         rc, out, err = self.run_due("2026-11-11T09:00:00+08:00")
         self.assertEqual(rc, 0)
         self.assertEqual(out, "")
         self.assertEqual(self.events("recovery"), [])
-        stale = json.loads(self.ws.joinpath("state", "alarms.json").read_text(encoding="utf-8"))
+        stale = json.loads(db_ledger_file(self.ws).read_text(encoding="utf-8"))
         self.assertEqual(stale["planDate"], "2026-11-09", "归档冲突时 planDate 不应推进")
 
         # 冲突路径不推进 lastOkAt 之外的账本；下一 tick（超过两个 tick）重试成功
-        rtc.atomic_write = orig
+        rtc.write_alarm_slot = orig
         rc, out, err = self.run_due("2026-11-11T09:15:00+08:00")
         self.assertEqual(rc, 0, err)
         self.assertIn("刚恢复", out)
         self.assertEqual(len(self.events("recovery")), 1)
-        state = json.loads(self.ws.joinpath("state", "alarms.json").read_text(encoding="utf-8"))
+        state = json.loads(db_ledger_file(self.ws).read_text(encoding="utf-8"))
         self.assertEqual(state["planDate"], "2026-11-11")
         self.assertTrue(any(h.get("missedReason") == "host_outage" for h in state["history"]))
 
     def test_recovery_notice_survives_later_write_conflict(self):
         """归档已提交后，后续 fire 写入冲突不应吞掉已经落盘的恢复提示。"""
         self.prepare_outage()
-        orig = rtc.atomic_write
+        orig = rtc.write_alarm_slot
 
-        def fake(path, data, expected_rev=None, expected_digest=None):
-            if path == rtc.STATE and any(w.get("state") == "ringing" for w in data.get("windows", [])):
+        def fake(slot, data, *, expected_rev=None, expected_digest=None, on_published=None):
+            if slot == "current" and any(w.get("state") == "ringing" for w in data.get("windows", [])):
                 raise rtc.Conflict("injected: fire write conflict")
-            return orig(path, data, expected_rev, expected_digest)
+            return orig(
+                slot,
+                data,
+                expected_rev=expected_rev,
+                expected_digest=expected_digest,
+                on_published=on_published,
+            )
 
-        rtc.atomic_write = fake
-        self.addCleanup(lambda: setattr(rtc, "atomic_write", orig))
+        rtc.write_alarm_slot = fake
+        self.addCleanup(lambda: setattr(rtc, "write_alarm_slot", orig))
 
         rc, out, err = self.run_due("2026-11-11T12:35:00+08:00")
         self.assertEqual(rc, 0)

@@ -28,6 +28,8 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / "tools" / "sim"))
 
+from test_rtc import db_ledger_file  # noqa: E402
+
 import install  # noqa: E402
 
 
@@ -237,9 +239,7 @@ class SimHorizonTest(unittest.TestCase):
             (ws / "state" / "jscalendar.json").write_text(
                 json.dumps({"events": []}, ensure_ascii=False), encoding="utf-8"
             )
-            (ws / "state" / "alarms.json").write_text(
-                json.dumps({"windows": []}, ensure_ascii=False), encoding="utf-8"
-            )
+            db_ledger_file(ws).write_text(json.dumps({"windows": []}, ensure_ascii=False), encoding="utf-8")
             routine_before = (ws / "rules" / "routines.json").read_bytes()
             out = base / "out"
             proc = subprocess.run(
