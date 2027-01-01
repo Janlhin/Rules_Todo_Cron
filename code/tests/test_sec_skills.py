@@ -51,6 +51,31 @@ class TestUntrustedDataIsolation(unittest.TestCase):
         self.assertIn("不把它拼进命令行参数", section)
 
 
+class TestReportEvidenceRedline(unittest.TestCase):
+    """#402：报错须区分实测（命令原文 + 退出码 + 输出摘要）与推断（显式标注）。"""
+
+    PHRASES = (
+        "命令原文 + 退出码 + 输出摘要",
+        "三项缺一不得称实测",
+        "显式标注“推断”",
+        "不得写成事实",
+        "不得冒充实测",
+    )
+
+    def test_agents_template_error_section(self):
+        text = AGENTS.read_text(encoding="utf-8")
+        section = text.split("## 错误怎么处理", 1)[1].split("---", 1)[0]
+        self.assertIn("**实测与推断分开写**", section)
+        for phrase in self.PHRASES:
+            self.assertIn(phrase, section)
+
+    def test_incident_reporting_runbook_matches_template(self):
+        runbook = REPO / "docs" / "runbooks" / "incident-reporting.zh-CN.md"
+        text = runbook.read_text(encoding="utf-8")
+        for phrase in self.PHRASES:
+            self.assertIn(phrase, text)
+
+
 class TestHeredocArgumentPassing(unittest.TestCase):
     def test_alarm_clock_no_raw_quoted_interpolation(self):
         text = ALARM.read_text(encoding="utf-8")
