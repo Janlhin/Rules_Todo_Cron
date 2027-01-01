@@ -203,9 +203,8 @@ def sync_envelope_to_ics(workspace: Path, envelope: dict[str, Any]) -> int:
     未迁移工作区沿用旧口径：把信封合并进 ``.ics`` 真相层再重建索引。
     """
     if store.is_migrated(workspace):
-        catalog = store.load_catalog(workspace)
-        _calindex().rebuild(workspace)
-        return len(catalog)
+        # rebuild 已从同一账本读出事件并返回条数，不再为取长度额外全量加载一次目录（#436）。
+        return int(_calindex().rebuild(workspace))
     existing, snapshot = ics.load_all_events_with_snapshot(workspace)
     by_uid = {str(e["uid"]): e for e in existing}
     merged = [_shadow_to_ics(ev, by_uid.get(str(ev["uid"]))) for ev in events.all_events(envelope)]
