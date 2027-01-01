@@ -538,6 +538,23 @@ class RecurringRejectedShapeCase(unittest.TestCase):
                 self._assert_unsupported(phrase)
 
 
+class RecurringNeverDowngradedCase(unittest.TestCase):
+    """词表外的周期短语必须整句拒绝，不能丢掉「每…」按一次性登记。"""
+
+    def test_unknown_recurring_phrase_is_refused(self):
+        for phrase in (
+            "每三天早上8点",
+            "每两个月5号8点",
+            "每三周周一早上8点",
+            "每月月末晚上8点",
+            "明天下午3点开会",
+            "12月31日 9点",  # 此前丢掉日期，登记成今天 9 点
+            "2099-06-06 09:00",
+        ):
+            with self.subTest(phrase), self.assertRaises(rtc_nlu.NluError):
+                rtc_nlu.parse_phrase(phrase, NOW, SH, recurring=True)
+
+
 class RecurringDisabledByDefaultCase(unittest.TestCase):
     """入口一次性契约：不开 recurring 开关时，周期短语仍按既有契约拒绝（行为不变）。"""
 

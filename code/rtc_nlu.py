@@ -749,10 +749,11 @@ def parse_phrase(
         recurring_parsed = _match_recurring(text, local_now, zone, phrase)
     else:
         _check_recurring(text)
-        _check_complete_expression(text)
 
     if recurring_parsed is not None:
         return recurring_parsed
+    # 两种模式都要整句消费：「每三天早上8点」不在周期词表里，不能丢掉「每三天」按一次性登记
+    _check_complete_expression(text)
 
     # 相对时长（半小时后 / N 小时后 / N 分钟后）：先落到 UTC 瞬时再加，
     # 避免 DST 边界上按本地墙钟加完再重算偏移导致瞬时漂移。
