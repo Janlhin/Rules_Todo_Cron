@@ -15,6 +15,7 @@ import contextlib
 import io
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -417,7 +418,14 @@ class TestScaffoldWorkspace(unittest.TestCase):
         # 默认数据层：ICS 必须在安装时就迁好，不是等用户再记一条命令。
         ics_files = list((ws / "calendar").glob("*.ics"))
         self.assertTrue(ics_files, "默认安装没有生成 calendar/*.ics")
-        self.assertTrue((ws / "state" / "events.json").is_file(), "迁移后没有影子账本")
+        # L1 #414：安装迁移把窗口投影落进 state/rtc.db 的 events 表，不再落旧影子 events.json。
+        self.assertFalse((ws / "state" / "events.json").exists(), "全新安装不该再落旧影子账本")
+        con = sqlite3.connect(ws / "state" / "rtc.db")
+        try:
+            rows = con.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+        finally:
+            con.close()
+        self.assertGreater(rows, 0, "安装迁移后 rtc.db 的 events 表应有窗口投影事件")
 
     def test_default_git_mirror_is_configured(self):
         """有第二块盘时，默认就写本地 Git 镜像；没有远端也不该假装 push。"""

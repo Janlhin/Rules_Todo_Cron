@@ -31,6 +31,7 @@ sys.path.insert(0, str(REPO / "code"))
 
 import rtc_audit as audit  # noqa: E402
 import rtc_core as core  # noqa: E402
+import rtc_events as events_store  # noqa: E402
 import rtc_jscalendar_store as store  # noqa: E402
 import rtc_migrate as migrate  # noqa: E402
 import rtc_occurrence as occurrence  # noqa: E402
@@ -120,11 +121,10 @@ class SecCase(unittest.TestCase):
             json.dumps(routine or _routine(), ensure_ascii=False, indent=2), encoding="utf-8"
         )
 
-    def write_events(self, events: list[dict]):
-        envelope = {"version": 1, "events": events, "aliases": {}}
-        (self.ws / "state" / "events.json").write_text(
-            json.dumps(envelope, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+    def write_events(self, evs: list[dict]):
+        """种入事件账本：落 JSCalendar 真相（rtc.db 的 events 表），不写 state/events.json。"""
+        envelope = {"version": 1, "events": evs, "aliases": {}}
+        events_store.save_events(self.ws, envelope)
 
     def cli(self, *args: str):
         cmd = [sys.executable, str(RTC), "--workspace", str(self.ws), *args]

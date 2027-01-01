@@ -508,11 +508,15 @@ class TestWindowProjection(unittest.TestCase):
             ws = Path(tmp)
             env = events.empty_envelope()
             with (
-                mock.patch("rtc_events.os.replace", side_effect=OSError("disk full")),
+                mock.patch("rtc_db.os.replace", side_effect=OSError("disk full")),
                 self.assertRaises(OSError),
             ):
                 events.save_events(ws, env)
-            leftovers = [p.name for p in (ws / "state").iterdir() if p.name.startswith(".events.")]
+            leftovers = [
+                p.name
+                for p in (ws / "state").iterdir()
+                if p.name.startswith((".events.", ".jsc.", ".rtc.db."))
+            ]
             self.assertEqual(leftovers, [])
 
 
@@ -565,7 +569,9 @@ class TestMigrationSkeleton(_WorkspaceCase):
         self.write_routine(_fixture_routine())
         bd = self._backup_dir()
         self.migrate_cli("--backup-dir", str(bd), "--apply", "--as-of", FIXTURE_DAY)
-        self.assertTrue((self.ws / "state" / "events.json").exists())
+        # L0：事件落 JSC 账本（rtc.db events 表），旧 state/events.json 不再生成。
+        self.assertEqual(len(events.all_events(events.load_events(self.ws))), 3)
+        self.assertFalse((self.ws / "state" / "events.json").exists())
         backup = sorted(bd.iterdir())[0]
 
         rc, out, err = self.migrate_cli("--rollback", str(backup))
@@ -581,7 +587,9 @@ class TestMigrationSkeleton(_WorkspaceCase):
 
         bd = self._backup_dir()
         self.migrate_cli("--backup-dir", str(bd), "--apply", "--as-of", FIXTURE_DAY)
-        self.assertNotEqual(shadow.read_text(encoding="utf-8"), marker)
+        # 迁移写 JSC 账本，不再改写旧影子文件；回滚仍把备份里的旧影子还原回原位。
+        self.assertEqual(len(events.all_events(events.load_events(self.ws))), 3)
+        self.assertEqual(shadow.read_text(encoding="utf-8"), marker)
         backup = sorted(bd.iterdir())[0]
 
         rc, _, err = self.migrate_cli("--rollback", str(backup))
@@ -621,13 +629,16 @@ class TestMigrationSkeleton(_WorkspaceCase):
         self.assertEqual(rc, 0, err)
 
         self.assertEqual((self.ws / "rules" / "routines.json").read_bytes(), routine_before)
+        # 迁移落账走统一状态库（rtc.db 事件表 + jscalendar.json 镜像）；其它旧账本文件
+        # 不得被迁移改动。
+        written_by_migrate = {"events.json", "rtc.db", "jscalendar.json"}
         after = {
             p.name: hashlib.sha256(p.read_bytes()).hexdigest()
             for p in (self.ws / "state").iterdir()
-            if p.is_file() and p.name != "events.json"
+            if p.is_file() and p.name not in written_by_migrate
         }
         for name, digest in before.items():
-            if name == "events.json":
+            if name in written_by_migrate:
                 continue
             self.assertEqual(after.get(name), digest, f"旧账本文件 {name} 被迁移改动了")
 

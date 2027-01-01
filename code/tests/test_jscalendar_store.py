@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -84,10 +85,22 @@ class StoreRoundtripCase(unittest.TestCase):
         with self.assertRaises(ValueError):
             store.load_store(self.ws, strict=True)
 
-    def test_strict_events_load_rejects_corrupt_legacy_file(self) -> None:
-        path = ev.events_path(self.ws)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("{not json", encoding="utf-8")
+    def test_strict_events_load_rejects_corrupt_db_ledger(self) -> None:
+        # L0 决策：新鲜工作区默认读 rtc.db 的 events 表，旧 state/events.json 不再被读。
+        env = store.empty_envelope()
+        store.upsert_event(env, store.legacy_to_jsc(_legacy_event(), time_zone="Asia/Shanghai"))
+        store.save_store(self.ws, env)
+        legacy = ev.events_path(self.ws)
+        legacy.parent.mkdir(parents=True, exist_ok=True)
+        legacy.write_text("{not json", encoding="utf-8")
+        self.assertEqual([e["uid"] for e in ev.all_events(ev.load_events(self.ws))], [UID])
+
+        con = sqlite3.connect(self.ws / "state" / "rtc.db")
+        try:
+            con.execute("UPDATE events SET raw_json = ?", ("{not json",))
+            con.commit()
+        finally:
+            con.close()
         with self.assertRaises(ValueError):
             ev.load_events(self.ws, strict=True)
         self.assertEqual(ev.all_events(ev.load_events(self.ws)), [])

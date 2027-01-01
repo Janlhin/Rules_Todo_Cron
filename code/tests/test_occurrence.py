@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """L2 P3 下半段：recurring 事件 occurrence 接入 plan/due/ack 的 E2E 回归。
 
-每个用例在临时工作区里用真实 CLI 调 ``code/rtc.py``；事件账本 ``state/events.json``
-按 P1 契约手写。零外部依赖（tzdata 仅测试层补 Windows 时区库）。
+每个用例在临时工作区里用真实 CLI 调 ``code/rtc.py``；事件账本落 JSCalendar 真相
+（``state/rtc.db`` 的 ``events`` 表）按 P1 契约形状种入。零外部依赖（tzdata 仅测试层补
+Windows 时区库）。
 
 覆盖：每周事件跨 3 天各响一次、重复 tick 不重响、ack 只确认当次、COUNT 用尽
 静默、UNTIL 边界、跨年、DST 秋切、状态/类型过滤、坏 RRULE 降级、同键去重、
@@ -27,6 +28,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "code"))
+
+import rtc_events as events  # noqa: E402
 
 RTC = REPO / "code" / "rtc.py"
 REPORT = REPO / "code" / "rtc_report.py"
@@ -101,10 +104,9 @@ class OccurrenceCase(unittest.TestCase):
             json.dumps(routine, ensure_ascii=False, indent=2), encoding="utf-8"
         )
 
-    def write_events(self, events: list[dict[str, object]]):
-        (self.ws / "state" / "events.json").write_text(
-            json.dumps(envelope(events), ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+    def write_events(self, evs: list[dict[str, object]]):
+        """种入事件账本：落 JSCalendar 真相（rtc.db 的 events 表），不写 state/events.json。"""
+        events.save_events(self.ws, envelope(evs))
 
     def cli(self, *args: str, now: str | None = None, report: bool = False):
         exe = str(REPORT) if report else str(RTC)
