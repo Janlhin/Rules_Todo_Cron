@@ -7,7 +7,7 @@ It does not detect outages or repair the scheduler.
 External outage detection remains #25.
 A failed scheduler cannot reliably report itself through the same broken path.
 
-### Record what is known
+## Record what is known
 
 Keep the existing append-only, one-sentence scene -> consequence -> next-action entry in errors.md.
 Separate observed facts from hypotheses.
@@ -23,7 +23,7 @@ Never invent module names.
 A first possible system defect can justify proposing an issue; only a second similar occurrence triggers the separate proposal to create a standing rule.
 Both require human approval before their respective external/policy changes.
 
-### Search, redact and prepare
+## Search, redact and prepare
 
 Search the chosen repository for existing reports first.
 Keep a separate local draft outside runtime state files, even if authentication or network access fails.
@@ -46,7 +46,7 @@ Redact every proposed excerpt before requesting approval.
 Do not attach errors.md or whole state files.
 If necessary evidence cannot be safely redacted, ask the user which private channel to use instead.
 
-### Obtain approval, then submit
+## Obtain approval, then submit
 
 Show the exact destination repository, title, body and each attachment to the user.
 Approval for one draft is not permission for different text, another repository or additional attachments.
@@ -79,7 +79,7 @@ Delivery and outage duration: not checked.
 Next proposed step: inspect a redacted error excerpt.
 No raw workspace files attached.
 
-### Track without rewriting history
+## Track without rewriting history
 
 After a confirmed submission, append a short follow-up with the issue URL and status to errors.md; preserve earlier entries.
 An issue is a tracking item, not proof of a fixed defect.
