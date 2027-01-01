@@ -148,25 +148,15 @@ tick 之间，`now <= end` 精确比较**必然**失败，窗口永不投递并�
 - `--kind <类型>`：按窗口类型精确过滤，取值集合与 `contract/alarm-state.schema.json` 的 `window.type` enum 一致：`fixed` / `oneoff` / `appointment`；`cancelled` 是覆盖在类型之上的粘性状态，不是类型。
 - 两参数同时给为 AND。过滤后空结果退出 `0`（空数组 / 空表），不当错误；非法 `--kind` 退出 `4`，stderr 给出可选类型清单。
 - 不带任何过滤参数时，文本与 `--json` 输出与改前逐字节一致；带过滤时 `--json` 顶层键与条目形状不变，只是条目变少。
-### 3.3 L2 事件台账存储口径（P2 / D-020）
+### 3.3 L2 事件台账存储口径（终态，D-030）
 
-> 状态说明：本节描述 #116 旧 `.ics` 设计层（已随 #117–#124 落 main）。#182 口径：JSCalendar（RFC 8984）对象为模型真相，ICS（RFC 5545）仅作导出/交换出口。P3（PR #229）的 JSCalendar↔ICS 转换、P4（本 PR）的账本替换已落地：迁移后事件定义真相为 `state/jscalendar.json`，旧 `events.json` / `.ics` 归档 `state/legacy/` 且运行时不再读、不再双写。下列 `.ics` 真相表述属旧层历史契约，保留作迁移对照；执行态账本 `alarms.json` 不在事件定义迁移范围。
+> 状态说明：本节是终态口径（D-030，2027-01-01 拍板）。#116 旧 `.ics` 设计层与 #160 的「写路径双写 + `.ics` 对账 + `rebuild-ics` 重建」全部下线，代码按 #412 总账分层删除（L1 #414 → L4 #420）。`.ics` 为源真相、`state/events.json` 影子账本、`state/calendar-index.db` 索引的历史口径见 `docs/decisions/time-and-events.md` D-017 / D-020 / D-021（已被 D-030 收口，旧条目按追加式保留不改）。
 
-- **源真相**：`calendar/<YYYY>.ics`（RFC 5545，UTF-8 无 BOM、CRLF、75 octet 折行）。按事件 `DTSTART` 年份归文件；跨年事件在结束年份文件留一段 `X-RTC-CROSS-YEAR` 交叉引用，合并查询按 `UID` 去重，主记录取开始年份那份。
-- **只读索引**：`state/calendar-index.db` 是派生缓存，不是真相；删除整个库后 `rebuild` 可从全部 `.ics` 零成本重建。索引查询与直扫 `.ics` 逐条对账，字段不一致即以 `.ics` 为准。
-- **冲突口径**：索引与 `.ics` 不一致时**以 `.ics` 为准**；陈旧记录只剔除并往 stderr 留一行可读告警，索引不反向改写 `.ics`，读取路径不做静默重建。
-- **影子派生视图**：`state/events.json` 是面向旧读路径（P3 occurrence 适配器）的派生影子副本，不是真相。`--to-ics --apply` 在写完 `.ics`、重建索引后，**从 `.ics` 逐条重建这份影子视图**，保证适配器读到的核心判定字段与真相一致，不读到迁移前的陈旧快照。影子视图只背 §5c 契约字段；`.ics` 专有扩展（`summary` / `categories` / `tzid` / `unknown` / `crossYear` / `rev` / `dtstamp`）留在真相层，不进派生视图。重建幂等；迁移前已有的影子账本随备份留存，回滚时按 manifest 恢复或删除。
-- **迁移**：`rtc_migrate.py --to-ics` 默认 dry-run；`--apply` 真跑前自动备份（`.ics` 目录、索引、影子账本 + 旧文件快照与哈希 manifest）；写完 `.ics`、重建索引后接着从 `.ics` 重建影子派生视图；重跑幂等（旧 id 命中别名保留原 `UID`，不重生；影子视图事件集合与核心字段不漂移）；`--rollback <备份目录>` 按 manifest 恢复，影子产物一并还原或删除。旧 `routines.json` / `alarms.json` 全程只读，迁移后留在原地，不删不改。
-- **本批边界**：P2 只落地 `.ics` 真相层、索引重建与迁移工具；不改 `plan` / `due` / `ack` 的判定，不做 RRULE 实例展开（P3）、不接 NLU（P4）、不开放 CRUD 命令面（P5）、不做查询筛选与导出命令（P6）。
-
-### 3.3.1 写路径双写与导出对账（#160）
-
-- **双写**：`create` / `edit` / `complete` / `cancel`（含 `--undo`）与窗口级 `set-time` / `add-window --update` / `disable` / `enable` / `postpone` / `cancel` / `complete` 成功落账后，立即把当前视图合并进 `calendar/<YYYY>.ics`（`code/rtc_ics_sync.py`），沿用原 `UID` / 别名，不重生、不换 `UID`。序列化仍走 `rtc_ics.write_events`：临时文件 + `os.replace` + 快照 CAS；失败不留半截 `.ics`。同步失败不回滚已落账的影子账本 / 时刻表，下一次写命令重读后自愈。
-- **标题与摘要**：`SUMMARY` 取值顺序 `title` → `summary` → `UID`，不再把 UUID 写进标题。12-05 之前的影子账本不存标题，标题只存在于 `.ics` 的 `SUMMARY`：`rebuild-ics` 会把 `SUMMARY` 回填进影子 `title`（已有标题一律不动），对账时空影子标题视为 legacy、不算漂移。
-- **时刻与时区写出**：能加载 IANA 时区时写 `DTSTART;TZID=<IANA>` / `DTEND;TZID=<IANA>`；加载不了（如 Windows 缺 `tzdata`）按该事件固定偏移换算成**正确的 UTC `Z`**。**不允许把墙钟直接当 `Z` 写出去**——那是导入手机日历整体偏 8 小时的根因。
-- **周期事件的日程定义**：`kind=recurring` 的 VEVENT 只表达定义，不写当日 `STATUS` / `X-RTC-STATUS`；一次性事件的 `done` / `cancelled` 仍写 `CONFIRMED` / `CANCELLED`（`done` 不写 `COMPLETED`，见 #169）。当日执行状态留在 `alarms.json` / `history`，不污染日程定义。
-- **条数对账与重建**：`list` / `export` 共用一条读路径（`calendar/*.ics` 在就直扫，否则回退影子账本）。`export` 先对账 `uid` 集合、起止瞬时、标题、`kind`、别名；漂移时退出码 `3` + stderr 逐条列出缺失 / 陈旧条目，**不静默少导**。`rebuild-ics` 从影子整份幂等重建，清掉没有事件的陈旧年份文件，连跑两次产物字节一致。
-- **索引一致性**：上述三条写路径后都重建 `state/calendar-index.db`；删掉索引（含 WAL / SHM）后重建，与直扫 `calendar/*.ics` 逐条一致。跨年事件在结束年份文件保留 `X-RTC-CROSS-YEAR` 交叉段，合并查询按 `UID` 去重。
+- **唯一事件模型与真相**：事件定义（一次性 / 周期 / 标题 / `owner` / `deadline` / 提醒策略 / 周期规则）是 JSCalendar（RFC 8984）对象，落在 `state/rtc.db` 的 `events` 表（`raw_json` 保真 + 关键查询列），旧 id ↔ `uid` 别名落 `event_aliases` 表；模型定义见 [time-model.md](time-model.md)。全新工作区默认直接写它，不再要求 `state/legacy/MANIFEST.json` 之类的迁移门控。
+- **删掉的三层**：`state/events.json` 影子账本、`calendar/<YYYY>.ics` 真相层、`state/calendar-index.db`（以及 `rtc.db` 的 `calendar_events` / `calendar_aliases` 表）全部删除；`rtc_migrate.py`（`--to-ics` / `--jsc` / `--rollback` / 日历索引）整块删除，1.0 前不做旧工作区兼容迁移。
+- **窗口投影保留**：`rules/routines.json` 的窗口仍由 `rtc_ics_sync` 投影成 JSC 事件（`list` / `show` / `export` 依赖它看到窗口）；投影只落事件，不改窗口语义。事件写的并发保护是 `rtc.db` 上的库级乐观锁（版本号 CAS），冲突按既有口径退出 `2`。
+- **`.ics` 仅导出出口**：只保留 `export --ics`（契约见 §5d）与 `rtc_tasks.render_vtodo_ics`（任务 VTODO 导出，见 §5h）。运行时不再写任何 `calendar/*.ics`，不再做影子账本 ↔ `.ics` 对账，`rebuild-ics` 子命令下线（顶层子命令 41 → 40，只减不增，其余子命令名 / 参数 / 退出码 / stdout 语义不变）。
+- **运行账本**：当天/次日窗口账本、意图、投递回执、审计、时基留痕、执行历史、统计索引同样只落 `state/rtc.db`；旧状态文件停写停读，口径见 [state-rtc-db.md](state-rtc-db.md)。
 
 ### 3.4 `due --dry-run`：只读预演（#170）
 
@@ -255,9 +245,9 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 - **时钟不可用不算宿主停摆**：`due` 因 `rtc_clock.ClockUnavailable` 退出 3 的 tick 必须在 `state/clock-failures.json` 留证据（`pending=true`、`count`、`failures[].lastHeartbeatAttemptAt/lastHeartbeatOkAt`）；**不得使用本机墙钟时间戳**，也不得改动账本/心跳/审计。下一个成功取时的 tick 带 `clock_fault=True` 进入恢复判定：照常补建当天计划，但 `detect_outage` 返回 false，不归档 `host_outage`、不输出「刚恢复」、不记 `recovery` 事件、不触发 `rtc_wake` / 模型唤醒；判定走完后清 `pending`，用可信 `now` 写 `resolvedAt` 保留证据。`rtc_wake` / `rtc_due_wake` 也必须在时钟故障待处理时跳过；bootstrap 接力只认最近 1 小时内的 `recovery` 事件，旧事件不得再次唤醒。`rtc_wake.py`（due 入口）对「`rc==3` 且 stderr 精确含 `拒绝使用本机时间：外部 NTP 不可用`」改判为静默成功退出 0（stdout 空、本地 stderr 留诊断、保留 `clock-failures.json` 证据与 `pending`），避免 `failure_deliver=weixin` 把瞬时 NTP 故障推到微信；其他真实脚本错误仍保持非 0 与失败通知，不改任何 Hermes job 的 `failure_deliver`。
 - **零系统设置唤醒**：扩展现有 `rtc-due`（不装登录任务、不加 cron/常驻进程、不改系统设置）；只有本次 due 新产生 `recovery` 事件才走 `rtc_wake.py` → Hermes 非交互入口。费用护栏：健康 tick 0 次模型调用；同一停摆 identity 只调用 1 次（成功或失败都记 `model_call`，不重试）；新停摆才允许再次调用；空素材绝不启模型；默认单日上限 3 次（`RTC_WAKE_DAILY_CAP`，0 关闭）；`state/wake-calls.jsonl` 只记元数据不记 prompt/素材/回复；子进程隐藏（Windows `CREATE_NO_WINDOW`）、带超时、fail-open 不影响 due stdout/退出码；锁防重叠。
 
-## 5c. 审计日志契约（`state/audit.jsonl`）
+## 5c. 审计日志契约（`rtc.db` 的 `audit_events` 表）
 
-- **定位**：JSON Lines、一行一条、**只追加**的事件溯源流，用于事后追溯与按时点回放重建。它与 `state/history.db` 分工不同：history.db 是可删可重建的派生执行索引（参与统计聚合）；audit.jsonl 落盘后既有行**永不重写、永不删除、永不原地修改**。v1 统一信封（`schemaVersion` / `id` / `timestamp` / `severityText` / `severityNumber` / `body` / `component` / `attributes`）见 [logging-contract.md](logging-contract.md)；本节字段表为旧顶层键口径，读取侧在信封与旧键之间双向投影。
+- **定位**：一行一条、**只追加**的事件溯源流（落在 `state/rtc.db` 的 `audit_events` 表；`state/audit.jsonl` 已停写停读，见 [state-rtc-db.md](state-rtc-db.md)），用于事后追溯与按时点回放重建。它与执行历史（`rtc.db` 的 `history_*` 表）分工不同：历史是可删可重建的派生执行索引（参与统计聚合）；审计行落库后既有行**永不重写、永不删除、永不原地修改**。v1 统一信封（`schemaVersion` / `id` / `timestamp` / `severityText` / `severityNumber` / `body` / `component` / `attributes`）见 [logging-contract.md](logging-contract.md)；本节字段表为旧顶层键口径，读取侧在信封与旧键之间双向投影。
 - **谁写**：任何一次让 `rules/routines.json` 或 `state/alarms.json` 内容发生变化的成功写操作，都必须落一条记录。覆盖：`add` / `edit` / `set-time` / `postpone` / `cancel` / `complete` / `disable` / `enable` / `remove-window`（时刻表侧），`plan` 账本生成、`due-fire` / `due-missed`、`ack` / `snooze` / `check` / `cancel` / `cancel-undo` / `complete` / `disable`（账本侧），以及预排激活、恢复归档、自愈恢复底稿、过期一次性清理。纯文件搬运不记：备份、剪枝归档、快照导出、投递回执、指标库。
 - **字段**：
 
@@ -275,11 +265,11 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 - **失败不阻断**：审计写失败只打 stderr 一行，绝不冒泡成 Traceback、不影响主操作——审计不参与判定（与心跳、history.db 同一口径）。
 - **回放边界**：`replay_state` / `replay_routine` 是纯函数，按 `ts <= 截止时点` 折叠事件流重建当时账本/时刻表。审计流不是真相源；回放只用于核对与追溯（撰写时点以 `alarms.json` / `routines.json` 为账本，2026-12-21 并库后运行账本统一收 `state/rtc.db`，见 `docs/state-rtc-db.md`）。命令行暴露方式本批未加（仅库函数），后续若开放只允许给已有命令加参数，不新增子命令。
 - **隐私**：记录不含个人信息、绝对路径、token；`target` 只用逻辑 id。
-- **轮转与压缩**：当前 `audit.jsonl` 达到 8 MiB（可用环境变量 `RTC_AUDIT_MAX_BYTES` 覆盖，0 = 禁用）后，在下一次追加前持同一把写锁压缩归档到 `state/archive/audit-<UTC时间戳>-<内容哈希8位>.jsonl.gz`，再用空文件原子替换当前文件。归档分片按文件名升序排列；`read_events()` 与回放会自动串上旧分片，不因轮转断档。压缩/归档失败时保留当前文件继续写，不丢审计行。轮转不删除历史分片，不改变既有行内容。
+- **轮转与压缩**：已随文件流下线（D-030）——旧 `state/audit.jsonl` 上的 8 MiB 轮转与 gzip 归档分片（#367）不再产生；`audit_events` 表默认保留全量行，表级容量 / 归档策略另立提案，不在本契约范围。
 
-## 5c.1 时基回读审计（`state/time-read.jsonl`，issue #208）
+## 5c.1 时基回读审计（`rtc.db` 的 `time_read_events` 表，issue #208）
 
-- **定位**：JSON Lines、一行一条、**只追加**的时基留痕流，回答「这一轮判断时间依据的是哪个时刻、从哪来、偏差多少、谁触发的」。与 `audit.jsonl` 同源：append-only、原子单行、失败不阻断、读取容错（缺文件 / 坏行跳过，统计与播报不许崩）。
+- **定位**：一行一条、**只追加**的时基留痕流（落在 `state/rtc.db` 的 `time_read_events` 表；`state/time-read.jsonl` 已停写停读），回答「这一轮判断时间依据的是哪个时刻、从哪来、偏差多少、谁触发的」。与审计同口径：append-only、原子单行、失败不阻断、读取容错（缺表 / 坏行跳过，统计与播报不许崩）。
 - **谁写**：`rtc.py now` 每调用一次自动追加一条 `source=rtc_now`；非 rtc_now 的时间事实（含违规）只能走 `rtc.py time-read` 登记，**不允许模型直接写日志文件**。
 - **字段**：
 
@@ -364,29 +354,29 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 2. 阶梯列表不含到点本身；是否要把「到点」作为最后一个显式阶梯点，待裁决。
 3. 同一窗口同时配 `preRemind` 与 `ddlLadder`、同一 tick 命中多个候选时，优先级：阶梯 > 提前提醒 > 普通到点；同类取离现在最近的点。
 
-## 5g. L2 事件模型契约（P1 影子账本）
+## 5g. L2 事件模型契约（字段口径）
 
-> 状态：P1 离线投影已落地。本节旧口径「P2 起 `.ics` 为源真相」已被 #182 取代——模型真相是 JSCalendar 对象，ICS 只是出口。#182 P3（#229）、P4（本 PR）落地后：迁移工作区事件定义真相为 `state/jscalendar.json`，旧 `events.json` 影子视图归档 `state/legacy/`；执行态真相仍是旧 `routines.json` / `alarms.json`。字段口径在 #182 后续分期不轻易推翻。
+> 状态：本节字段口径沿用（事件一等公民字段、投影规则、UID 取舍）；真值层改口见 §3.3 与 D-030——事件定义真相是 `state/rtc.db` 的 `events` / `event_aliases` 表（JSCalendar 对象），`.ics` 只是导出出口；`state/events.json` 影子账本、`state/legacy/` 迁移归档与 `rtc_migrate.py` 已随 D-030 下线。执行态（`state` / `ackedAt` / `missedReason` / `fireCount`）仍属运行账本，落 `rtc.db` 的 `alarm_slots` 等表。
 
-- 事件一等公民字段：`uid`（RFC 5545 §3.8.4.7 风格，UUIDv4 + `@rtc-kit` 后缀；改期、取消、状态迁移都不换）、`kind`（`once` / `recurring`）、`start` / `end`（带偏移 ISO 8601）、`rrule`（RFC 5545 标准字符串，一次性为 `null`，不另造自研 DSL）、`owner`（默认 `self`；替别人记 `other:<name>`，事件级字段）、`deadline`（可空日期）、`status`（`scheduled` / `ringing` / `done` / `cancelled` / `missed`）、`reminderPolicy`（`preRemind` / `ddlLadder` / `snooze` 预留为 `null`，P5 接入）、`aliases`（旧 id / ocid 列表）。`.ics` 往返字段：`summary`（标题）、`categories`（分类）、`tzid`（事件级 IANA 时区名）、`dtstamp`（修订时间戳）、`unknown`（不认识属性的开放兜底对象）、`rev`（修订号）、`crossYear`（跨年标记）；P1 投影除 `summary` / `dtstamp` / `rev=0` 外均为 `null`，形状以 `contract/event.schema.json` 为准。
+- 事件一等公民字段：`uid`（RFC 5545 §3.8.4.7 风格，UUIDv4 + `@rtc-kit` 后缀；改期、取消、状态迁移都不换）、`kind`（`once` / `recurring`）、`start` / `end`（带偏移 ISO 8601）、`rrule`（RFC 5545 标准字符串，一次性为 `null`，不另造自研 DSL）、`owner`（默认 `self`；替别人记 `other:<name>`，事件级字段）、`deadline`（可空日期）、`status`（`scheduled` / `ringing` / `done` / `cancelled` / `missed`）、`reminderPolicy`（`preRemind` / `ddlLadder` / `snooze` 预留为 `null`，P5 接入）、`aliases`（旧 id / ocid 列表）。导出 / 修订字段（原 `.ics` 往返字段）：`summary`（标题）、`categories`（分类）、`tzid`（事件级 IANA 时区名）、`dtstamp`（修订时间戳）、`unknown`（不认识属性的开放兜底对象）、`rev`（修订号）、`crossYear`（跨年标记）；P1 投影除 `summary` / `dtstamp` / `rev=0` 外均为 `null`，形状以 `contract/event.schema.json` 为准。
 - 投影口径：旧 `oneOff` → `once`；周期窗口 → `recurring`，RRULE 由 `dateTypes` 生成（workday → `FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR`，weekend → `SA,SU`，两者皆无 → `FREQ=DAILY`，`validUntil` → `UNTIL`）；`dueDate` → `deadline`。`UNTIL` 按事件时区产出 **date-time**（当日 `23:59:59` + 偏移），不用 date-only——否则展开器兜成当天 `00:00:00`，截止日当天晚间实例会被误判过期。旧账本 state 映射：`pending→scheduled`、`ringing→ringing`、`acked/delivered→done`、`cancelled→cancelled`、`missed→missed`、`skipped→scheduled`。
-- `rev` 口径：事件每次写操作 +1，新建/投影为 0；序列化进 `.ics` 的 `X-RTC-REV` 并在索引层同步；不从旧账本 `seq` 继承（兼容读取由 `aliases` 承担）。
+- `rev` 口径：事件每次写操作 +1，新建/投影为 0；导出 `.ics` 时写进 `X-RTC-REV`（不再有索引层与 `state/calendar-index.db` 同步）；不从旧账本 `seq` 继承（兼容读取由 `aliases` 承担）。
 - `end` 缺省时长（A5）：`end` 缺省默认与 `start` 同刻（零时长事件），不在适配器里藏默认分钟数；旧窗口 `end` 缺省同样回退 `start`。
-- `.ics` 往返边界（A6）：`createdAt` / `updatedAt` / `source` 是本地投影留痕，**不随 `.ics` 走**；交换格式只带 RFC `DTSTAMP`（修订时间戳）与 `X-RTC-REV`；`source`（`routineId` / `ledgerDate`）属内部溯源，不进 `.ics` 属性。
-- UID 算法取舍（A7）：P1 不收敛新旧两套算法。新层 `uid` 是 UUIDv4 + `@rtc-kit` 的稳定身份；旧 `ocid` / `id` 进 `aliases` 兼容读取；旧导出的 `id-<开始时间>@rtc-kit` 回退算法只作兼容读取，P2 `.ics` 改读新模型后统一使用新 `uid`。
-- 真相边界：撰写时点 P1 以旧 `rules/routines.json` + `state/alarms.json` 为唯一真相，`events.json` 是派生影子副本，**派生永不反写真相**（沿用 §五 规则 1）；此后经 #182 P4（JSCalendar 对象）与 2026-12-21 并库（`state/rtc.db`），事件定义与运行账本真相见 `docs/state-rtc-db.md`，派生不反写真相的规则不变。迁移只读旧文件，不回写；影子视图由 `.ics` 重建，同样不反向回写 `.ics` 或旧文件。
-- 迁移四条性质（#182 P4，`rtc_migrate.py --jsc`，原 rtc_jscalendar_migrate.py 已并入）：默认 dry-run；真跑落 JSC 账本并非破坏归档 `state/legacy/`（manifest 留源文件哈希）；幂等（重跑不重复归档、产物稳定）；回滚是归档的逆操作（按 manifest 把旧副本复制回原位，删 JSC 账本与归档清单）。旧 `rtc_migrate.py --to-ics` 仅作用于未迁移工作区的历史迁移脚本。
-- 热路径边界：`rtc_events` / `rtc_migrate` **不得**被 `plan` / `due` / `ack` tick 路径 import；有静态断言测试守住。
-- 旧命令面零改动：`status` / `history` / `schedule` / `due` / `rtc_report.py`（早报素材脚本，不是 `rtc.py` 子命令） 的 stdout + stderr + 退出码，迁移前后逐字节一致（golden 用例按 SHA256 比对）。P2 另补空工作区（无 `events.json` / 无 `calendar/`）五条命令与 `origin/main` 基线的 SHA256 golden 对照；CI 浅克隆拿不到 main ref 时退化为当前 code 两遍自比。
+- 导出边界（A6）：`createdAt` / `updatedAt` / `source` 是本地投影留痕，**不随 `.ics` 走**；导出只带 RFC `DTSTAMP`（修订时间戳）与 `X-RTC-REV`；`source`（`routineId` / `ledgerDate`）属内部溯源，不进 `.ics` 属性。
+- UID 算法取舍（A7）：事件 `uid` 是 UUIDv4 + `@rtc-kit` 的稳定身份；旧 `ocid` / `id` 进 `aliases` 作兼容读取；旧导出的 `id-<开始时间>@rtc-kit` 回退算法不再使用，事件统一使用新 `uid`，旧 id 只经 `aliases` 命中。
+- 真相边界：事件定义与运行账本的唯一真相是 `state/rtc.db`（事件为 `events` / `event_aliases` 表里的 JSCalendar 对象，运行账本为 `alarm_slots` 等表），见 §3.3 与 [state-rtc-db.md](state-rtc-db.md)；「何时响」仍是 `rules/routines.json`。**派生永不反写真相**（沿用 §五 规则 1）：窗口 → JSC 投影、`.ics` 导出、`state/export/tasks.md`、`state/metrics.sql` 都只是派生方向，不回写账本。
+- 无迁移工具（D-030）：`rtc_migrate.py` 的 `--jsc` / `--to-ics` / `--rollback` 与 `state/legacy/` 归档一并删除；全新工作区默认直接写 `rtc.db` 的 `events` / `event_aliases`，不需要 `state/legacy/MANIFEST.json` 门控。1.0 前不做旧工作区兼容迁移。
+- 热路径边界：`rtc_events` **不得**被 `plan` / `due` / `ack` tick 路径 import；有静态断言测试守住。
+- 旧命令面零改动：`status` / `history` / `schedule` / `due` / `rtc_report.py`（早报素材脚本，不是 `rtc.py` 子命令） 的 stdout + stderr + 退出码，改造前后逐字节一致（golden 用例按 SHA256 比对）；空工作区五条命令另有 golden 对照（CI 浅克隆拿不到 main ref 时退化为当前 code 两遍自比）。
 
 ## 5d. L2 事件 CRUD 与提醒策略契约（P5）
 
-> 状态：P5 落地事件级写命令；occurrence 粒度完成 / 平移留 P3；事件定义真相为 JSC 对象（#182 P4），`.ics` 只是按需再生成的导出出口；自然语言短语解析经 P4 `create --when` 接入。本章节命令面在后续 phase 只增不改旧语义。
+> 状态：P5 落地事件级写命令；occurrence 粒度完成 / 平移留 P3；事件定义真相是 `state/rtc.db` 的 `events` / `event_aliases` 表（JSCalendar 对象，见 §3.3），`.ics` 只是按需再生成的导出出口；自然语言短语解析经 P4 `create --when` 接入。本章节命令面在后续 phase 只增不改旧语义。
 
 ### 5d.1 命令面（事件级，结构化参数）
 
 - `create`：新建一条事件。两条参数路径二选一：① 结构化参数 `--start` / `--end`（带偏移 ISO 8601）、`--rrule`（RFC 5545 字符串，省略 = 一次性）；② `--when "<中文短语>"`（交 `rtc_nlu` 确定性解析，零模型）。两条路径同时给退出 `3`，不静默取其一。其余参数：`--title`（必填）、`--owner`（默认 `self`，替别人记 `other:<name>`）、`--deadline`（`YYYY-MM-DD`，可空）、`--pre-remind N`、`--ddl-ladder N`（可重复）、`--snooze N`、`--uid`（幂等重放用，缺省自动生成）、`--now`。校验不通过退出 `3`；同 uid 已存在则幂等返回 `0`，不产生第二条、不涨审计 / history。
-- 解析器映射口径（P4 接 create）：解析器输出 `dtstart`（tz-aware datetime），落账为 `event.start = parsed.dtstart.isoformat()`；`end` 按默认窗口宽度（4 分钟）派生，结构化路径仍以入参为准。`dtstart` 与契约字段 `start` 是命名差异、不是语义冲突；契约不迁就解析器改名，解析器也不反改影子账本字段。不支持 / 词表外短语沿用解析器既有出口，退出 `2`，不接 LLM、不偷偷降级。
+- 解析器映射口径（P4 接 create）：解析器输出 `dtstart`（tz-aware datetime），落账为 `event.start = parsed.dtstart.isoformat()`；`end` 按默认窗口宽度（4 分钟）派生，结构化路径仍以入参为准。`dtstart` 与契约字段 `start` 是命名差异、不是语义冲突；契约不迁就解析器改名，解析器也不反改事件账本字段。不支持 / 词表外短语沿用解析器既有出口，退出 `2`，不接 LLM、不偷偷降级。
 - `edit`：按 `--uid` 或 `--alias`（旧 id / 别名）局部更新；只改给了的参数，未给的字段保持原样。改完整包过事件契约；找不到事件退出 `4`。
 - `complete`：`--uid` / `--alias` 把事件标 `done`；已是 `done` 时幂等返回 `0`，不重复留痕。occurrence 粒度的「只完成这一次」留 P3 接线。
 - `cancel`：窗口级取消行为一字不变；`--uid` / `--alias` 取消事件，`done` / `missed` 终态不可再取消（退出 `4`）。`--undo` 撤销当天的事件取消（见 5d.3）。
@@ -395,7 +385,7 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 ### 5d.2 写操作留痕与并发
 
 - 每个写命令成功后落一条审计（`action` + `target` + `old` / `new` + `actor` + `source`），并写一条 history 事件；审计 / history 失败不阻断主流程，只在 stderr 打一行（沿用 #110 口径）。
-- 并发守卫：读账本时记内容摘要，写盘前在排他锁内复核摘要；被别人改过就抛 `Conflict`（退出 `2`），磁盘内容不被静默覆盖。`events.json` 写临时文件后原子替换，半写 / 坏写可由加载层兜底识别。
+- 并发守卫：事件账本落 `state/rtc.db`，读时取版本号、写前在库级乐观锁（版本号 CAS）内复核；被别人改过就抛 `Conflict`（退出 `2`），已有内容不被静默覆盖。
 - 审计动作名：`create` / `edit` / `complete` / `cancel` / `cancel-undo`；`source` 前缀 `event:`。
 
 ### 5d.3 撤销（undo）口径
@@ -414,7 +404,7 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 
 ### 5d.5 边界与缺口
 
-- `create` / `edit` / `complete` / `cancel` 落事件账本：已迁移工作区真相是 `state/jscalendar.json`（JSCalendar 对象，#182 P4），写后刷新派生日历索引；`calendar/*.ics` 只是按需再生成的导出出口，运行时不再双写。
+- `create` / `edit` / `complete` / `cancel` 落事件账本：唯一真相是 `state/rtc.db` 的 `events` / `event_aliases` 表（JSCalendar 对象，§3.3）；写完不再同步任何 `.ics` 或日历索引，`.ics` 只在 `export --ics` 时按需生成。
 - `once` 与 `recurring` 事件均由 occurrence 适配层投影进当天 plan；`complete` / `cancel` 仍是事件级状态，后续 occurrence 分粒度待接线。
 - NLU 短语经 `create --when` 接入（P4）；事件命令层不做 occurrence 展开，`recurring` 事件的 plan/due 联动由 P3 适配层负责。
 
@@ -427,7 +417,7 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 
 ## 5d. L2 P6 查询契约（`list` / `show` / `export`）
 
-> 只读视图：不写任何状态文件，不接 plan/due/ack 判定。事件来源是事件账本（已迁移工作区为 JSC 对象 `state/jscalendar.json`，未迁移回退 `state/events.json` 影子视图），旧窗口来源沿用 `history.db` 既有读路径。
+> 只读视图：不写任何状态文件，不接 plan/due/ack 判定。事件来源是 `rtc.db` 的 `events` / `event_aliases` 表（JSCalendar 对象，含 `routines.json` 窗口经投影出来的事件，见 §3.3），不再有影子视图回退；旧窗口来源沿用执行历史读路径（`rtc.db` 的 `history_*` 表）。
 
 - 区间三选一（互斥）：`--date YYYY-MM-DD` / `--year YYYY` / `--from A --to B`；缺区间、给两种区间、日期非法或 `--from` 晚于 `--to` → 退出 `4`，stdout 为空，诊断走 stderr。
 - 筛选（多条件 AND）：`--q <关键词>` 大小写不敏感子串匹配——事件检索 uid / owner / 别名 / 来源 routineId / 前向兼容标题字段，旧窗口检索 window_id / label / missed；中文按原字符、不分词。`--kind once|recurring` 精确匹配；`--owner self|other:<name>` 精确匹配。非法取值 → 退出 `4`。
@@ -436,14 +426,14 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 - 空结果退出 `0`（空数组），不当错误；`--json` 纯 JSON 到 stdout，诊断只走 stderr。
 - `show <uid|旧id>`：先按 uid 命中，未中再查别名表；按**事件定义**返回，不展开 occurrence；找不到退出 `4`、stdout 为空。
 - 性能：筛选在事件定义层做，命中后再展开实例；单次查询实例条数预算 `2000`，超限退出 `4` 并提示收窄范围，不卡死、不静默截断；引擎侧另有 `MAX_OCCURRENCES` / `MAX_SCAN_YEARS` 双硬上限兜底死循环。
-- `export --ics`：序列化 / 折行 / 转义 / 跨年分组全部复用 P2 `rtc_ics.py`，命令层只做路径路由；不给路径整份日历走 stdout，`.ics` 结尾写单文件，其余按目录落 `<YYYY>.ics`；无可导出事件退出 `4`。`.ics` 是按需再生成的导出出口，真相在事件账本；旧 `.ics` 合并 / 对账口径随迁移收口（`rebuild-ics` 收口）。
-- 旧命令面零改动：`status` / `history` / `schedule` / `due` / `rtc_report.py` 在无 `events.json` 的工作区上与 P1 基线逐字节一致（SHA256 diff=0）。
+- `export --ics`：事件 `.ics` 的**唯一导出命令**。序列化 / 折行 / 转义 / 跨年分组全部复用 `rtc_ics` 导出栈，命令层只做路径路由，三种输出：① 不给路径——整份日历走 stdout（纯 `.ics` 正文，不掺日志行）；② 路径以 `.ics` 结尾——全部事件写进这一个文件；③ 其余路径按目录处理——按 `DTSTART` 年份落 `<YYYY>.ics`（跨年事件在相邻年份各留一段交叉段）。**退出码**：`0` 成功；`4` 没有任何可导出事件（不写半截日历，诊断走 stderr）；`3` 原为「`.ics` 与影子账本对账漂移」（#160 双真相层对账），随影子账本与旧对账一起下线（D-030），终态导出不再产生 `3`。命令只读事件账本与 `rules/routines.json`，不写任何状态文件。`.ics` 是导出格式，不是内部真相——真相是 `rtc.db` 的 JSCalendar 对象（见 [time-model.md](time-model.md)、[ics-contract.md](ics-contract.md)）。任务 VTODO 的 `.ics` 走 `rtc tasks export --ics`（§5h）。
+- 旧命令面零改动：`status` / `history` / `schedule` / `due` / `rtc_report.py` 的 stdout + stderr + 退出码与改造前逐字节一致（SHA256 diff=0）。
 
 ### 5d.1 与 #112 的筛选语义对齐
 
 `list` 的筛选语义与 #112（`history` / `schedule` / `stats` 的 `--q` / `--kind`）对齐：关键词大小写不敏感子串、多条件 AND；两边实现待 #112 收敛后合并到同一匹配函数。P6 事件侧 `--kind` 取值为事件枚举 `once` / `recurring`；旧窗口行由 `type` 映射（`oneoff` / `appointment` → `once`，其余 → `recurring`）。
 
-## 5h. 任务清单：`state/rtc.db` 的 `tasks` 表为唯一真相（`state/tasks.db` 为兼容镜像），`state/export/tasks.md` 为只读导出视图（#146 / #384）
+## 5h. 任务清单：`state/rtc.db` 的 `tasks` 表为唯一真相，`state/export/tasks.md` 为只读导出视图（#146 / #384）
 
 - **真相在库**：任务身份、标题、日期、时刻、分类、状态、完成时间全部落在 SQLite 表 `tasks`（沿用宿主既有字段与约束）；
 - **只读导出缓存（#384）**：导出视图由代码每次写库后从库重新生成到 `state/export/tasks.md`（**不再放工作区根**），写完置只读（下次覆盖前临时去只读位、写完恢复）；安装器不再在工作区根生成 `tasks.md`。人可读、**不要手改**——手改不回写库，下次导出即被覆盖。
@@ -455,13 +445,13 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 - **同日重试幂等**：`prep` 在库里查实例 ID；已存在（含当天已勾完归档）就不再生成。`done` / `skipped` 的模板视为对模板本身的处置，不生成当天实例。
 - **漏日**：只生成“当天”实例，不补昨天或更早；`prep --date` 只用于显式补当天/测试，不批量回填。
 - **预生成未来（#254）**：`rtc tasks prep --days N`（默认 1；`tasks-prep --days N` 兼容入口同）从当天起连续生成未来 N 天的每日固定实例（`N=2` 即今天 + 明天），每天幂等；与 `--date` 互斥（`--date` 只接受 `--days 1`）。
-- **写入原子与审计**：一次写操作一个 `BEGIN IMMEDIATE` 事务，失败整体回滚；审计走 `state/audit.jsonl` 只追加流（按既有契约审计失败只打 stderr，不阻断主操作）。原子边界是 DB 事务提交：先提交库，再补审计。
+- **写入原子与审计**：一次写操作一个 `BEGIN IMMEDIATE` 事务，失败整体回滚；审计走只追加审计流（`rtc.db` 的 `audit_events`，见 §5c；审计失败只打 stderr，不阻断主操作）。原子边界是 DB 事务提交：先提交库，再补审计。
 - **迁移导入**：`rtc tasks migrate [--dry-run]` 把旧工作区根 `tasks.md` 里缺失的条目幂等导入 DB；同 id 保留 DB 行（尤其已完成项不被覆盖），重复执行不重复插入，不删除任何既有宿主数据；非 dry-run 导入成功后把旧工作区根 `tasks.md` 归档到 `state/legacy/tasks.md`（重名加时间戳），工作区根不再留可手写的清单。旧文件仍在时每次导出在 stderr 提示去处（导出本身不擅自搬动旧文件）。
 - **删除**：`delete` 硬删除（不保留墓碑）；想留痕就用 `skipped`，别抹掉已有的进展记录。
 - **不是提醒**：每日固定项只进任务清单，不建 `routines.json` 窗口；需要固定时刻响铃的，仍走 `add-window`。
 - **done 增量导出（#246）**：`tasks done` 优先在现有导出视图 `state/export/tasks.md` 上移除该任务行（分区空了补「（无）」），不重读全表；文件缺失或 Today 标题过期时回退全量 `export_markdown()`；已是完成态不再重写视图。
 - **定期清理（#249）**：`rtc tasks prune --older-than N [--dry-run]` 删除 N 天前完成/跳过的任务（按 `done_ts` / `updated_ts` 日期），**open 一律不动**；`--dry-run` 只列 id 不删；删除行摘要记入审计 `tasks-prune`；`list --status open` / `--json` 用于只看未完成。
-- **VTODO 导出（#275）**：`rtc tasks export --ics [路径]` 只读导出全 `VTODO` 的 `.ics`（带路径写文件，省略路径写 stdout；不带 `--ics` 的 `export` 仍生成只读缓存 `state/export/tasks.md`）。映射：`open→NEEDS-ACTION`、`done→COMPLETED`（带 `COMPLETED` 时间）、`skipped→CANCELLED`；`UID:<id>@rtc-kit`、`DUE;VALUE=DATE`、`CATEGORIES`、`DTSTAMP`；`td-daily-*` 模板输出 `RRULE:FREQ=DAILY`，已有模板的 `td-YYYYMMDD-daily-*` 实例不重复导出。只读派生出口：不写库、不回导、不碰 `calendar/*.ics`。
+- **VTODO 导出（#275）**：`rtc tasks export --ics [路径]` 只读导出全 `VTODO` 的 `.ics`（带路径写文件，省略路径写 stdout；不带 `--ics` 的 `export` 仍生成只读缓存 `state/export/tasks.md`）。映射：`open→NEEDS-ACTION`、`done→COMPLETED`（带 `COMPLETED` 时间）、`skipped→CANCELLED`；`UID:<id>@rtc-kit`、`DUE;VALUE=DATE`、`CATEGORIES`、`DTSTAMP`；`td-daily-*` 模板输出 `RRULE:FREQ=DAILY`，已有模板的 `td-YYYYMMDD-daily-*` 实例不重复导出。只读派生出口：不写库、不回导、不往工作区写 `.ics`；与 `export --ics` 并列为 `.ics` 仅有的两个出口（D-030）。
 
 ## 6. 三条硬规矩（跨类型）
 
@@ -505,10 +495,9 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 | snooze 必带出至少一次后续响铃（次数耗尽时抬预算、未耗尽不动、幂等不重复抬） | `test_snooze_budget.py` `TestSnoozeFireBudget` |
 | 并发写不覆盖 | `TestPostponeRollbackPreservesConcurrentEdit`、`TestLockOwnership` |
 | 重启后按 `planDate` 补建 | `TestMainlineRegression` |
-| L2 P1 事件投影 / 别名 / 迁移四条性质 | `test_events_p1.py` 的 `TestWindowProjection`、`TestMigrationSkeleton` |
+| L2 P1 事件投影 / 别名 | `test_events_p1.py` 的 `TestWindowProjection` |
 | `UNTIL` 为 date-time，截止日当天晚间实例仍在窗口内 | `TestWindowProjection.test_until_is_date_time_and_keeps_last_day_evening` |
 | 往返七字段过契约；`rev` 重入 +1、JSON 往返守恒、负 `rev` 被拒 | `TestEventSchema.test_roundtrip_fields_validate`、`TestWindowProjection.test_rev_increments_on_reupsert_and_survives_round_trip`、`TestEventSchema.test_rejects_negative_rev` |
-| 迁移前后五条旧命令逐字节一致 | `TestGoldenRegression.test_five_commands_byte_identical_after_migration` |
 | tick 热路径不 import 事件栈 | `TestHotPathImportGuard` |
 | 未落地 cancel / ack 意图 → due 不响 + 节流告警 + status 点名 | `TestIntentGuard` |
 | L2 P6 区间（日 / 年 / 区间）与跨年两侧归属 | `test_query_p6.py` 的 `TestListScopes` |
@@ -519,9 +508,6 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 | L2 P6 五条旧命令对 P1 基线逐字节一致 | `TestOldCommandsByteIdentical` |
 | L2 P6 `.ics` 导出：按年分组 / 单文件 / stdout / 空结果 rc=4 | `TestExport.test_export_dir_year_files_roundtrip`、`test_export_single_file_holds_all_events`、`test_export_stdout_pure_calendar`、`test_export_empty_workspace_rc4` |
 | L2 P6 导出 CRLF、75 octet 折行与转义读回一致 | `TestExport.test_ics_uses_crlf_and_folds_long_lines` |
-| `.ics` 双写 / SUMMARY 取 title / TZID / 周期语义 / 对账 / rebuild-ics / 索引一致 | `test_ics_write_path.py` `TestEventDoubleWrite`、`TestSummaryOrder`、`TestTimezoneWrite`、`TestRecurringSemantics`、`TestReconcileAndRebuild`、`TestCalindexConsistency` |
-| 窗口级 `complete` 落账后 `.ics` 同步（一次性窗口投影为 cancelled，UID 不变） | `test_ics_write_path.py` `TestWindowDoubleWrite.test_complete_oneoff_window_reflects_cancelled_and_keeps_uid` |
-| legacy 影子无 title：export 不误报漂移、rebuild-ics 回填标题 | `TestLegacyShadowTitles` |
 | 任务库 DB 真相：schema / 迁移 18 行对齐 / 命令面 / 幂等 / 审计 / 导出视图 / 容错 / prep 幂等 / 注入摘要 | `test_tasks_db.py` 各用例 |
 
 ## 7.1 RRULE 周期规则语义（`code/rtc_rrule.py`）
@@ -562,14 +548,14 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 
 ## 7.2 occurrence 实例化与去重（`code/rtc_occurrence.py`）
 
-P3 下半段把影子事件账本里 `kind=recurring` 的事件实例化进当天账本，供既有 plan / due / ack 机器判定；`once` 事件仍走旧 `routines.json` 链路，本模块不投影。
+P3 下半段把事件账本（`rtc.db` 的 `events` 表里的 JSCalendar 对象，D-030）里 `kind=recurring` 的事件实例化进当天账本，供既有 plan / due / ack 机器判定；`once` 事件仍走旧 `routines.json` 链路，本模块不投影。
 
 ### 接入口径
 
 - 适配层唯一入口 `occurrence_windows(workspace, tz, day, now, errors=...)`；`rtc_core` 只调本模块，不直接 import `rtc_events` / `rtc_rrule`（热路径守卫口径见 P1 测试 `TestHotPathImportGuard`）。
 - 只展开当天半开区间 `[00:00, 24:00)` 内的 occurrence，不无限展开；`COUNT` / `UNTIL` 沿用引擎全局预算，不从当天重新计数。
 - 事件账本内部去重键 = `(uid, occurrence start)`；同一事件同一天多条实例按起点区分。
-- 跨源去重（迁移期旧 `routines.json` 窗口与投影事件并存）：在 `rtc_core` 装配层按 `(旧 id / 别名, 日期, 起点时刻)` 比对；事件窗口 `label`（= 事件 `aliases[0]`）命中旧窗口 `id` / `label` 且当天起点时刻相同，认定是同一事项——保留旧窗口、丢弃该事件 occurrence。身份对不上的两条窗口即使同时刻也不去重。
+- 跨源去重（`routines.json` 窗口与投影事件并存）：在 `rtc_core` 装配层按 `(旧 id / 别名, 日期, 起点时刻)` 比对；事件窗口 `label`（= 事件 `aliases[0]`）命中旧窗口 `id` / `label` 且当天起点时刻相同，认定是同一事项——保留旧窗口、丢弃该事件 occurrence。身份对不上的两条窗口即使同时刻也不去重。
 - 账本窗口身份：`id` = uid 去掉 `@rtc-kit` 后缀的 slug；`ocid` = `<slug>@YYYY-MM-DD`；确认 / 归档走既有 ocid 机器。
 - 状态过滤：仅 `scheduled` / `ringing` 实例化；`done` / `cancelled` / `missed` 跳过。
 - 时区：事件 `start` 自带偏移则沿用；朴素时刻挂工作区时区。产出 `start` / `end` 一律带偏移，不写裸 naive。
@@ -583,11 +569,11 @@ P3 下半段把影子事件账本里 `kind=recurring` 的事件实例化进当�
 
 ### 兼容红线
 
-工作区没有 `events.json`（或空信封）时，`plan / due / ack / status / history / schedule / rtc_report.py` 输出与基线逐字节一致；既有测试一条不改全绿。
+工作区没有事件（或空信封）时，`plan / due / ack / status / history / schedule / rtc_report.py` 输出与基线逐字节一致；既有测试一条不改全绿。
 
 ### 已知缺口
 
-- occurrence 级取消 / 改期（单条 occurrence 推迟、取消）未接；旧 routine 与事件账本的别名映射全量对齐、以及读切换阶段的跨源合并，留待后续阶段；当前跨源去重只认 `aliases[0]` ↔ 旧窗口 `id` / `label` 这一条链。
+- occurrence 级取消 / 改期（单条 occurrence 推迟、取消）未接；旧 routine 与事件账本的别名映射全量对齐留待后续阶段；当前跨源去重只认 `aliases[0]` ↔ 旧窗口 `id` / `label` 这一条链。
 - 带固定偏移的事件时刻不跟随工作区 ZoneInfo 的 DST 切换；朴素时刻挂 ZoneInfo 的路径才跟随秋切 / 春切。
 
 ## 8. 明确不做
