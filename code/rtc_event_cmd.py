@@ -30,8 +30,9 @@ import sqlite3
 import sys
 from copy import deepcopy
 from datetime import date, datetime, timedelta, tzinfo
+from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import rtc_audit as audit
 import rtc_core as core
@@ -225,15 +226,23 @@ def _policy_from_args(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+@lru_cache(maxsize=1)
+def _event_schema() -> dict[str, Any] | None:
+    """契约文件只读一次；宿主没带契约文件时返回 None。"""
+    try:
+        return cast("dict[str, Any]", json.loads(EVENT_SCHEMA.read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        return None
+
+
 def _validate_envelope(envelope: dict[str, Any]) -> None:
     """整包过 event schema；解释器没装 jsonschema / 宿主没带契约文件时跳过。"""
     try:
         import jsonschema
     except ImportError:
         return
-    try:
-        schema = json.loads(EVENT_SCHEMA.read_text(encoding="utf-8"))
-    except OSError:
+    schema = _event_schema()
+    if schema is None:
         return
     validator = jsonschema.Draft202012Validator(
         schema, format_checker=jsonschema.Draft202012Validator.FORMAT_CHECKER
@@ -241,6 +250,24 @@ def _validate_envelope(envelope: dict[str, Any]) -> None:
     errs = list(validator.iter_errors(envelope))
     if errs:
         raise core.Validation(f"事件不符合契约：{errs[0].message}")
+
+
+def _validate_single_event(event: dict[str, Any]) -> None:
+    """单事件过契约的 ``#/$defs/event`` 子模式，不复制 / 不校验整封账本（#432）。"""
+    try:
+        import jsonschema
+    except ImportError:
+        return
+    schema = _event_schema()
+    if schema is None:
+        return
+    validator = jsonschema.Draft202012Validator(
+        {"$defs": schema["$defs"], "$ref": "#/$defs/event"},
+        format_checker=jsonschema.Draft202012Validator.FORMAT_CHECKER,
+    )
+    err = next(validator.iter_errors(event), None)
+    if err is not None:
+        raise core.Validation(f"事件不符合契约：{err.message}")
 
 
 def _resolve_event(envelope: dict[str, Any], uid: str | None, alias: str | None) -> dict[str, Any] | None:
@@ -422,10 +449,7 @@ def cmd_event_create(args: argparse.Namespace) -> int:
     if rrule and zone_key and start.utcoffset() == start.astimezone(tz).utcoffset():
         event["tzid"] = zone_key
 
-    candidate = deepcopy(envelope)
-    events.upsert_event(candidate, event)
-    _validate_envelope(candidate)
-
+    _validate_single_event(event)
     events.upsert_event(envelope, event)
     _save_envelope(ws, envelope, digest)
     _sync_ics(ws, envelope)

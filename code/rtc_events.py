@@ -23,6 +23,7 @@ import json
 import os
 import tempfile
 import uuid
+from collections import OrderedDict
 from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any
@@ -315,6 +316,30 @@ def _routine_timezone(workspace: Path) -> str:
     return "Asia/Shanghai"
 
 
+#: 严格读 → 写回的账本交接缓存（#432）：``load_events(strict=True)`` 已经过
+#: ``load_store(strict=True)`` 全库校验与旧字典投影，``save_events`` 在库/镜像
+#: 指纹未变时复用该结果，避免同一调用链重复读库、重复校验与重复建投影键。
+_LOADED_SNAPSHOT_MAX = 4
+_LOADED_SNAPSHOTS: OrderedDict[
+    int, tuple[dict[str, Any], tuple[tuple[int, int], ...], dict[str, Any], dict[str, str]]
+] = OrderedDict()
+
+
+def _store_sig(workspace: Path) -> tuple[tuple[int, int], ...]:
+    """统一库与 JSON 镜像的轻量指纹（大小 + mtime_ns），变了就回退严格重读。"""
+    import rtc_db as state_db
+    import rtc_jscalendar_store as store
+
+    sig: list[tuple[int, int]] = []
+    for path in (state_db.db_path(workspace), store.store_path(workspace)):
+        try:
+            st = path.stat()
+            sig.append((st.st_size, st.st_mtime_ns))
+        except OSError:
+            sig.append((-1, -1))
+    return tuple(sig)
+
+
 def load_events(workspace: Path, *, strict: bool = False) -> dict[str, Any]:
     """读影子账本；文件缺失 / 损坏 / 形状不对时返回空信封，绝不抛栈给调用方。
 
@@ -325,11 +350,18 @@ def load_events(workspace: Path, *, strict: bool = False) -> dict[str, Any]:
     import rtc_jscalendar_store as store
 
     if store.is_migrated(workspace):
+        jsc_env = store.load_store(workspace, strict=strict)
         env = empty_envelope()
-        env["events"] = store.load_catalog(workspace, strict=strict)
+        env["events"] = [store.jsc_to_legacy(ev) for ev in store.all_events(jsc_env)]
         for ev in env["events"]:
             for alias in ev.get("aliases") or []:
                 env["aliases"][str(alias)] = str(ev["uid"])
+        if strict:
+            keys = {str(ev["uid"]): store.legacy_dict_key(ev) for ev in env["events"]}
+            _LOADED_SNAPSHOTS[id(env)] = (env, _store_sig(workspace), jsc_env, keys)
+            _LOADED_SNAPSHOTS.move_to_end(id(env))
+            while len(_LOADED_SNAPSHOTS) > _LOADED_SNAPSHOT_MAX:
+                _LOADED_SNAPSHOTS.popitem(last=False)
         return env
 
     path = events_path(workspace)
@@ -487,26 +519,43 @@ def save_events(workspace: Path, envelope: dict[str, Any]) -> None:
     import rtc_jscalendar_store as store
 
     if store.is_migrated(workspace):
-        jsc_env = store.load_store(workspace, strict=True)
-        baseline = {str(ev["uid"]): store.jsc_to_legacy(ev) for ev in store.all_events(jsc_env)}
+        # 命中严格读交接缓存且库/镜像未变：复用已校验账本与投影键（#432）。
+        hit = _LOADED_SNAPSHOTS.get(id(envelope))
+        if hit is not None and hit[0] is envelope and hit[1] == _store_sig(workspace):
+            _, _, jsc_env, known_keys = _LOADED_SNAPSHOTS.pop(id(envelope))
+        else:
+            jsc_env = store.load_store(workspace, strict=True)
+            known_keys = None
+        # 一次建 uid 索引，替代逐条 get_event / upsert_event 的线性扫描（#432）。
+        by_uid = store.uid_index(jsc_env)
+        dirty = known_keys is None
         for old in all_events(envelope):
             uid = str(old["uid"])
-            orig = store.get_event(jsc_env, uid)
-            base = baseline.get(uid)
-            if orig is not None and base is not None:
-                if old == base:
+            orig = by_uid.get(uid)
+            if orig is not None:
+                # 未变更事件直接跳过，baseline 只在实际变更 uid 上计算（#432）。
+                old_key = store.legacy_dict_key(old)
+                expected = known_keys.get(uid) if known_keys is not None else None
+                if old_key == (expected if expected is not None else store.legacy_projection_key(orig)):
                     continue
+                base = store.jsc_to_legacy(orig)
                 try:
-                    store.upsert_event(jsc_env, _patch_jsc_event(orig, base, old))
+                    patched = _patch_jsc_event(orig, base, old)
                 except Exception as e:
                     raise ValueError(f"事件 {uid!r} 写回 JSCalendar 失败：{e}") from e
+                store.upsert_indexed(by_uid, jsc_env, patched)
+                dirty = True
             else:
                 time_zone = str(old.get("tzid") or _routine_timezone(workspace))
                 try:
-                    store.upsert_event(jsc_env, store.legacy_to_jsc(old, time_zone=time_zone))
+                    created = store.legacy_to_jsc(old, time_zone=time_zone)
                 except Exception as e:
                     raise ValueError(f"事件 {uid!r} 转 JSCalendar 失败：{e}") from e
-        store.save_store(workspace, jsc_env)
+                store.upsert_indexed(by_uid, jsc_env, created)
+                dirty = True
+        # 严格交接命中且无任何事件变更：账本与镜像已是最新，跳过空事务与镜像重写（#432）。
+        if dirty:
+            store.save_store(workspace, jsc_env)
         return
 
     envelope["generatedAt"] = rtc_clock.now().astimezone().isoformat()
