@@ -27,7 +27,7 @@ sys.path.insert(0, str(REPO / "code"))
 
 import rtc_clock  # noqa: E402
 import rtc_core as core  # noqa: E402
-from test_rtc import RTC, RtcCase, base_routine  # noqa: E402
+from test_rtc import RTC, RtcCase, base_routine, db_ledger_file  # noqa: E402
 
 # 进程内直调 core.main：--now 门禁只认进程环境里的 RTC_TEST。
 os.environ.setdefault("RTC_TEST", "1")
@@ -94,7 +94,7 @@ class TestFakeTimeGate(RtcCase):
         self.assertIn("拒绝使用伪造时间", p.stderr)
         self.assertEqual(p.stdout, "")
         # 拒绝路径零写入：账本 / 历史 / 审计都不该落盘。
-        self.assertFalse((self.ws / "state" / "alarms.json").exists())
+        self.assertFalse(db_ledger_file(self.ws).exists())
         self.assertFalse((self.ws / "state" / "history.db").exists())
 
 
@@ -213,7 +213,7 @@ class TestFailClose(RtcCase, FakeClockMixin):
         self.assertTrue(any("未校准" in w for w in data["warnings"]))
 
     def test_write_plan_fails_closed_when_clock_unavailable(self):
-        alarms = self.ws / "state" / "alarms.json"
+        alarms = db_ledger_file(self.ws)
         before = alarms.read_bytes() if alarms.exists() else None
         with mock.patch.object(rtc_clock, "now", side_effect=rtc_clock.ClockUnavailable("no source")):
             rc, _, err = _run_main(["--workspace", str(self.ws), "plan"])

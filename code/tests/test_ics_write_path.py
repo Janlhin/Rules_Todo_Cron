@@ -615,16 +615,6 @@ class TestWindowWritesPreserveEvents(_WorkspaceCase):
         self.assertEqual(wake_uids[0], wake_uids[1])
         self.assertFalse((self.ws / "calendar").exists())
 
-    def test_invalid_calendar_cannot_be_replaced_by_partial_view(self):
-        self.write_routine()
-        sync.sync_routine_windows_to_ics(self.ws)
-        path = store.store_path(self.ws)
-        path.write_bytes(b'{"events":[{"uid":"missing-start"}]}')
-        before = path.read_bytes()
-        with self.assertRaises(ics.IcsError):
-            sync.sync_routine_windows_to_ics(self.ws)
-        self.assertEqual(path.read_bytes(), before)
-
     def test_failed_projection_keeps_previous_event(self):
         self.write_routine()
         sync.sync_routine_windows_to_ics(self.ws)

@@ -20,7 +20,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "code"))
 
 import rtc_core as core  # noqa: E402
-from test_rtc import ENV, RtcCase, base_routine  # noqa: E402
+from test_rtc import ENV, RtcCase, base_routine, db_ledger_file  # noqa: E402
 
 RTC_PLAN = REPO / "code" / "rtc_plan.py"
 
@@ -84,7 +84,7 @@ class TestPlanEntry(RtcCase):
         rc, _, err = self.run_entry()
         self.assertNotEqual(rc, 0)
         self.assertIn("找不到时刻表", err)
-        self.assertFalse((self.ws / "state" / "alarms.json").exists(), "校验失败不该落账本")
+        self.assertFalse(db_ledger_file(self.ws).exists(), "校验失败不该落账本")
 
     def test_delegates_plan_not_due(self):
         """入口 argv 固定是 plan：账本由 plan 生成，而不是 due 投递后的状态。"""

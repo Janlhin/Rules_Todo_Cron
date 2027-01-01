@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 
-from test_rtc import RtcCase, base_routine
+from test_rtc import RtcCase, base_routine  # noqa: E402
 
 
 class TestCheckup(RtcCase):

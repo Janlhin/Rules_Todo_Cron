@@ -119,8 +119,9 @@ class Issue248Case(unittest.TestCase):
     def plan(self, now: str) -> list[dict[str, object]]:
         rc, _, err = self.cli("plan", "--now", now)
         self.assertEqual(rc, 0, err)
-        path = self.ws / "state" / "alarms.json"
-        return list(json.loads(path.read_text(encoding="utf-8")).get("windows", []))
+        from test_rtc import db_state
+
+        return list(db_state(self.ws).get("windows", []))
 
     def due(self, now: str) -> tuple[int, str, str]:
         return self.cli("due", "--now", now)

@@ -20,7 +20,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "code"))
 
-from test_rtc import _CLOCK_STATE_FILES, RtcCase, base_routine  # noqa: E402
+from test_rtc import _CLOCK_STATE_FILES, RtcCase, base_routine, db_insert_events, db_ledger_file  # noqa: E402
 
 
 class TestContextStatus(RtcCase):
@@ -40,10 +40,10 @@ class TestContextStatus(RtcCase):
         self.cli("plan", now=now)
 
     def _insert_recovery_event(self, ts: str) -> None:
-        con = sqlite3.connect(self.ws / "state" / "history.db")
+        con = sqlite3.connect(self.ws / "state" / "rtc.db")
         try:
             con.execute(
-                "INSERT INTO events (ts, date, window_id, item_id, kind, from_date, to_date, "
+                "INSERT INTO history_events (ts, date, window_id, item_id, kind, from_date, to_date, "
                 "note, actor, source) VALUES (?, ?, ?, ?, 'recovery', NULL, NULL, ?, ?, ?)",
                 (ts, ts[:10], "system", None, "host outage recovered", "system", "recovery"),
             )
@@ -70,9 +70,7 @@ class TestContextStatus(RtcCase):
         morning["state"] = "missed"
         morning["fireCount"] = 2
         morning["missedReason"] = "window_expired"
-        (self.ws / "state" / "alarms.json").write_text(
-            json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        db_ledger_file(self.ws).write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
         rc, out, err = self._context()
         self.assertEqual(rc, 0, err)
         self.assertIn("[RTC 欠账] 1 条未确认", out)
@@ -87,7 +85,15 @@ class TestContextStatus(RtcCase):
 
     def test_corrupt_ledger_still_answers_time(self):
         self.write_routine(base_routine())
-        (self.ws / "state" / "alarms.json").write_text("{ broken", encoding="utf-8")
+        from test_rtc import db_write_state
+
+        db_write_state(self.ws, {"rev": 1, "windows": []})
+        con = sqlite3.connect(self.ws / "state" / "rtc.db")
+        try:
+            con.execute("UPDATE alarm_slots SET payload='{ broken' WHERE slot='current'")
+            con.commit()
+        finally:
+            con.close()
         rc, out, err = self._context()
         self.assertEqual(rc, 0, err)
         self.assertTrue(out.splitlines()[0].startswith("[RTC 时间]"))
@@ -95,7 +101,6 @@ class TestContextStatus(RtcCase):
 
     def test_delivery_latest_valid_and_bad_row_skipped(self):
         self._plan_two_windows()
-        log = self.ws / "state" / "delivery.log"
         ok_row = {
             "at": "2026-12-05T08:00:00+08:00",
             "window": "wake",
@@ -110,14 +115,13 @@ class TestContextStatus(RtcCase):
             "result": "fail",
             "error": "iLink ret=-2 session not ready",
         }
-        log.write_text(
-            json.dumps(ok_row, ensure_ascii=False)
-            + "\n"
-            + "{ this is not json\n"
-            + json.dumps(fail_row, ensure_ascii=False)
-            + "\n",
-            encoding="utf-8",
-        )
+        db_insert_events(self.ws, "delivery_receipts", [ok_row, fail_row])
+        con = sqlite3.connect(self.ws / "state" / "rtc.db")
+        try:
+            con.execute("INSERT INTO delivery_receipts(payload) VALUES('{ this is not json')")
+            con.commit()
+        finally:
+            con.close()
         rc, out, err = self._context()
         self.assertEqual(rc, 0, err)
         self.assertIn("2026-12-05T08:05:00+08:00", out)
@@ -152,9 +156,7 @@ class TestContextStatus(RtcCase):
         self._plan_two_windows()
         state = self.state()
         state["planDate"] = "2026-12-03"
-        (self.ws / "state" / "alarms.json").write_text(
-            json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        db_ledger_file(self.ws).write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
         (self.ws / "state" / "heartbeat.json").write_text(
             json.dumps(
                 {
@@ -205,7 +207,6 @@ class TestContextStatus(RtcCase):
 
     def test_context_readonly_after_plan(self):
         self._plan_two_windows()
-        log = self.ws / "state" / "delivery.log"
         readonly_row = {
             "at": "2026-12-05T08:00:00+08:00",
             "window": "wake",
@@ -213,10 +214,7 @@ class TestContextStatus(RtcCase):
             "result": "ok",
             "error": None,
         }
-        log.write_text(
-            json.dumps(readonly_row, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
+        db_insert_events(self.ws, "delivery_receipts", [readonly_row])
         self._insert_recovery_event("2026-12-05T09:00:00+08:00")
         before = {
             str(p.relative_to(self.ws)): p.read_bytes()

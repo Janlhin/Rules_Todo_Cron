@@ -10,7 +10,7 @@
 
 import json
 
-from test_rtc import RtcCase, base_routine, rtc
+from test_rtc import RtcCase, base_routine, db_snapshot_file, rtc  # noqa: E402
 
 
 def _two_window_routine() -> dict:
@@ -51,7 +51,7 @@ class TestSuccessivePostponeSnapshot(RtcCase):
         rtc.set_workspace(self.ws)
 
     def _snap(self) -> dict:
-        p = rtc.SCHEDULE_DIR / f"{self.DAY}.json"
+        p = db_snapshot_file(self.ws, self.DAY)
         return json.loads(p.read_text(encoding="utf-8"))
 
     def _ids(self) -> list[str]:
@@ -99,7 +99,7 @@ class TestSuccessivePostponeSnapshot(RtcCase):
 
     def test_rebuild_keeps_unrelated_results(self):
         """重建剩余计划快照时，已有的无关 results 不得被清空。"""
-        snap_path = rtc.SCHEDULE_DIR / f"{self.DAY}.json"
+        snap_path = db_snapshot_file(self.ws, self.DAY)
         snap = json.loads(snap_path.read_text(encoding="utf-8"))
         snap["results"] = {"peer": {"state": "pending", "fires": 0, "ackedAt": None, "missedReason": None}}
         snap_path.write_text(json.dumps(snap, ensure_ascii=False, indent=2), encoding="utf-8")

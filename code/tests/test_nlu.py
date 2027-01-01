@@ -27,6 +27,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "code"))
 
 import rtc_nlu  # noqa: E402
+from test_rtc import db_ledger_file  # noqa: E402
 
 SH = ZoneInfo("Asia/Shanghai")
 NY = ZoneInfo("America/New_York")
@@ -848,7 +849,7 @@ class RecurringEntryRegressionCase(unittest.TestCase):
     def _check_occurrence(self, ws: Path, title: str, day: str, clock: str, *, should_fire: bool) -> None:
         plan = self._cli(ws, "plan", "--now", f"{day}T06:00:00+08:00")
         self.assertEqual(plan.returncode, 0, plan.stderr)
-        state = json.loads((ws / "state" / "alarms.json").read_text(encoding="utf-8"))
+        state = json.loads(db_ledger_file(ws).read_text(encoding="utf-8"))
         wins = [w for w in state.get("windows", []) if w.get("label") == title]
         due = self._cli(ws, "due", "--now", f"{day}T{clock}:00+08:00")
         self.assertEqual(due.returncode, 0, due.stderr)

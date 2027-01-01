@@ -70,10 +70,9 @@ class AckPolicyCase(RtcCase):
         self.write_routine(_three_window_routine())
 
     def audit_events(self) -> list[dict]:
-        p = self.ws / "state" / "audit.jsonl"
-        if not p.exists():
-            return []
-        return [json.loads(line) for line in p.read_text(encoding="utf-8").splitlines()]
+        import rtc_db as state_db
+
+        return state_db.read_audit(self.ws)
 
     def events_for(self, wid: str) -> list[dict]:
         return [e for e in self.audit_events() if e.get("target") == wid]

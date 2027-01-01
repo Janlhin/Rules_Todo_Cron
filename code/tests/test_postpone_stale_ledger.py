@@ -14,7 +14,7 @@ import json
 import os
 from unittest.mock import patch
 
-from test_rtc import RtcCase, base_routine, rtc
+from test_rtc import RtcCase, base_routine, db_ledger_file, db_snapshot_file, rtc  # noqa: E402
 
 # 进程内直调 rtc.main：--now 门禁只认进程环境里的 RTC_TEST。
 os.environ.setdefault("RTC_TEST", "1")
@@ -58,8 +58,8 @@ class TestStaleLedgerUntouched(RtcCase):
 
     def test_stale_ledger_keeps_yesterday_state_and_snapshot_byte_identical(self):
         """旧账的 occurrence 与当天快照必须逐字节不变（issue #87 第 2 条）。"""
-        state_before = rtc.STATE.read_bytes()
-        snap_before = (rtc.SCHEDULE_DIR / "2026-11-18.json").read_bytes()
+        state_before = db_ledger_file(self.ws).read_bytes()
+        snap_before = (db_snapshot_file(self.ws, "2026-11-18")).read_bytes()
 
         rc, out, err = self.cli(
             "postpone",
@@ -75,19 +75,19 @@ class TestStaleLedgerUntouched(RtcCase):
         self.assertIn("未改动当日条目", err)
 
         self.assertEqual(
-            rtc.STATE.read_bytes(),
+            db_ledger_file(self.ws).read_bytes(),
             state_before,
             "前一天账本逐字节不变：旧 occurrence 不能被改成 skipped",
         )
         self.assertEqual(
-            (rtc.SCHEDULE_DIR / "2026-11-18.json").read_bytes(),
+            (db_snapshot_file(self.ws, "2026-11-18")).read_bytes(),
             snap_before,
             "前一天快照逐字节不变：不能回头重写昨天的安排",
         )
         audit = self.window("audit")
         self.assertEqual(audit["state"], "pending", "旧账里的 audit 仍是待响")
         self.assertFalse(
-            (rtc.SCHEDULE_DIR / "2026-11-19.json").exists(),
+            (db_snapshot_file(self.ws, "2026-11-19")).exists(),
             "schedule-only 推迟不得凭空生成今天的快照",
         )
 
@@ -99,7 +99,7 @@ class TestStaleLedgerUntouched(RtcCase):
 
     def test_missing_ledger_stays_schedule_only(self):
         """没有账本时沿用既有 schedule-only 语义：不造账本 / 快照 / 历史事件。"""
-        rtc.STATE.unlink(missing_ok=True)
+        db_ledger_file(self.ws).unlink(missing_ok=True)
         rc, out, err = self.cli(
             "postpone",
             "--window",
@@ -110,13 +110,13 @@ class TestStaleLedgerUntouched(RtcCase):
         )
         self.assertEqual(rc, 0)
         self.assertEqual(out, "")
-        self.assertFalse(rtc.STATE.exists(), "缺账本时不得补造一条今日账本")
-        self.assertFalse((rtc.SCHEDULE_DIR / "2026-11-19.json").exists())
+        self.assertFalse(db_ledger_file(self.ws).exists(), "缺账本时不得补造一条今日账本")
+        self.assertFalse((db_snapshot_file(self.ws, "2026-11-19")).exists())
         self.assertNotIn("partially applied", err)
 
     def test_missing_ledger_stderr_states_no_occurrence_updated(self):
         """审计建议：无当日账本时 stderr 必须明说未更新任何当日 occurrence。"""
-        rtc.STATE.unlink(missing_ok=True)
+        db_ledger_file(self.ws).unlink(missing_ok=True)
         rc, out, err = self.cli(
             "postpone",
             "--window",
@@ -129,12 +129,12 @@ class TestStaleLedgerUntouched(RtcCase):
         self.assertIn("未更新任何当日 occurrence", err)
         self.assertIn("不隐式跑 plan", err)
         self.assertNotIn("partially applied", err)
-        self.assertFalse(rtc.STATE.exists(), "不得补造今日账本")
-        self.assertFalse((rtc.SCHEDULE_DIR / "2026-11-19.json").exists(), "不得造今日快照")
+        self.assertFalse(db_ledger_file(self.ws).exists(), "不得补造今日账本")
+        self.assertFalse((db_snapshot_file(self.ws, "2026-11-19")).exists(), "不得造今日快照")
 
     def test_today_plan_appearing_after_stale_preflight_is_updated(self):
         """旧账在 preflight 通过后被今日 plan 替换：reload 重新检查日期，按今日账本更新。"""
-        snap_18_before = (rtc.SCHEDULE_DIR / "2026-11-18.json").read_bytes()
+        snap_18_before = (db_snapshot_file(self.ws, "2026-11-18")).read_bytes()
         original = rtc.atomic_write
 
         def interleave(path, *a, **kw):
@@ -143,7 +143,9 @@ class TestStaleLedgerUntouched(RtcCase):
                 # 时刻表已提交；此刻模拟并发 plan 生成今日账本（11-19）。
                 # 磁盘上的 STATE 仍是 setUp 生成的 11-18 旧账，postpone 还没改过它。
                 today_state = self._fresh_state_from_yesterday()
-                rtc.STATE.write_text(json.dumps(today_state, ensure_ascii=False), encoding="utf-8")
+                db_ledger_file(self.ws).write_text(
+                    json.dumps(today_state, ensure_ascii=False), encoding="utf-8"
+                )
             return result
 
         out, err = io.StringIO(), io.StringIO()
@@ -168,12 +170,12 @@ class TestStaleLedgerUntouched(RtcCase):
         self.assertEqual((rc, out.getvalue()), (0, ""), err.getvalue())
 
         # 11-18 快照逐字节不动：reload 后也不能回头改前一天。
-        self.assertEqual((rtc.SCHEDULE_DIR / "2026-11-18.json").read_bytes(), snap_18_before)
+        self.assertEqual((db_snapshot_file(self.ws, "2026-11-18")).read_bytes(), snap_18_before)
         state = self.state()
         self.assertEqual(state["planDate"], "2026-11-19")
         audit = next(w for w in state["windows"] if w["id"] == "audit")
         self.assertEqual((audit["state"], audit["missedReason"]), ("skipped", "postponed"))
-        snap_19 = json.loads((rtc.SCHEDULE_DIR / "2026-11-19.json").read_text(encoding="utf-8"))
+        snap_19 = json.loads((db_snapshot_file(self.ws, "2026-11-19")).read_text(encoding="utf-8"))
         self.assertNotIn("audit", [w["id"] for w in snap_19["windows"]])
 
     def _fresh_state_from_yesterday(self) -> dict:
@@ -200,7 +202,7 @@ class TestStaleLedgerUntouched(RtcCase):
         ]
         for state in cases:
             with self.subTest(state=state):
-                rtc.STATE.write_text(json.dumps(state), encoding="utf-8")
+                db_ledger_file(self.ws).write_text(json.dumps(state), encoding="utf-8")
                 before = rtc.ROUTINE.read_bytes()
                 rc, out, _ = self.cli(
                     "postpone",

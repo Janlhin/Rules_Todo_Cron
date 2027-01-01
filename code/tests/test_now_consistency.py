@@ -20,7 +20,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "code"))
 
 import rtc_brief as brief  # noqa: E402
-from test_rtc import ENV, RtcCase, base_routine  # noqa: E402
+from test_rtc import ENV, RtcCase, base_routine, db_ledger_file  # noqa: E402
 
 RTC = REPO / "code" / "rtc.py"
 INSTANT = "2026-12-05T09:00:00+08:00"
@@ -83,7 +83,7 @@ class NowConsistencyCase(RtcCase):
 
     def test_corrupt_ledger_consistent(self):
         self.write_routine(base_routine())
-        (self.ws / "state" / "alarms.json").write_text("{ broken", encoding="utf-8")
+        db_ledger_file(self.ws).write_text("{ broken", encoding="utf-8")
         self._compare_entries()
 
     def test_legal_path_consistency(self):

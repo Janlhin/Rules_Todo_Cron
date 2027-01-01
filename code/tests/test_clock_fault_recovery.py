@@ -40,7 +40,7 @@ import rtc_core as core  # noqa: E402
 import rtc_due_wake as due_wake  # noqa: E402
 import rtc_recovery as recovery  # noqa: E402
 import rtc_wake  # noqa: E402
-from test_rtc import RtcCase, base_routine  # noqa: E402
+from test_rtc import RtcCase, base_routine, db_ledger_file  # noqa: E402
 
 os.environ.setdefault("RTC_TEST", "1")
 TZ = timezone(timedelta(hours=8))
@@ -101,7 +101,7 @@ class ClockFaultCase(RtcCase):
 
 class TestClockFaultDoesNotLookLikeOutage(ClockFaultCase):
     def test_clock_unavailable_tick_leaves_evidence_without_touching_ledger(self):
-        alarms = self.ws / "state" / "alarms.json"
+        alarms = db_ledger_file(self.ws)
         hb = self.ws / "state" / "heartbeat.json"
         alarms_before = alarms.read_bytes()
         hb_before = hb.read_bytes()
@@ -141,7 +141,7 @@ class TestClockFaultDoesNotLookLikeOutage(ClockFaultCase):
         with mock.patch.dict(os.environ, env, clear=False):
             # 00:00 tick：NTP 不可用 → rtc-due 入口静默成功退出 0（不触发 Hermes
             # failure_deliver=微信），留时钟故障证据，不改账本/心跳
-            alarms_before = (self.ws / "state" / "alarms.json").read_bytes()
+            alarms_before = db_ledger_file(self.ws).read_bytes()
             hb_before = (self.ws / "state" / "heartbeat.json").read_bytes()
             with mock.patch.object(rtc_clock, "now", side_effect=rtc_clock.ClockUnavailable("no source")):
                 rc, out, err = _run_due_entry()
@@ -149,7 +149,7 @@ class TestClockFaultDoesNotLookLikeOutage(ClockFaultCase):
             self.assertEqual(out, "", "stdout 必须为空，Hermes 才会记 silent/ok 而不投微信")
             self.assertIn("拒绝使用本机时间：外部 NTP 不可用", err)
             self.assertIn("不触发 Hermes failure 通知", err, "本地 stderr 需留静默原因证据")
-            self.assertEqual((self.ws / "state" / "alarms.json").read_bytes(), alarms_before)
+            self.assertEqual(db_ledger_file(self.ws).read_bytes(), alarms_before)
             self.assertEqual((self.ws / "state" / "heartbeat.json").read_bytes(), hb_before)
             ev0 = self._clock_evidence()
             self.assertIs(ev0.get("pending"), True)
@@ -230,7 +230,7 @@ class TestClockFaultDoesNotLookLikeOutage(ClockFaultCase):
     def test_other_script_errors_still_return_nonzero_for_failure_notify(self):
         """只有 NTP 不可用静默；账本损坏等其他真实脚本错误仍非 0，保留失败通知。"""
         env = dict(os.environ, RTC_WORKSPACE=str(self.ws), RTC_TEST="1")
-        (self.ws / "state" / "alarms.json").write_text("{bad json", encoding="utf-8")
+        db_ledger_file(self.ws).write_text("{bad json", encoding="utf-8")
         with (
             mock.patch.dict(os.environ, env, clear=False),
             mock.patch.object(rtc_clock, "now", return_value=REAL_201219_NOW),

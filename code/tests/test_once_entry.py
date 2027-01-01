@@ -24,7 +24,7 @@ sys.path.insert(0, str(REPO / "code"))
 
 import rtc_core as core  # noqa: E402
 import rtc_once as once  # noqa: E402
-from test_rtc import ENV, RtcCase, base_routine  # noqa: E402
+from test_rtc import ENV, RtcCase, base_routine, db_ledger_file  # noqa: E402
 
 ONCE = REPO / "code" / "rtc_once.py"
 
@@ -167,7 +167,7 @@ class TestOnceEntry(_OnceCase):
         """坏账本：入口读旧状态失败按空处理；子进程 plan 不认坏账本，回滚时刻表。"""
         self.write_routine(base_routine())
         raw = (self.ws / "rules" / "routines.json").read_bytes()
-        (self.ws / "state" / "alarms.json").write_text("{不是 JSON", encoding="utf-8")
+        db_ledger_file(self.ws).write_text("{不是 JSON", encoding="utf-8")
         rc, _, err = self.run_once("15:00", "坏账本", "--date", "2026-11-18")
         self.assertEqual(rc, 2)
         self.assertIn("回滚", err)
@@ -197,9 +197,7 @@ class TestOnceEntry(_OnceCase):
             w["fireCount"] = 2
             w["state"] = "ringing"
             w["ackedAt"] = f"{today}T07:01:00+08:00"
-        (self.ws / "state" / "alarms.json").write_text(
-            json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        db_ledger_file(self.ws).write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
 
         rc, _, err = self.run_once("15:00", "合并测试", "--date", today)
         self.assertEqual(rc, 0, err)

@@ -126,16 +126,16 @@ class EarlyReminderExpiryCase(RtcCase):
             core.set_workspace(self.ws)
             if conflict:
                 before, events_before = self.state(), audit.read_events()
-                original = core.atomic_write
+                original = core.write_alarm_slot
 
-                def fail(path, *args, **kwargs):
-                    if path == core.STATE:
+                def fail(slot, data, *args, **kwargs):
+                    if slot == "current":
                         raise core.Conflict("synthetic expiry conflict")
-                    return original(path, *args, **kwargs)
+                    return original(slot, data, *args, **kwargs)
 
                 out, err = io.StringIO(), io.StringIO()
                 with (
-                    patch.object(core, "atomic_write", side_effect=fail),
+                    patch.object(core, "write_alarm_slot", side_effect=fail),
                     # core.main 会冻结时钟；测试结束后必须恢复原值，不能污染后续用例。
                     patch.object(core.rtc_clock, "_TEST_NOW", core.rtc_clock._TEST_NOW),
                     patch.dict(os.environ, RTC_TEST="1"),
