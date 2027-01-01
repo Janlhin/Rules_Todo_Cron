@@ -11,6 +11,7 @@ REPO = Path(__file__).resolve().parents[2]
 AGENTS = REPO / "templates" / "AGENTS.example.md"
 ALARM = REPO / "skills" / "alarm-clock" / "SKILL.md"
 TASK_MGR = REPO / "skills" / "daily-task-manager" / "SKILL.md"
+TASK_PREP = REPO / "skills" / "daily-task-prep" / "SKILL.md"
 
 GITHUB_LINK = re.compile(r"https://github\.com/Janlhin/Rules_Todo_Cron[^\s)\]]*")
 # 真实本机用户名 / 主机名，全 docs/ 不得残留；白名单外备份盘布局另行回报
@@ -73,6 +74,26 @@ class TestHeredocArgumentPassing(unittest.TestCase):
         self.assertNotIn("<<'RTC_TITLE_EOF'", text)
         self.assertNotIn("$rtcTitle = @'", text)
         self.assertIsNone(RAW_QUOTED.search(text), "仍存在双引号原文插值模板")
+
+
+class TestDailyTaskPrepSkillTruth(unittest.TestCase):
+    """#405：日切技能只教模型走 rtc.py 子命令，不得教模型手改/重写账本。"""
+
+    def test_prep_skill_points_only_at_rtc_commands(self):
+        text = TASK_PREP.read_text(encoding="utf-8")
+        self.assertIn("tasks prep", text)
+        self.assertIn("rtc.py", text)
+        self.assertIn("没有手写窗口的降级路径", text, "必须明确保留「不手写窗口」的保守口径")
+        for phrase in (
+            "整份重写",
+            "唯一有这个权限",
+            "alarms.json.bak",
+            "rev + 1",
+            "planDate` = 今天",
+            "没有运行环境时才按",
+            "校验不过就不写 alarms.json",
+        ):
+            self.assertNotIn(phrase, text, f"daily-task-prep 仍教旧做法：{phrase}")
 
 
 class TestPublicDocsRedaction(unittest.TestCase):
