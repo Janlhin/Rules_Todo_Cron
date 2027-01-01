@@ -40,6 +40,10 @@ import rtc_clock  # noqa: E402
 import rtc_core as core  # noqa: E402
 import rtc_rrule  # noqa: E402
 
+# L2b（#416）把目录导出的按年分组挪到 rtc_query；以下两个旧写栈入口已无生产调用，
+# 按 #417 L2c 的范围保留到下一层统一删除，显式列进 __all__ 以免被死代码门禁误报。
+__all__ = ["write_events", "load_all_events_with_snapshot"]
+
 
 class IcsError(ValueError):
     """日历流结构不完整或缺少必填字段；调用方必须保留旧索引并显式报错。"""

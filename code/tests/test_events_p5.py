@@ -180,7 +180,7 @@ class TestEventCreate(_WorkspaceCase):
         finally:
             con.close()
         self.assertEqual(rows, [(uid, "{ not json")], "损坏账本不得被空信封覆盖")
-        self.assertFalse(events.events_path(self.ws).exists(), "不得生成旧影子账本 state/events.json")
+        self.assertFalse((self.ws / "state" / "events.json").exists(), "不得生成旧影子账本 state/events.json")
         self.assertFalse((self.ws / "calendar").exists(), "拒绝写入后不得产生派生日历")
 
     def test_create_persists_owner_deadline_and_policy(self):

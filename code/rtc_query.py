@@ -16,7 +16,8 @@
 - 周期事件由 P3 ``rtc_rrule`` 引擎按查询区间逐条展开成 occurrence 实例；每条实例
   带 occurrence 起点与 ``ocid``。``show`` 仍按事件定义返回，不展开实例。
 - ``--q`` 大小写不敏感子串匹配，中文按原字符、不分词；多条件 AND。
-- ``export --ics``：序列化 / 折行 / 转义 / 跨年分组全部复用 P2 ``rtc_ics``，本模块只做路径路由。
+- ``export --ics``：序列化 / 折行 / 转义复用 ``rtc_ics.render_calendar``，本模块只做
+  路径路由与按年分组（含跨年交叉段）。
 
 退出码沿用既有集合：0 正常（含空结果与导出成功）/ 4 无匹配、无可导出事件或参数非法。
 """
@@ -25,9 +26,7 @@ from __future__ import annotations
 
 import argparse
 import json
-import shutil
 import sys
-import tempfile
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
@@ -38,7 +37,7 @@ import rtc_core as core
 import rtc_events as events
 import rtc_history as history
 import rtc_ics as ics
-import rtc_ics_sync as sync
+import rtc_jscalendar_store as store
 import rtc_rrule as rrule
 
 __all__ = ["cmd_list", "cmd_show", "cmd_export"]
@@ -285,7 +284,7 @@ def _gather_items(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
     errors: list[str] = []
     event_items: list[dict[str, Any]] = []
-    for ev in sync.load_view(core.WORKSPACE):
+    for ev in store.load_catalog(core.WORKSPACE):
         # 筛选在事件定义层做；命中后再交引擎展开成区间内的 occurrence 实例。
         if not _event_matches(ev, query, kind, owner):
             continue
@@ -413,17 +412,47 @@ def cmd_show(args: argparse.Namespace) -> int:
 
 
 # --------------------------------------------------------------------------- #
-# 命令：export（序列化复用 P2 rtc_ics，不自写第二份）
+# 命令：export（序列化复用 rtc_ics.render_calendar，不自写第二份）
 # --------------------------------------------------------------------------- #
 
 
 def _export_events() -> list[dict[str, Any]]:
     """导出事件清单：与 list 同一条读路径（JSCalendar 账本，含窗口投影事件）。"""
-    return sync.load_view(core.WORKSPACE)
+    return store.load_catalog(core.WORKSPACE)
+
+
+def _iso_year(iso: str) -> int:
+    return datetime.fromisoformat(iso).year
 
 
 def _event_year(event: dict[str, Any]) -> int:
-    return datetime.fromisoformat(str(event["start"])).year
+    return _iso_year(str(event["start"]))
+
+
+def _write_year_files(out: Path, evs: list[dict[str, Any]]) -> list[Path]:
+    """按 ``DTSTART`` 年份分组落 ``<YYYY>.ics``；跨年事件在结束年份留交叉段。
+
+    导出目录不写工作区真相目录；按年分组与文件命名与旧导出栈逐字节一致，
+    序列化本身仍走 ``rtc_ics.render_calendar``。
+    """
+    by_year: dict[int, list[dict[str, Any]]] = {}
+    cross: dict[int, list[dict[str, Any]]] = {}
+    for ev in evs:
+        start_year = _iso_year(str(ev["start"]))
+        by_year.setdefault(start_year, []).append(ev)
+        end_year = _iso_year(str(ev["end"]))
+        if end_year > start_year:
+            cross.setdefault(end_year, []).append({**ev, "crossYear": str(start_year)})
+
+    out.mkdir(parents=True, exist_ok=True)
+    written: list[Path] = []
+    for year in sorted(set(by_year) | set(cross)):
+        merged = list(by_year.get(year, []))
+        merged.extend(cross.get(year, []))
+        path = out / f"{year:04d}.ics"
+        path.write_text(ics.render_calendar(merged, year=year), encoding="utf-8", newline="")
+        written.append(path)
+    return written
 
 
 def _export_zone_hint() -> str:
@@ -442,21 +471,14 @@ def _export_zone_hint() -> str:
 
 
 def cmd_export(args: argparse.Namespace) -> int:
-    """把事件导出为 RFC 5545 `.ics`；序列化 / 折行 / 转义 / 跨年分组全部走 P2 层。
+    """把事件导出为 RFC 5545 `.ics`；序列化走 ``rtc_ics.render_calendar``。
 
     - 不给路径：整份日历写到 stdout。
     - 路径以 ``.ics`` 结尾：单文件导出全部事件。
-    - 其余路径按目录处理：复用 P2 ``write_events`` 的按年分组与跨年交叉段，
-      先落临时目录再复制到目标目录，不写工作区真相目录。
+    - 其余路径按目录处理：按 ``DTSTART`` 年份分组，跨年事件在结束年份留交叉段，
+      不写工作区真相目录。
     """
     target = str(getattr(args, "ics", "") or "").strip()
-    # 条数 / 字段对账：真相层与影子账本对不上时显式报错，不静默少导或导旧值。
-    drift = sync.diff_shadow_vs_ics(core.WORKSPACE)
-    if drift:
-        print("export: .ics 与影子账本对账不一致，已拒绝导出（可先跑 rebuild-ics 重建）：", file=sys.stderr)
-        for note in drift:
-            print(f"  - {note}", file=sys.stderr)
-        return 3
     evs = _export_events()
     if not evs:
         print("export: 没有可导出的事件", file=sys.stderr)
@@ -481,13 +503,6 @@ def cmd_export(args: argparse.Namespace) -> int:
         print(f"已导出 {out}（时区 {_export_zone_hint()}）", file=sys.stderr)
         return 0
 
-    tmp = Path(tempfile.mkdtemp(prefix="rtc-export-"))
-    try:
-        written = ics.write_events(tmp, evs)
-        out.mkdir(parents=True, exist_ok=True)
-        for src in written:
-            shutil.copyfile(src, out / src.name)
-        print(f"已导出 {len(written)} 个年份文件到 {out}（时区 {_export_zone_hint()}）", file=sys.stderr)
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+    written = _write_year_files(out, evs)
+    print(f"已导出 {len(written)} 个年份文件到 {out}（时区 {_export_zone_hint()}）", file=sys.stderr)
     return 0

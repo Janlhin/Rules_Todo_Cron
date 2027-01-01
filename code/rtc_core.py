@@ -5798,19 +5798,8 @@ def _now_allowed(args: argparse.Namespace) -> bool:
     )
 
 
-def cmd_rebuild_ics(args: argparse.Namespace) -> int:
-    """从影子账本幂等重建 ``calendar/<YYYY>.ics``；对账漂移或陈旧年份文件都用它收口。"""
-    try:
-        count = ics_sync.rebuild_ics_from_shadow(WORKSPACE)
-    except (ics.IcsError, ics.IcsConflict, OSError, ValueError) as e:
-        print(f"rebuild-ics: 重建失败（{type(e).__name__}: {e}）", file=sys.stderr)
-        return 3
-    print(f"rebuild-ics: 已从影子账本重建 {count} 条事件到 calendar/*.ics")
-    return 0
-
-
-# 时刻表写命令：成功落账后把窗口投影同步进 .ics 真相层（事件级命令由 event_cmd
-# 自己同步信封，这里只兜窗口级）。
+# 时刻表写命令：成功落账后把窗口投影同步进 JSCalendar 账本（事件级命令由 event_cmd
+# 自己落账，这里只兜窗口级）。
 _ROUTINE_TRUTH_WRITERS = (
     cmd_set_time,
     cmd_add_window,
@@ -5824,10 +5813,10 @@ _ROUTINE_TRUTH_WRITERS = (
 
 
 def _sync_routine_truth_if_writer(func: Callable[..., int], args: argparse.Namespace) -> None:
-    """时刻表写命令成功后同步 .ics；失败不回滚时刻表，下一次写命令自愈。
+    """时刻表写命令成功后投影窗口到 JSCalendar；失败不回滚时刻表，下一次写命令自愈。
 
     ``cancel`` / ``complete`` 同时挂窗口级与事件级：带 ``--uid`` / ``--alias`` 走
-    事件级，信封已由 ``event_cmd`` 自己同步，这里不再按窗口投影重建影子账本。
+    事件级，账本已由 ``event_cmd`` 自己写入，这里不再按窗口投影重建。
     """
     if func not in _ROUTINE_TRUTH_WRITERS:
         return
@@ -5835,8 +5824,8 @@ def _sync_routine_truth_if_writer(func: Callable[..., int], args: argparse.Names
         return
     try:
         ics_sync.sync_routine_windows_to_ics(WORKSPACE)
-    except (ics.IcsError, ics.IcsConflict, Conflict, OSError) as e:
-        print(f"routine: .ics 同步失败（{type(e).__name__}: {e}），下次写命令自愈", file=sys.stderr)
+    except (ics.IcsError, Conflict, OSError) as e:
+        print(f"routine: 窗口投影失败（{type(e).__name__}: {e}），下次写命令自愈", file=sys.stderr)
 
 
 def _add_force_handedit_flag(parser: argparse.ArgumentParser) -> None:
@@ -6287,12 +6276,6 @@ def main(argv: list[str] | None = None) -> int:
         help="输出目录或 .ics 文件路径；不填写走 stdout",
     )
     sexp.set_defaults(func=query.cmd_export)
-
-    srb = sub.add_parser(
-        "rebuild-ics",
-        help="从影子账本幂等重建 calendar/<YYYY>.ics（对账漂移 / 陈旧年份文件收口）",
-    )
-    srb.set_defaults(func=cmd_rebuild_ics)
 
     sb = sub.add_parser("brief")
     sb.add_argument("--now")

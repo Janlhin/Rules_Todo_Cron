@@ -10,8 +10,8 @@
 
 - 落事件账本：事件定义唯一真相是 JSCalendar 对象账本（D-030；``state/rtc.db`` 的
   ``events`` / ``event_aliases`` 表，``state/jscalendar.json`` 为兼容镜像），全新
-  工作区默认直接写它（L1 #414）；写后刷新派生日历索引。``calendar/*.ics`` 只是
-  按需再生成的导出出口，运行时不双写。occurrence 展开仍归 P3。NLU 短语经 ``--when``
+  工作区默认直接写它（L1 #414）；写后不再同步任何 ``.ics`` 或日历索引。
+  ``calendar/*.ics`` 只是按需再生成的导出出口。occurrence 展开仍归 P3。NLU 短语经 ``--when``
   交 ``rtc_nlu`` 确定性解析（零模型、零第三方），解析器模块按函数内惰性 import
   加载，不进 tick 链路依赖图。
 - 旧 ``rules/routines.json`` / ``state/alarms.json`` 全程只读；事件命令只碰
@@ -37,8 +37,6 @@ import rtc_audit as audit
 import rtc_core as core
 import rtc_events as events
 import rtc_history as hist
-import rtc_ics as ics
-import rtc_ics_sync as ics_sync
 import rtc_rrule
 
 REPO = Path(__file__).resolve().parents[1]
@@ -291,18 +289,6 @@ def _save_envelope(ws: Path, envelope: dict[str, Any], digest: str | None) -> No
             raise core.Validation(f"事件账本写入失败：{e}") from e
 
 
-def _sync_ics(ws: Path, envelope: dict[str, Any]) -> None:
-    """事件账本落账后刷新派生日历索引；失败不回滚账本，下一次写命令自愈。
-
-    JSC 账本是真相，``.ics`` 只是按需再生成的导出出口，运行时不再双写 ``.ics``；
-    这里只重建日历索引（派生缓存）。L2b 随旧分支一起删除本调用。
-    """
-    try:
-        ics_sync.sync_envelope_to_ics(ws, envelope)
-    except (ics.IcsError, ics.IcsConflict, OSError) as e:
-        print(f"event: 索引/ICS 同步失败（{type(e).__name__}: {e}），下次写命令自愈", file=sys.stderr)
-
-
 def _audit_record(
     action: str, target: str, old: Any, new: Any, now: datetime, reason: str | None = None
 ) -> None:
@@ -429,7 +415,6 @@ def cmd_event_create(args: argparse.Namespace) -> int:
 
     events.upsert_event(envelope, event)
     _save_envelope(ws, envelope, digest)
-    _sync_ics(ws, envelope)
 
     _history(ACTION_CREATE, uid, now, note=title)
     _audit_record(ACTION_CREATE, uid, None, {"event": event}, now, reason=title)
@@ -508,7 +493,6 @@ def cmd_event_edit(args: argparse.Namespace) -> int:
 
     _validate_envelope(envelope)
     _save_envelope(ws, envelope, digest)
-    _sync_ics(ws, envelope)
 
     _history(ACTION_EDIT, ev["uid"], now, note=ev.get("title"))
     _audit_record(ACTION_EDIT, ev["uid"], {"event": prior}, {"event": ev}, now)
@@ -544,7 +528,6 @@ def cmd_event_complete(args: argparse.Namespace) -> int:
 
     _validate_envelope(envelope)
     _save_envelope(ws, envelope, digest)
-    _sync_ics(ws, envelope)
 
     _history(ACTION_COMPLETE, ev["uid"], now, note=ev.get("title"))
     _audit_record(ACTION_COMPLETE, ev["uid"], {"event": prior}, {"event": ev}, now)
@@ -585,7 +568,6 @@ def cmd_event_cancel(args: argparse.Namespace) -> int:
 
     _validate_envelope(envelope)
     _save_envelope(ws, envelope, digest)
-    _sync_ics(ws, envelope)
 
     _history(ACTION_CANCEL, ev["uid"], now, note=ev.get("title"))
     _audit_record(ACTION_CANCEL, ev["uid"], {"event": prior}, {"event": ev}, now)
@@ -677,7 +659,6 @@ def _cmd_event_cancel_undo(args: argparse.Namespace) -> int:
 
     _validate_envelope(envelope)
     _save_envelope(ws, envelope, digest)
-    _sync_ics(ws, envelope)
 
     _history(ACTION_CANCEL_UNDO, ev["uid"], now, note="undo 撤销今天的取消")
     _audit_record(

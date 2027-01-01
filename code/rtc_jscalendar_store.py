@@ -19,6 +19,8 @@ tick 热路径上。
 
 from __future__ import annotations
 
+import re
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
@@ -346,6 +348,142 @@ def _rrule_string_to_rule(rrule_text: str) -> dict[str, Any] | None:
     return rule
 
 
+#: RFC 8984 recurrenceRule ↔ RFC 5545 RRULE 无损映射常量（JSC↔ICS 解析桥下线后
+#: 仍由 ``_native_rrule`` 用于还原引擎可无损表达的单条规则）。
+_FREQ_TO_ICS: dict[str, str] = {
+    "yearly": "YEARLY",
+    "monthly": "MONTHLY",
+    "weekly": "WEEKLY",
+    "daily": "DAILY",
+    "hourly": "HOURLY",
+    "minutely": "MINUTELY",
+    "secondly": "SECONDLY",
+}
+_FREQ_FROM_ICS: dict[str, str] = {v: k for k, v in _FREQ_TO_ICS.items()}
+_WEEKDAY_CODES = ("MO", "TU", "WE", "TH", "FR", "SA", "SU")
+_BYDAY_RE = re.compile(r"^([+-]?[0-9]{1,2})?(MO|TU|WE|TH|FR|SA|SU)$")
+_RRULE_ITEM_RE = re.compile(r"^[A-Za-z0-9+-]+$")
+_RULE_KEYS = frozenset({"frequency", "interval", "count", "until", "byDay", "byMonthDay", "byMonth"})
+
+
+def _safe_rule_item(value: Any, field: str) -> str:
+    """RRULE 列表项字符白名单：拒绝 CRLF / 分号 / 逗号等属性注入字符。"""
+    text = str(value or "").strip()
+    if not _RRULE_ITEM_RE.fullmatch(text):
+        raise jsc.JSCalendarError(f"recurrenceRules {field} 含非法项：{text!r}")
+    return text
+
+
+def _check_by_day(by_day: list[Any]) -> list[str]:
+    """校验并原样透传 BYDAY 序号前缀（如 ``1MO`` / ``-1FR``），拒绝非法写法。"""
+    out: list[str] = []
+    seen: set[int] = set()
+    for item in by_day:
+        token = _safe_rule_item(item, "byDay")
+        match = _BYDAY_RE.fullmatch(token)
+        if not match:
+            raise jsc.JSCalendarError(f"recurrenceRules byDay 项非法：{token!r}")
+        ordinal_raw, wd_name = match.group(1), match.group(2)
+        ordinal = int(ordinal_raw) if ordinal_raw else None
+        if ordinal is not None and (ordinal == 0 or not -53 <= ordinal <= 53):
+            raise jsc.JSCalendarError(f"recurrenceRules byDay 序号越界：{token!r}")
+        weekday = _WEEKDAY_CODES.index(wd_name)
+        if weekday in seen:
+            raise jsc.JSCalendarError(f"recurrenceRules byDay 重复周几：{token!r}")
+        seen.add(weekday)
+        out.append(token)
+    return out
+
+
+def _compact_utc(stamp: str) -> str:
+    """把 UTCDateTime 压成 RFC 5545 ``YYYYMMDDTHHMMSSZ``。"""
+    if re.fullmatch(r"[0-9]{8}T[0-9]{6}Z", stamp):
+        return stamp
+    try:
+        dt = datetime.fromisoformat(stamp)
+    except ValueError as exc:
+        raise jsc.JSCalendarError(f"created/updated 不是合法 UTCDateTime：{stamp!r}") from exc
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
+
+
+def _rule_to_rrule(rule: Mapping[str, Any]) -> str:
+    """单条 RFC 8984 recurrenceRule 对象 → RFC 5545 RRULE 字符串。
+
+    无法无损表达的规则键（如 ``wkst`` / ``bySetPosition``）显式拒绝；生成的 RRULE
+    必须能被 ``rtc_rrule`` 原样解析（BYDAY 序号不丢、不降级为更宽的规则）。
+    """
+    import rtc_rrule as rrule
+
+    for key, value in rule.items():
+        if key not in _RULE_KEYS and value is not None:
+            raise jsc.JSCalendarError(f"recurrenceRules 含无法无损映射到 ICS 的键：{key!r}")
+    frequency = str(rule.get("frequency") or "")
+    if frequency not in _FREQ_TO_ICS:
+        raise jsc.JSCalendarError(f"recurrenceRules frequency 非法：{frequency!r}")
+    parts = [f"FREQ={_FREQ_TO_ICS[frequency]}"]
+    interval = rule.get("interval")
+    if isinstance(interval, int) and not isinstance(interval, bool) and interval != 1:
+        parts.append(f"INTERVAL={interval}")
+    count = rule.get("count")
+    if isinstance(count, int) and not isinstance(count, bool) and count >= 1:
+        parts.append(f"COUNT={count}")
+    until = rule.get("until")
+    if until:
+        parts.append(f"UNTIL={_compact_utc(str(until))}")
+    by_day = rule.get("byDay")
+    if isinstance(by_day, list) and by_day:
+        parts.append(f"BYDAY={','.join(_check_by_day(by_day))}")
+    by_month_day = rule.get("byMonthDay")
+    if isinstance(by_month_day, list) and by_month_day:
+        parts.append(f"BYMONTHDAY={','.join(_safe_rule_item(d, 'byMonthDay') for d in by_month_day)}")
+    by_month = rule.get("byMonth")
+    if isinstance(by_month, list) and by_month:
+        parts.append(f"BYMONTH={','.join(_safe_rule_item(d, 'byMonth') for d in by_month)}")
+    text = ";".join(parts)
+    try:
+        parsed = rrule.parse_rrule(text)
+    except rrule.RruleError as exc:
+        raise jsc.JSCalendarError(f"recurrenceRules 无法无损导出为 RRULE：{exc}") from exc
+    if parsed.wkst != 0:
+        raise jsc.JSCalendarError("RRULE 含 WKST：无法无损表达，拒绝降级放宽")
+    return text
+
+
+def _rrule_to_rule(text: str) -> dict[str, Any]:
+    """RFC 5545 RRULE 字符串 → RFC 8984 recurrenceRule 对象（保留 BYDAY 序号）。"""
+    import rtc_rrule as rrule
+
+    try:
+        parsed = rrule.parse_rrule(text)
+    except rrule.RruleError as exc:
+        raise jsc.JSCalendarError(f"RRULE 解析失败：{exc}") from exc
+    if parsed.wkst != 0:
+        raise jsc.JSCalendarError("RRULE 含 WKST：无法无损表达成 JSCalendar recurrenceRule，拒绝降级放宽")
+    if parsed.bysetpos:
+        raise jsc.JSCalendarError("RRULE 含 BYSETPOS：无法无损表达成 JSCalendar recurrenceRule，拒绝降级放宽")
+    rule: dict[str, Any] = {"frequency": _FREQ_FROM_ICS[parsed.freq]}
+    if parsed.interval != 1:
+        rule["interval"] = parsed.interval
+    if parsed.count is not None:
+        rule["count"] = parsed.count
+    if parsed.until is not None:
+        rule["until"] = parsed.until.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if parsed.byday:
+        rule["byDay"] = [
+            f"{spec.ordinal}{_WEEKDAY_CODES[spec.weekday]}"
+            if spec.ordinal is not None
+            else _WEEKDAY_CODES[spec.weekday]
+            for spec in parsed.byday
+        ]
+    if parsed.bymonthday:
+        rule["byMonthDay"] = list(parsed.bymonthday)
+    if parsed.bymonth:
+        rule["byMonth"] = list(parsed.bymonth)
+    return rule
+
+
 def _native_rrule(event: dict[str, Any]) -> str | None:
     """只还原旧引擎能无损表达的单条规则，不能丢掉限制条件后扩大提醒范围。"""
     rules = event.get("recurrenceRules")
@@ -354,12 +492,10 @@ def _native_rrule(event: dict[str, Any]) -> str | None:
     if event.get("recurrenceOverrides") or event.get("excludedRecurrenceRules"):
         return None
 
-    import rtc_jscalendar_ics as bridge
-
     rule = rules[0]
     try:
-        text = bridge._rule_to_rrule(rule)
-        restored = bridge._rrule_to_rule(text)
+        text = _rule_to_rrule(rule)
+        restored = _rrule_to_rule(text)
     except (ValueError, OverflowError):
         return None
     return text if {"interval": 1, **restored} == {"interval": 1, **rule} else None
@@ -427,7 +563,7 @@ def _unit(part: str, unit: str) -> int:
 
 
 def _duration_to_timedelta(duration: str) -> timedelta:
-    """名义时长口径：年按 365 天、月按 30 天，与 ICS 桥接 ``_parse_duration`` 一致。"""
+    """名义时长口径：年按 365 天、月按 30 天（与 RRULE Bridge 之前的时长折算一致）。"""
     if not jsc._valid_duration(duration):
         return timedelta(0)
     body = duration.lstrip("-")

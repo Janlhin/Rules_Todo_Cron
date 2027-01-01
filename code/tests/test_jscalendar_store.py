@@ -87,7 +87,7 @@ class StoreRoundtripCase(unittest.TestCase):
         env = store.empty_envelope()
         store.upsert_event(env, store.legacy_to_jsc(_legacy_event(), time_zone="Asia/Shanghai"))
         store.save_store(self.ws, env)
-        legacy = ev.events_path(self.ws)
+        legacy = self.ws / "state" / "events.json"
         legacy.parent.mkdir(parents=True, exist_ok=True)
         legacy.write_text("{not json", encoding="utf-8")
         self.assertEqual([e["uid"] for e in ev.all_events(ev.load_events(self.ws))], [UID])
