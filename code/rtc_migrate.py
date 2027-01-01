@@ -758,12 +758,18 @@ def _year_of(iso: str) -> int:
     return datetime.fromisoformat(iso).year
 
 
-def _source_events(workspace: Path) -> list[dict[str, Any]]:
-    """索引灌入/对账的事件来源：已迁移读 JSC 账本，未迁移直扫 ``.ics``。"""
-    import rtc_jscalendar_store as store
+def _source_events(workspace: Path, *, migrated: bool | None = None) -> list[dict[str, Any]]:
+    """索引灌入/对账的事件来源：已迁移读 JSC 账本，未迁移直扫 ``.ics``。
 
-    if store.is_migrated(workspace):
-        return store.load_catalog(workspace)
+    ``migrated`` 由调用方一次判定后传入，避免同一条写路径反复调用
+    ``is_migrated``（每次都会额外开一次 SQLite 只读连接）与重复全量加载（#436）。
+    """
+    if migrated is None:
+        migrated = store.is_migrated(workspace)
+    if migrated:
+        # 与 store.load_catalog 同源同口径，但省掉其内部的 is_migrated 重判。
+        env = store.load_store(workspace)
+        return [store.jsc_to_legacy(ev) for ev in store.all_events(env)]
     return ics.load_all_events(workspace)
 
 
@@ -773,7 +779,7 @@ def rebuild(workspace: Path) -> int:
     先在一个事务里清空统一库旧表再灌入；提交后把统一库同步到兼容镜像。
     旧索引损坏 / 删除都不影响真相层。
     """
-    events_list = _source_events(workspace)
+    events_list = _source_events(workspace, migrated=store.is_migrated(workspace))
     con = state_db.calendar_write_connection(workspace)
     try:
         con.execute("BEGIN IMMEDIATE")
