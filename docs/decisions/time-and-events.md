@@ -1,6 +1,6 @@
 # 时间与事件模型决策
 
-时间模型、RRULE 与 L2 事件台账/分期（P1 影子账本、P2 源真相、P5 CRUD、P6 查询）的决策条目：D-012、D-017 ~ D-022。完整决策索引见根目录 [DECISIONS.md](../../DECISIONS.md)。条目追加式、只增不改。
+时间模型、RRULE 与 L2 事件台账/分期（P1 影子账本、P2 源真相、P5 CRUD、P6 查询）的决策条目：D-012、D-017 ~ D-022、D-030。完整决策索引见根目录 [DECISIONS.md](../../DECISIONS.md)。条目追加式、只增不改。
 
 ## D-012 时间模型改存 IANA 时区名，旧固定偏移保留兼容回退（#91）
 
@@ -68,3 +68,19 @@
 - **被否决**：① P6 自己写一份 RRULE occurrence 展开——引擎归 P3，重复实现会在合流时打架；② P6 自写 `.ics` 序列化——复用 P2 模块，避免两套序列化口径；③ 合并两条来源时按别名去重——影子账本与执行历史是两个视角，并列展示更不容易让用户误以为旧窗口被事件取代；④ 把 `--q` 分词或接 LLM 兜底——L2 保持确定性，不支持的表达明确无命中。
 - **影响**：`code/rtc_query.py`、`code/rtc_core.py`（新子命令接线）、`code/rtc_history.py`（SELECT 补 `type`）、`code/tests/test_query_p6.py`、`docs/behavior-contract.md` §5d、`code/README.md`、`TASKS.md` T-023。
 - **复审条件**：#112 收敛后合并事件侧与旧命令侧的 `--q` / `--kind` 匹配函数；事件 `title` / 标签字段由 P5 写入侧落地后扩 `--q` 检索池；occurrence 级取消 / 改期（单条实例推迟、取消）留待后续阶段。
+
+## D-030 L0 契约改口：`rtc.db` 唯一状态真相 / JSCalendar 唯一事件模型 / `.ics` 仅导出（收口 D-017、D-020、D-021）
+
+- **日期**：2027-01-01
+- **决策**：1.0 前（`pyproject.toml` 仍为 `0.1.0`，无对外兼容承诺）把三代事件 / 状态存储并存改口为单一终态口径，按 issue #413 建议 ① 全部五条拍板：① `state/rtc.db` 唯一状态真相；② JSCalendar 对象唯一事件模型；③ `.ics` 仅导出出口；④ 迁移工具删除；⑤ 窗口 → JSC 事件投影保留。本决策收口 D-017（P1 影子账本）、D-020（`.ics` 源真相 + 可重建索引）、D-021（事件级 CRUD 落影子账本）三条旧真值口径；三条旧条目按追加式保留不改，历史时点口径以本条为准。
+- **背景**：仓库同时存在三代存储——`state/events.json` 影子账本 → `calendar/<YYYY>.ics` 真相层 + `state/calendar-index.db` → `state/rtc.db` 的 `events` 表 JSCalendar 对象——外加 12 个状态兼容镜像，运行期靠 `is_migrated`（`state/legacy/MANIFEST.json`）在两套路径间切换。2027-01-01 评估结论：旧兼容镜像与旧 `.ics` 真值层可在 1.0 前删干净（预计生产代码 −5k~6k 行，并消掉旧往返 / 双写这类高频缺陷，如 #373 / #376 / #377）。总账 #412，本条为 L0（#413，docs-only），代码按 L1 #414 ~ L4 #420 分层执行。
+- **被采纳**：
+  - ① **`state/rtc.db` 唯一状态真相**：12 个旧镜像停写停读——`alarms.json`、`alarms.next.json`、`intents.json`、`jscalendar.json`、`schedule/*.json`、`delivery.log`、`audit.jsonl`、`time-read.jsonl`、`tasks.db`、`history.db`、`metrics.db`、`calendar-index.db`；`legacy_mirrors` 表与镜像指纹 / 收编机制删除。`alarms.json` 的「账本存在性」语义改按 `rtc.db` 的 `alarm_slots` 行判断。`state/export/tasks.md`、`state/metrics.sql`、`state/routine-seal.json` 不是镜像，保留。
+  - ② **JSCalendar 唯一事件模型**：`rtc.db` 的 `events` / `event_aliases` 表是事件定义真相；全新工作区默认直接写它，不再要求 `state/legacy/MANIFEST.json`；`state/events.json` 影子账本、`calendar/*.ics` 真相层、日历索引（含 `calendar_events` / `calendar_aliases` 表）删除。
+  - ③ **`.ics` 仅导出出口**：只保留 `export --ics`（stdout / 单文件 / 目录三种输出；退出码 0 成功、4 无可导出事件，原 3「`.ics` 与影子账本对账漂移」随旧对账下线）与 `rtc_tasks.render_vtodo_ics`（任务 VTODO 导出）；`rebuild-ics` 子命令下线（顶层子命令 41 → 40）。
+  - ④ **迁移工具删除**：`code/rtc_migrate.py`（`--to-ics` / `--jsc` / `--rollback` / 日历索引）整体删除；1.0 前不做旧工作区兼容迁移，`state/legacy/` 归档机制随之取消。
+  - ⑤ **窗口 → JSC 事件投影保留**：`list` / `show` / `export` 依赖它把 `rules/routines.json` 的窗口投影成 JSC 事件；本队列只搬家 / 瘦身，不删这块语义。
+  - ⑥ **其余命令面不动**：除 `rebuild-ics` 下线与 `export --ics` 去旧对账外，命令名 / 参数 / 退出码 / stdout 语义不变；契约文档按终态改口（`docs/contracts/state-rtc-db.md`、`behavior-contract.md`、`time-model.md`、`ics-contract.md`），README / code/README / skills / templates / runbooks 的旧引用留 L4 #420 统一清。
+- **被否决**：① 保留 12 个兼容镜像到 1.0 之后——1.0 未发布、无对外兼容承诺，镜像双写正是旧往返 / 双写缺陷（#373 / #376 / #377）的高发源；② 保留 `rtc_migrate.py` 与旧工作区兼容迁移——三代迁移工具本身的维护成本高于一次性手工处理，1.0 前不做兼容承诺；③ 继续以 `.ics` 为真相——能被反向解析的字符串就是第二份真相（`docs/contracts/time-model.md` §1 口诀），改以 JSCalendar 对象为唯一真相、ICS 只出不进；④ 顺手改命令名 / 参数 / 退出码——行为变更与删除必须分层拆开（#414–#420），本层只改契约与文档；⑤ 把导出 `.ics` 也删掉——手机 / 第三方日历互换仍需要 `.ics`，保留为纯出口。
+- **影响**：`docs/contracts/state-rtc-db.md`、`docs/contracts/behavior-contract.md`、`docs/contracts/time-model.md`、`docs/contracts/ics-contract.md`、`DECISIONS.md`、本文件；代码层影响范围按 #412 总账分层（L1 #414 默认切 JSC、L2a #415 删 `rtc_migrate.py` 与日历索引、L2b #416 删 `rebuild-ics` 与读路径旧分支、L2c #417 `rtc_ics.py` 瘦身到只导出、L3a #418 删 JSON/文本类镜像、L3b #419 删 SQLite/JSON 类镜像、L4 #420 全仓文档收口）；`docs/README.md` 等索引页在 L4 同步。
+- **复审条件**：1.0.0 发布前复核终态是否达成（12 个旧镜像零写、`legacy_mirrors` / `calendar_*` 表不存在、`rebuild-ics` 不在 `rtc.py --help` 命令面、`rtc_migrate.py` 已删、`state/` 下仅 `rtc.db` 与导出视图 / 盖章文件）；若 1.0 前出现对外兼容承诺、或真实旧工作区必须做迁移，另立新决策重开迁移工具与旧 `.ics` 读取口径。

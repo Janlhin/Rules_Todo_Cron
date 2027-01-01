@@ -3,7 +3,7 @@
 本文件是 issue #182 的**规范先行**部分：先定规矩，代码再跟上。落地载体是本分支的
 `code/rtc_jscalendar.py` 与 `contract/jscalendar.schema.json`（P2 读写层）。
 
-一句话：**对象是唯一真相源，字符串是对象的渲染，ICS 是对象的出口。** 三者只能单向流动。
+一句话：**对象是唯一真相源，字符串是对象的渲染，ICS 是对象的出口。** 三者只能单向流动。事件模型的唯一真相是 `state/rtc.db` 的 `events` / `event_aliases` 表里的这些 JSCalendar 对象（D-030，见 [state-rtc-db.md](state-rtc-db.md)）；`.ics` 仅导出出口（见 [ics-contract.md](ics-contract.md)）。
 
 ## 1. 三层分工
 
@@ -165,11 +165,11 @@ RFC 5545 ICS 导出保持同一身份与 `SEQUENCE` 口径（#198），RFC 9557 
 
 | 项 | 状态 |
 |---|---|
-| `to_ics` / `from_ics` 双向转换 | **已做（P3）**，薄层在 `code/rtc_jscalendar_ics.py`；现有 ICS 导出契约不动（`code/rtc_ics.py`） |
-| L2 事件定义账本迁移（`events.json` / `calendar/*.ics` → JSC 对象） | **已做（P4）**：JSCalendar 对象为事件定义真相（2026-12-21 并库后统一收 `state/rtc.db`，`state/jscalendar.json` 为兼容镜像，见 `docs/state-rtc-db.md`），旧文件归档 `state/legacy/`，幂等 / dry-run / 非破坏；执行态账本不在事件定义迁移范围（§9） |
-| 运行时接入（读写路径改走 JSC 账本） | **已做（P4）**：读路径 `rtc_ics_sync.load_view` / `rtc_events`，写路径经 `rtc_events.save_events` 落 JSC 账本，迁移后不再双写旧真相文件 |
+| ICS 导出（JSC 对象 → RFC 5545） | **只出不进（终态）**：导出栈在 `code/rtc_ics.py`（`event_to_vevent` / `render_calendar`），入口只有 `export --ics` 与 `rtc tasks export --ics`；原 `code/rtc_jscalendar_ics.py` 双向桥随 D-030 下线（L2b），`.ics` 不再被解析回对象 |
+| L2 事件定义账本 | **终态（D-030）**：唯一真相是 `state/rtc.db` 的 `events` / `event_aliases` 表；`state/events.json` 影子账本、`calendar/*.ics` 真相层、`state/calendar-index.db` 与 `rtc_migrate.py`（含 `state/legacy/` 归档）全部删除，1.0 前不做旧工作区兼容迁移 |
+| 运行时接入（读写路径走 JSC 账本） | **终态（D-030）**：`rtc_jscalendar_store` 的 `load_catalog` / `save_store` 只读写 `rtc.db`；写并发走 `rtc.db` 级乐观锁（版本号 CAS，冲突退出 2）；窗口 → JSC 事件投影（`rtc_ics_sync`）保留给 `list` / `show` / `export` |
 | 9557 字符串反向解析 | **永不做**（§3） |
-| 新旧格式双写 | 不做；P4 一次性切换，旧文件归档 `state/legacy/` 作回滚点 |
+| 新旧格式双写 | 不做；只有一份真相（D-030），不双写，也不再有 `state/legacy/` 迁移归档 |
 
 ## 11. 验证
 
