@@ -3,7 +3,8 @@
 .SYNOPSIS
     脚本基线门禁：仓库内不得出现 .cmd / .bat，也不得用 cmd 专有调用。
 .NOTES
-    只扫「项目自写的东西」：CI、hooks、脚本、文档。第三方工具的启动层
+    只扫「项目自写的东西」：CI、hooks、脚本、文档、部署模板（platform/ 与 templates/）。
+    第三方工具的启动层
     （例如 npm 在 Windows 上经 cmd.exe 起脚本）属于豁免，需在 docs/decisions/ 登记。
 #>
 Set-StrictMode -Version Latest
@@ -27,7 +28,7 @@ try {
     }
 
     $pattern = 'cmd(\.exe)?\s*/c|powershell(\.exe)?\s+-|shell:\s*(cmd|powershell)'
-    $paths = @('.github', 'scripts', '.husky')
+    $paths = @('.github', 'scripts', '.husky', 'platform', 'templates')
     $existing = $paths | Where-Object { Test-Path -LiteralPath $_ }
     if ($existing.Count -gt 0) {
         # 保留 stderr 诊断；git grep：1 = 无匹配，≥2 = 读取失败（参照 check-conflict-markers.ps1）

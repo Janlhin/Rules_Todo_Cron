@@ -1,3 +1,4 @@
+#requires -Version 7.4
 # RTC-kit 开机唤醒钩子（issue #104）
 # 顺序固定，不许调换：
 #   1. due --bootstrap：确定性修账本（归档停摆错过的窗口、补建当天计划），不调模型；
@@ -7,6 +8,7 @@
 # 路径占位符由 install.py 按 PowerShell 单引号规则转义（' → ''），防止命令注入；
 # 路径可用环境变量 RTC_WORKSPACE / RTC_CODE_DIR 覆盖；未设置时使用安装时填死的安全字面量。
 
+Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $Workspace = if ($env:RTC_WORKSPACE) { $env:RTC_WORKSPACE } else { '{{WORKSPACE_DIR}}' }
