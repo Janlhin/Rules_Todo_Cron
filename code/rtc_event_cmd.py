@@ -39,6 +39,7 @@ import rtc_events as events
 import rtc_history as hist
 import rtc_ics as ics
 import rtc_ics_sync as ics_sync
+import rtc_profile as profile
 import rtc_rrule
 
 REPO = Path(__file__).resolve().parents[1]
@@ -265,7 +266,8 @@ def _truth_path(ws: Path) -> Path:
 def _load_envelope_for_write(ws: Path) -> dict[str, Any]:
     """写命令读事件账本：损坏必须 fail-closed，绝不能拿空信封覆盖原文件。"""
     try:
-        return events.load_events(ws, strict=True)
+        with profile.phase(profile.PHASE_LOAD):
+            return events.load_events(ws, strict=True)
     except ValueError as e:
         raise core.Validation(f"事件账本损坏，已拒绝写入：{e}") from e
 
@@ -277,7 +279,7 @@ def _save_envelope(ws: Path, envelope: dict[str, Any], digest: str | None) -> No
     同样必须冲突，不能把空信封覆盖到别人的首条事件上。
     """
     path = _truth_path(ws)
-    with core._exclusive_file_lock(path):
+    with profile.phase(profile.PHASE_CAS), core._exclusive_file_lock(path):
         if digest is None:
             if path.exists():
                 raise core.Conflict(f"{path.name} 在读取时不存在，保存前已被并发创建")
@@ -297,7 +299,8 @@ def _sync_ics(ws: Path, envelope: dict[str, Any]) -> None:
     旧口径：把信封合并进 ``.ics`` 真相层再重建索引。
     """
     try:
-        ics_sync.sync_envelope_to_ics(ws, envelope)
+        with profile.phase(profile.PHASE_INDEX):
+            ics_sync.sync_envelope_to_ics(ws, envelope)
     except (ics.IcsError, ics.IcsConflict, OSError) as e:
         print(f"event: 索引/ICS 同步失败（{type(e).__name__}: {e}），下次写命令自愈", file=sys.stderr)
 
