@@ -371,6 +371,35 @@ class IncrementalWriteCase(unittest.TestCase):
         assert loaded is not None
         self.assertEqual([e["uid"] for e in loaded["events"]], [f"{UID}-ext"])
 
+    def test_identical_write_skips_rewrite_but_keeps_cas(self) -> None:
+        env = store.empty_envelope()
+        env["events"] = [self._event("a", "A", "al-a")]
+        env["aliases"] = {"al-a": f"{UID}-a"}
+        state_db.write_jsc_store(self.ws, env)
+        path = store.store_path(self.ws)
+        stat = path.stat()
+        con = state_db.connect(self.ws)
+        assert con is not None
+        sig = state_db._mirror_sig(con, state_db.JSC_REL)
+        con.close()
+        self.assertIsNotNone(sig)
+
+        state_db.write_jsc_store(self.ws, env)
+        self.assertEqual(path.stat().st_mtime_ns, stat.st_mtime_ns)
+        self.assertEqual(path.stat().st_size, stat.st_size)
+        con = state_db.connect(self.ws)
+        assert con is not None
+        self.assertEqual(state_db._mirror_sig(con, state_db.JSC_REL), sig)
+        self.assertFalse(state_db._mirror_changed(con, state_db.JSC_REL, path))
+        con.close()
+
+        # 无差异跳写之后，外部改动依然必须被 CAS 检出
+        path.write_text(json.dumps(store.empty_envelope(), ensure_ascii=False), encoding="utf-8")
+        con = state_db.connect(self.ws)
+        assert con is not None
+        self.assertTrue(state_db._mirror_changed(con, state_db.JSC_REL, path))
+        con.close()
+
 
 if __name__ == "__main__":
     unittest.main()

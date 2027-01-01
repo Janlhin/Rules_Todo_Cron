@@ -142,13 +142,7 @@ def connect(workspace: Path, *, write: bool = False) -> sqlite3.Connection | Non
             return con
         except sqlite3.Error:
             return None
-    _state_dir(workspace)
-    con = sqlite3.connect(path, timeout=10.0, isolation_level=None)
-    con.row_factory = sqlite3.Row
-    con.execute("PRAGMA busy_timeout=10000")
-    con.execute("PRAGMA foreign_keys=ON")
-    if not _schema_current(con):
-        ensure_schema(con)
+    con, _ = _connect_write(workspace)
     return con
 
 
@@ -366,13 +360,24 @@ def ensure_schema(con: sqlite3.Connection) -> None:
     con.executescript(_SCHEMA_SQL)
 
 
-def _schema_current(con: sqlite3.Connection) -> bool:
-    """已建且版本匹配的库跳过每次写连接的全量 DDL（#435）。"""
+def _connect_write(workspace: Path) -> tuple[sqlite3.Connection, bool]:
+    """打开写连接：单条 meta 查询同时判定 schema 版本与 initialized（#435）。"""
+    _state_dir(workspace)
+    con = sqlite3.connect(db_path(workspace), timeout=10.0, isolation_level=None)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA busy_timeout=10000")
+    con.execute("PRAGMA foreign_keys=ON")
     try:
-        row = con.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+        rows = con.execute(
+            "SELECT key, value FROM meta WHERE key IN ('schema_version','initialized')"
+        ).fetchall()
     except sqlite3.Error:
-        return False
-    return bool(row and str(row[0]) == str(SCHEMA_VERSION))
+        ensure_schema(con)
+        return con, False
+    flags = {str(r["key"]): str(r["value"]) for r in rows}
+    if flags.get("schema_version") != str(SCHEMA_VERSION):
+        ensure_schema(con)
+    return con, flags.get("initialized") == "1"
 
 
 # --------------------------------------------------------------------------- #
@@ -400,11 +405,11 @@ def _path_sig(path: Path) -> str:
     return "|".join(parts)
 
 
-def _mark_mirror(con: sqlite3.Connection, rel: Path, path: Path) -> None:
+def _mark_mirror(con: sqlite3.Connection, rel: Path, path: Path, sig: str | None = None) -> None:
     con.execute(
         "INSERT INTO legacy_mirrors(rel, sig, updated_at) VALUES(?,?,?) "
         "ON CONFLICT(rel) DO UPDATE SET sig=excluded.sig, updated_at=excluded.updated_at",
-        (rel.as_posix(), _path_sig(path), time.strftime("%Y-%m-%dT%H:%M:%S%z")),
+        (rel.as_posix(), sig or _path_sig(path), time.strftime("%Y-%m-%dT%H:%M:%S%z")),
     )
 
 
@@ -496,10 +501,8 @@ def _mark_initialized(con: sqlite3.Connection) -> None:
 
 def prepare_write(workspace: Path) -> sqlite3.Connection:
     """返回可写连接并确保首次建库时把旧账本迁进来（事务已提交）。"""
-    con = connect(workspace, write=True)
-    if con is None:  # pragma: no cover - write=True 永不返回 None
-        raise sqlite3.Error("rtc.db 打不开")
-    if _is_initialized(con):
+    con, initialized = _connect_write(workspace)
+    if initialized:
         return con
     try:
         con.execute("BEGIN IMMEDIATE")
@@ -1702,8 +1705,10 @@ def _desired_jsc_rows(
     return events, aliases
 
 
-def _replace_jsc_store(con: sqlite3.Connection, envelope: dict[str, Any]) -> None:
-    """按 uid / 别名差异增量同步 JSC 信封，不再每次 DELETE 全表逐条重插（#435）。"""
+def _jsc_store_diff(
+    con: sqlite3.Connection, envelope: dict[str, Any]
+) -> tuple[list[tuple[Any, ...]], list[str], list[tuple[str, str]], list[tuple[str, str]]]:
+    """只读计算 events / event_aliases 的差异，不产生脏页（#435）。"""
     desired_events, desired_aliases = _desired_jsc_rows(envelope)
     old_events = {
         str(r["uid"]): str(r["raw_json"])
@@ -1728,11 +1733,6 @@ def _replace_jsc_store(con: sqlite3.Connection, envelope: dict[str, Any]) -> Non
             )
         )
     deletes = [uid for uid in old_events if uid not in desired_events]
-    for i in range(0, len(deletes), _SQL_BATCH):
-        batch = deletes[i : i + _SQL_BATCH]
-        con.execute(f"DELETE FROM events WHERE uid IN ({','.join('?' for _ in batch)})", batch)
-    if upserts:
-        con.executemany(_JSC_EVENT_UPSERT, upserts)
 
     old_aliases = [
         (str(r["alias"]), str(r["uid"]))
@@ -1750,10 +1750,24 @@ def _replace_jsc_store(con: sqlite3.Connection, envelope: dict[str, Any]) -> Non
     flipped = {alias for alias, uid in desired_first.items() if old_first.get(alias) != uid}
     drop = [pair for pair in old_aliases if pair not in desired_set or pair[0] in flipped]
     add = [pair for pair in desired_aliases if pair not in old_set or pair[0] in flipped]
+    return upserts, deletes, drop, add
+
+
+def _replace_jsc_store(con: sqlite3.Connection, envelope: dict[str, Any]) -> bool:
+    """按 uid / 别名差异增量同步 JSC 信封；返回是否实际改写了库（#435）。"""
+    upserts, deletes, drop, add = _jsc_store_diff(con, envelope)
+    if not (upserts or deletes or drop or add):
+        return False
+    for i in range(0, len(deletes), _SQL_BATCH):
+        batch = deletes[i : i + _SQL_BATCH]
+        con.execute(f"DELETE FROM events WHERE uid IN ({','.join('?' for _ in batch)})", batch)
+    if upserts:
+        con.executemany(_JSC_EVENT_UPSERT, upserts)
     if drop:
         con.executemany("DELETE FROM event_aliases WHERE alias=? AND uid=?", drop)
     if add:
         con.executemany("INSERT INTO event_aliases(alias, uid) VALUES(?,?)", add)
+    return True
 
 
 def _read_jsc_db(con: sqlite3.Connection) -> dict[str, Any]:
@@ -1820,31 +1834,62 @@ def read_jsc_store(workspace: Path) -> dict[str, Any] | None:
 
 
 def write_jsc_store(workspace: Path, envelope: dict[str, Any]) -> None:
+    """单事务内同步 JSC 库与兼容镜像；无差异时不产生空提交或多余 fsync（#435）。"""
     path = workspace / JSC_REL
     con = prepare_write(workspace)
+    tmp: Path | None = None
     try:
         con.execute("BEGIN IMMEDIATE")
-        _replace_jsc_store(con, envelope)
+        dirty = _replace_jsc_store(con, envelope)
+        wanted_meta = {"jsc_initialized": "1"}
         if isinstance(envelope.get("generatedAt"), str):
-            _set_meta(con, "jsc_generated_at", envelope["generatedAt"])
+            wanted_meta["jsc_generated_at"] = envelope["generatedAt"]
         if isinstance(envelope.get("version"), (int, str)):
-            _set_meta(con, "jsc_version", str(envelope["version"]))
-        _set_meta(con, "jsc_initialized", "1")
-        payload = _json_text(envelope) + "\n"
-        tmp = _tmp_path(path, prefix=".jsc.")
-        try:
-            with tmp.open("wb") as fh:
-                fh.write(payload.encode("utf-8"))
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, path)
-            _mark_mirror(con, JSC_REL, path)
-            con.execute("COMMIT")
-        except BaseException:
-            if tmp.exists():
-                tmp.unlink()
-            raise
+            wanted_meta["jsc_version"] = str(envelope["version"])
+        current_meta = {
+            str(r["key"]): str(r["value"])
+            for r in con.execute(
+                "SELECT key, value FROM meta "
+                "WHERE key IN ('jsc_generated_at','jsc_version','jsc_initialized')"
+            ).fetchall()
+        }
+        for key, value in wanted_meta.items():
+            if current_meta.get(key) != value:
+                _set_meta(con, key, value)
+                dirty = True
+
+        payload = (_json_text(envelope) + "\n").encode("utf-8")
+        if path.is_file() and path.read_bytes() == payload:
+            # 镜像内容与目标完全一致：跳过 fsync/replace，签名/CAS 仍按现文件核对。
+            sig = _path_sig(path)
+        else:
+            fd, tmp_str = tempfile.mkstemp(dir=str(path.parent), prefix=".jsc.", suffix=".tmp")
+            tmp_file = Path(tmp_str)
+            tmp = tmp_file
+            try:
+                try:
+                    fh = os.fdopen(fd, "wb")
+                except BaseException:
+                    os.close(fd)
+                    raise
+                with fh:
+                    fh.write(payload)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp_file, path)
+                tmp = None
+            except BaseException:
+                if tmp_file.exists():
+                    tmp_file.unlink()
+                raise
+            sig = _path_sig(path)
+        if sig != _mirror_sig(con, JSC_REL):
+            _mark_mirror(con, JSC_REL, path, sig)
+            dirty = True
+        con.execute("COMMIT" if dirty else "ROLLBACK")
     except BaseException:
+        if tmp is not None and tmp.exists():
+            tmp.unlink()
         with _suppress_rollback(con):
             con.execute("ROLLBACK")
         raise
