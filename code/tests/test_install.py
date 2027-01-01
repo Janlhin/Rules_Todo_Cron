@@ -26,6 +26,8 @@ from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
+from test_rtc import db_ledger_file  # noqa: E402
+
 import install  # noqa: E402
 
 
@@ -469,7 +471,7 @@ class TestScaffoldWorkspace(unittest.TestCase):
             errors="replace",
         )
         self.assertEqual(proc.returncode, 0, f"plan 失败：{proc.stderr[-400:]}")
-        alarms = json.loads((ws / "state" / "alarms.json").read_text(encoding="utf-8"))
+        alarms = json.loads(db_ledger_file(ws).read_text(encoding="utf-8"))
         self.assertEqual(len(alarms["windows"]), 4, "默认时刻表应能生成 4 个今天的窗口")
 
     def test_rerun_keeps_user_data(self):

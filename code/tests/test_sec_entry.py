@@ -33,6 +33,7 @@ import rtc_jscalendar as jsc  # noqa: E402
 import rtc_jscalendar_store as store  # noqa: E402
 import rtc_remote_sync as rs  # noqa: E402
 import rtc_report as report  # noqa: E402
+from test_rtc import db_ledger_file  # noqa: E402
 
 RTC = REPO / "code" / "rtc.py"
 ENV = dict(os.environ, PYTHONIOENCODING="utf-8", RTC_TEST="1")
@@ -331,7 +332,7 @@ class L7ControlCharCase(WsCase):
         notes = self.ws / "state" / "notes"
         notes.mkdir(parents=True, exist_ok=True)
         (notes / f"{yesterday}.md").write_text("备注\x1b]0;PWN\x07正文", encoding="utf-8")
-        (self.ws / "state" / "alarms.json").write_text(
+        db_ledger_file(self.ws).write_text(
             json.dumps(
                 {
                     "history": [
