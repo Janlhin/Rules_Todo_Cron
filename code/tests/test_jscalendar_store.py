@@ -12,10 +12,13 @@
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "code"))
@@ -301,6 +304,112 @@ class MigrationCase(unittest.TestCase):
         # 旧影子账本不再双写，内容保持迁移前。
         legacy = json.loads(self._legacy_events_path().read_text(encoding="utf-8"))
         self.assertEqual(legacy["events"][0]["summary"], "起床")
+
+
+class CatalogCacheCase(unittest.TestCase):
+    """#431：热路径目录缓存的有界性与失效策略（写路径 / 外部镜像 / 跨进程 DB）。"""
+
+    def setUp(self) -> None:
+        self.ws = Path(tempfile.mkdtemp(prefix="rtc-catcache-"))
+        (self.ws / "rules").mkdir()
+        (self.ws / "rules" / "routines.json").write_text(
+            json.dumps({"timezone": "Asia/Shanghai"}), encoding="utf-8"
+        )
+        (self.ws / "state").mkdir()
+        (self.ws / "state" / "events.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "generatedAt": "2026-11-18T00:00:00+08:00",
+                    "events": [_legacy_event()],
+                    "aliases": {"wake": UID},
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        migrate.jsc_apply_migration(self.ws, dry_run=False)
+        store.invalidate_catalog_cache(self.ws)
+
+    def tearDown(self) -> None:
+        store.invalidate_catalog_cache(self.ws)
+        shutil.rmtree(self.ws, ignore_errors=True)
+
+    def test_hot_path_reuses_catalog_without_revalidating(self) -> None:
+        import rtc_jscalendar as jsc
+
+        with (
+            mock.patch.object(jsc, "validate_event", wraps=jsc.validate_event) as validate,
+            mock.patch.object(store, "jsc_to_legacy", wraps=store.jsc_to_legacy) as convert,
+        ):
+            first = ev.load_events(self.ws)
+            first_calls = validate.call_count, convert.call_count
+            second = ev.load_events(self.ws)
+            self.assertGreater(first_calls[0], 0)
+            self.assertGreater(first_calls[1], 0)
+            self.assertEqual((validate.call_count, convert.call_count), first_calls)
+            self.assertEqual(store.all_events(first), store.all_events(second))
+            self.assertEqual(first["aliases"], second["aliases"])
+
+    def test_save_store_invalidates_cache(self) -> None:
+        self.assertEqual(ev.load_events(self.ws)["events"][0]["summary"], "起床")
+        env = store.load_store(self.ws)
+        edited = store.get_event(env, UID)
+        assert edited is not None
+        edited["title"] = "写路径改后标题"
+        store.save_store(self.ws, env)
+        self.assertEqual(ev.load_events(self.ws)["events"][0]["title"], "写路径改后标题")
+
+    def test_external_mirror_edit_invalidates_cache(self) -> None:
+        self.assertEqual(len(ev.load_events(self.ws)["events"]), 1)
+        path = store.store_path(self.ws)
+        mirror = json.loads(path.read_text(encoding="utf-8"))
+        new_uid = "550e8400-e29b-41d4-a716-446655440099@rtc-kit"
+        mirror["events"].append(
+            store.legacy_to_jsc(_legacy_event(uid=new_uid, summary="镜像外部新增"), time_zone="Asia/Shanghai")
+        )
+        mirror["aliases"]["external"] = new_uid
+        path.write_text(json.dumps(mirror, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        catalog = {e["uid"] for e in ev.load_events(self.ws)["events"]}
+        self.assertEqual(catalog, {UID, new_uid})
+
+    def test_external_process_db_write_invalidates_cache(self) -> None:
+        self.assertEqual(len(ev.load_events(self.ws)["events"]), 1)
+        code = (
+            "import sys; from pathlib import Path; "
+            f"sys.path.insert(0, {str(REPO / 'code')!r}); "
+            "import rtc_jscalendar_store as store; "
+            f"ws = Path({str(self.ws)!r}); "
+            "env = store.load_store(ws); "
+            "uid = '550e8400-e29b-41d4-a716-446655440098@rtc-kit'; "
+            "store.upsert_event(env, store.legacy_to_jsc("
+            "{'uid': uid, 'kind': 'once', 'start': '2026-11-19T09:00:00+08:00', "
+            "'end': '2026-11-19T09:25:00+08:00', 'status': 'scheduled', "
+            "'aliases': ['external-db'], 'summary': '跨进程新增'}, time_zone='Asia/Shanghai')); "
+            "store.save_store(ws, env)"
+        )
+        proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        catalog = {e["uid"] for e in ev.load_events(self.ws)["events"]}
+        self.assertEqual(len(catalog), 2)
+        self.assertIn("550e8400-e29b-41d4-a716-446655440098@rtc-kit", catalog)
+
+    def test_cache_capacity_is_bounded(self) -> None:
+        extra: list[Path] = []
+        try:
+            for _ in range(store._CATALOG_CACHE_MAX + 3):
+                ws = Path(tempfile.mkdtemp(prefix="rtc-catbound-"))
+                extra.append(ws)
+                (ws / "state" / "legacy").mkdir(parents=True)
+                store.manifest_path(ws).write_text("{}", encoding="utf-8")
+                store.save_store(ws, store.empty_envelope())
+                store.load_catalog(ws)
+                self.assertLessEqual(len(store._catalog_cache), store._CATALOG_CACHE_MAX)
+            self.assertEqual(len(store._catalog_cache), store._CATALOG_CACHE_MAX)
+        finally:
+            for ws in extra:
+                store.invalidate_catalog_cache(ws)
+                shutil.rmtree(ws, ignore_errors=True)
 
 
 if __name__ == "__main__":

@@ -12,12 +12,13 @@
 - 执行态（ack / missed / fireCount / 当天窗口）属运行账本与审计，不进事件定义对象，
   仍留在既有 ``state/alarms.json`` / history.db / audit.jsonl（见 time-model §9）。
 
-边界：纯标准库 + 既有 ``rtc_jscalendar`` 校验层；不在 ``plan`` / ``due`` / ``ack``
-tick 热路径上。
+边界：纯标准库 + 既有 ``rtc_jscalendar`` 校验层；``plan`` / ``due`` tick 经
+``load_catalog`` 的有界失效缓存读取（#431），写路径不走缓存。
 """
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
@@ -26,9 +27,9 @@ import rtc_clock
 import rtc_db as state_db
 import rtc_jscalendar as jsc
 
-JSC_REL = Path("state") / "jscalendar.json"
+JSC_REL = state_db.JSC_REL
 LEGACY_DIR_REL = Path("state") / "legacy"
-MANIFEST_REL = LEGACY_DIR_REL / "MANIFEST.json"
+MANIFEST_REL = state_db.JSC_MANIFEST_REL
 
 __all__ = [
     "JSC_REL",
@@ -40,6 +41,9 @@ __all__ = [
     "empty_envelope",
     "load_store",
     "save_store",
+    "load_catalog",
+    "load_catalog_with_sig",
+    "invalidate_catalog_cache",
     "all_events",
     "get_event",
     "find_uid",
@@ -48,6 +52,26 @@ __all__ = [
     "legacy_to_jsc",
     "jsc_to_legacy",
 ]
+
+#: #431：进程内目录读缓存（LRU，有界），键为工作区路径 →（失效键，旧形状目录）。
+#: 失效键由 ``rtc_db.jsc_catalog_sig`` 统一给出：写路径代数 + DB 文件指纹 +
+#: 镜像签名；外部进程改 DB 或镜像都会换键，写路径提交亦自增代数。
+_CATALOG_CACHE_MAX = 16
+_catalog_cache: OrderedDict[str, tuple[tuple[object, ...], list[dict[str, Any]]]] = OrderedDict()
+
+
+def _copy_legacy_event(ev: dict[str, Any]) -> dict[str, Any]:
+    """浅拷贝事件字典，避免调用方改写顶层字段污染缓存。"""
+    return dict(ev)
+
+
+def invalidate_catalog_cache(workspace: Path | None = None) -> None:
+    """清除目录读缓存；不传工作区则清空全部。"""
+    if workspace is None:
+        _catalog_cache.clear()
+    else:
+        _catalog_cache.pop(str(workspace.resolve()), None)
+
 
 #: 旧账本状态枚举 → JSC status 枚举（RFC 8984：confirmed / cancelled / tentative）。
 _LEGACY_STATUS_TO_JSC: dict[str, str] = {
@@ -180,11 +204,41 @@ def is_migrated(workspace: Path) -> bool:
     return state_db.jsc_store_exists(workspace) or store_path(workspace).exists()
 
 
+def load_catalog_with_sig(
+    workspace: Path, sig: tuple[object, ...], *, strict: bool = False
+) -> list[dict[str, Any]]:
+    """按已算好的失效键读已迁移目录；非 strict 命中缓存时免全量校验与转换。
+
+    ``sig`` 必须先于读账本计算（见 ``rtc_db.jsc_catalog_sig``），避免读后写把旧目录
+    缓存在新键下。``strict=True`` 供写路径使用，永远直读不进缓存。
+    """
+    key = str(workspace.resolve())
+    if not strict:
+        cached = _catalog_cache.get(key)
+        if cached is not None and cached[0] == sig:
+            _catalog_cache.move_to_end(key)
+            return [_copy_legacy_event(ev) for ev in cached[1]]
+    env = load_store(workspace, strict=strict)
+    catalog = [jsc_to_legacy(ev) for ev in all_events(env)]
+    if not strict:
+        _catalog_cache[key] = (sig, catalog)
+        _catalog_cache.move_to_end(key)
+        while len(_catalog_cache) > _CATALOG_CACHE_MAX:
+            _catalog_cache.popitem(last=False)
+        return [_copy_legacy_event(ev) for ev in catalog]
+    return catalog
+
+
 def load_catalog(workspace: Path, *, strict: bool = False) -> list[dict[str, Any]]:
     """目录事件统一读入口：已迁移读 JSC 账本（还原旧字典形状），未迁移回退旧目录。
 
     迁移后不再读 ``state/events.json`` 与 ``calendar/*.ics`` 旧真相文件。
+    非 strict 读走有界失效缓存，避免每分钟 tick 重复校验/转换全库。
     """
+    if not strict:
+        sig = state_db.jsc_catalog_sig(workspace)
+        if sig is not None:
+            return load_catalog_with_sig(workspace, sig)
     if is_migrated(workspace):
         env = load_store(workspace, strict=strict)
         return [jsc_to_legacy(ev) for ev in all_events(env)]
