@@ -10,7 +10,7 @@ RTC 的行程按**目的地时区**排；时间模型存 IANA 时区名，旧配
 2. 在真人终端里打印探测值，请用户确认一次；回车采用探测值，直接输入 IANA 名则用户选择优先；
 3. `--yes` / `--non-interactive` 直接采用探测值、绝不提问，供 CI / 宿主调用；`--dry-run` 也从不提问；
 4. 探测不到 IANA 名时**不静默套 +08:00**：打印当前固定偏移与默认建议，让用户知道自己在用什么；
-5. 落盘前校验 `ZoneInfo(name)` 可加载，并校验 `ZoneInfo("Asia/Shanghai")` 可用；缺 tzdata 直接拒绝安装，提示 `pip install tzdata` 后重跑。
+5. 落盘前校验 `ZoneInfo(name)` 可加载，并校验 `ZoneInfo("Asia/Shanghai")` 可用；缺可用 IANA 时区库（Windows 上即缺 `tzdata`）直接拒绝安装，提示 `pip install tzdata` 后重跑。
 
 `rules/routines.json` 落盘 `timezone`（IANA 名）与兼容旧读的 `tzOffset`，并记 `timezoneSource`：
 
@@ -45,9 +45,17 @@ RTC 的行程按**目的地时区**排；时间模型存 IANA 时区名，旧配
 
 ## 2. 依赖边界
 
-- 运行时只用 Python 标准库 `zoneinfo`，**不引入任何第三方时区库**。
-- `tzdata` 是 IANA 时区数据库的 Python 打包，不是第三方时区算法库；Linux / macOS 一般自带系统库，Windows 上 Python 不带，需要 `pip install tzdata`。
-- **安装器会校验时区库**：`ZoneInfo("Asia/Shanghai")` 加载失败时拒绝继续，并提示可执行命令；不再只记一条 NOTICE 后带病运行。
+- 运行时时区计算只用 Python 标准库 `zoneinfo`，**不引入任何第三方时区算法库**。
+- `tzdata` 是 IANA 时区数据库（tzdb）的 Python 打包，不是第三方时区算法库。依赖分层**按平台区分**（#461）：
+
+  | 平台 | 分层 | 依据 |
+  |---|---|---|
+  | Windows | **运行时必需** | 系统不带 tzdb，`ZoneInfo` 只能从 `tzdata` 包加载；安装器强制校验（见下），运行时 `tzdata_version()` 读其版本写入 `tzdbVersion` / `tzdata` 字段（`now --json`、`status`、`/health`、`installed.json`） |
+  | Linux / macOS | 可选 | 一般自带系统 tzdb，不装 `tzdata` 也能运行；`tzdbVersion` 报 `system`，人类可读输出显示「tzdata 未安装（用系统时区库）」 |
+
+- 版本登记仍按 H5 三处一致：`pyproject.toml` 的 `dev` extras 精确固定 `tzdata==2026.6`，与 `code/requirements-dev.lock`（SHA256）、`MANIFEST.md` 同版。写在 `dev` extras 只为精确锁版本，**不代表仅测试层**；Windows 部署按运行时依赖管理其版本升级与兼容性评估。
+- `zoneinfo` 的加载顺序是系统 tzdb 优先、`tzdata` 包兜底；`tzdbVersion` 报的是已安装 `tzdata` 包的版本（未装为 `system`），据此判断实际加载来源时须知道这一点。
+- **安装器会校验时区库**：`ZoneInfo("Asia/Shanghai")` 加载失败时拒绝继续，并提示可执行命令；不再只记一条 NOTICE 后带病运行。Windows 上这条等同于「没有 `tzdata` 就装不上」，与上表口径一致。
 - `status` 输出 `tzdata` 版本，便于排查历史换算偏差；缺 tzdata 时显示「用系统时区库」或「未安装」。
 
 ### Windows 缺 tzdata 时的回退（明确限制，不偷偷吞掉）

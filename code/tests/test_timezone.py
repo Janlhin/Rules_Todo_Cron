@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """#91 时区模型回归测试：IANA 解析、旧固定偏移回退、DST 偏移、双时区瞬时对齐、DST 跳变日 plan→due。
 
-零外部依赖（tzdata 仅测试层用于补 Windows 上的时区库），临时工作区。运行：
+零第三方时区算法库（Windows 上 tzdata 为运行时必需、其他平台可选），临时工作区。运行：
     python -m unittest code.tests.test_timezone -v
 """
 

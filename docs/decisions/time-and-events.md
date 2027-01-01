@@ -11,6 +11,7 @@
 - **被否决**：① 运行时引入第三方时区库（如 `backports.zoneinfo` 或 `pendulum`）——违反「tick 路径零第三方依赖」；② 直接删掉 `tzOffset`——存量配置会集体报错，违背兼容要求；③ 把所有内部瞬时都锁成 UTC 存储——周期窗口要保留本地墙钟，锁瞬时会让夏令时下的本地时刻漂移。
 - **影响**：`code/rtc_core.py`、`code/rtc_brief.py`、`code/rtc_ics.py`、`contract/routine.schema.json`、`contract/README.md`、`rules/routines.example.md`、`docs/timezone.md`、`docs/behavior-contract.md`、`pyproject.toml`、`.github/workflows/tests.yml`、测试 `code/tests/test_timezone.py` 与 `test_ics.py`。
 - **复审条件**：若后续要做国家→时区映射、歧义/不存在本地时间消歧、单事件多时区，单独立项；本轮边界见 `docs/timezone.md` §6。
+- **演进注（#461，2027-01-02）**：③ 的依赖分层口径修正为按平台区分——`tzdata` 在 Windows 上是运行时必需（安装器 `ensure_tzdata` 强制校验，运行时 `tzdata_version` 读其版本写入 `tzdbVersion`），Linux / macOS 可选（系统 tzdb）；登记仍在 `dev` extras，只为按 H5 精确锁版本、与 lock / MANIFEST 三处一致。见 `docs/contracts/timezone.md` §2。
 
 ## D-017 L2 P1 事件模型先落派生影子账本，旧 JSON 真相源不动
 

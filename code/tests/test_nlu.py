@@ -4,7 +4,7 @@
 覆盖：五句必测短语、同族表达、周锚点歧义、月末 / 跨年、DST 边界、不支持表达、
 确定性（同输入同 now 两次解析一致），以及 tick 路径零依赖的静态 + 运行时双重断言。
 
-零外部依赖（tzdata 仅测试层补 Windows 时区库）。运行：
+零外部依赖（Windows 上 tzdata 为运行时必需、其他平台可选，见 docs/contracts/timezone.md §2）。运行：
     python -m unittest code.tests.test_nlu -v
 """
 
