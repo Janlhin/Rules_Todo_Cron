@@ -1,6 +1,6 @@
 # 治理与工具链决策
 
-仓库治理规则与工程工具链（根目录白名单、静态检查、覆盖率、死代码与重复代码门禁、锁协议）的决策条目：D-001 ~ D-011、D-026、D-027。完整决策索引见根目录 [DECISIONS.md](../../DECISIONS.md)。条目追加式、只增不改。
+仓库治理规则与工程工具链（根目录白名单、静态检查、覆盖率、死代码与重复代码门禁、锁协议、生成类型镜像豁免）的决策条目：D-001 ~ D-011、D-026、D-027、D-029、D-030。完整决策索引见根目录 [DECISIONS.md](../../DECISIONS.md)。条目追加式、只增不改。
 
 ## D-001 根目录实行白名单
 
@@ -141,3 +141,13 @@
 - **被否决**：① 归并 `rtc_core.py` 等热路径大模块——开放 PR 正在改、且拆分本身仍是正确边界；② 为归并引入兼容 shim 再导出——vulture 死代码门禁会命中，直接更新 importer 更干净。
 - **影响**：`code/` 模块数 39 → 36；`code/README.md` 模块表、相关测试导入与 `docs/runbooks/RESTORE.md` 命令同步；Hermes `rtc-due` / one-shot script 重装后生效。
 - **复审条件**：热路径禁区模块的开放 PR 全部合入后，若 `rtc_core.py` 仍持续膨胀，再评估按域二次拆分。
+
+## D-030 `types/jscalendar.ts` 登记为生成镜像，豁免 tsc 编译期校验（#453）
+
+- **日期**：2027-01-02
+- **决策**：仓库唯一的 `.ts` 文件 `types/jscalendar.ts` 明确登记为 JSON Schema 的**生成镜像**，不做 TypeScript 编译期校验：不新增 `tsconfig.json`，不在 `scripts/verify.ps1` 与 CI 接入 `tsc --noEmit`。其正确性由「schema 唯一真相源 + 确定性生成器 + 生成漂移门禁」保证，并在 `AGENTS.md`「未启用的通道」表中留痕。
+- **背景**：issue #453 指出 `git ls-files` 全仓仅 `types/jscalendar.ts` 一个 `.ts` 文件，根与各目录无 `tsconfig.json`，`scripts/verify.ps1:66-68` 的「TypeScript 类型生成漂移」只跑 `scripts/generate_types.py --check`；`types/jscalendar.ts` 若出现语法/类型错误，漂移检查不感知，缺陷会直接交给下游使用者。该文件由 `scripts/generate_types.py` 从 `contract/jscalendar.schema.json`（Draft 2020-12 子集 `$defs` / `$ref` / `const` / `enum` / `type` / `properties` / `required` / `items` / `patternProperties` / `additionalProperties`）机械渲染，文件首行即 `// GENERATED FILE — do not edit.`；仓库无手写 TS 源码、无 TS 消费者、无 `package.json` 或 Node/TS 编译器依赖。
+- **被采纳**：① 豁免编译期校验，但**保留并加严生成侧门禁**：`scripts/verify.ps1` 静态段的 `generate_types.py --check` 与 `code/tests/test_schema_types.py` 的 `test_generated_file_matches_schema` / `test_types_mirror_schema_constraints` / `test_check_mode_detects_drift` 共同断言「生成物 = 生成器(schema)」且关键形状（`uid: string`、`status` 联合类型、必填/可选、索引签名）正确；任何语法或类型写法缺陷都应修 `scripts/generate_types.py` 的渲染逻辑并重生成，禁止手改生成物。② 在 `AGENTS.md`「未启用的通道」表登记本豁免，指向 D-030，不做沉默略过。
+- **被否决**：① 新增 `tsconfig.json`（`strict` + `noUncheckedIndexedAccess`）并在 `verify` 与 CI 接入 `tsc --noEmit`——为单个生成产物引入 Node/npm/TypeScript 第二套工具链与配置面，与 D-026「不引入 npm、CI 单一 Python 环境」的方向冲突；生成器输出本身是固定模板的合法 TS 子集，`tsc` 只能复核渲染结果，拦不住 schema 语义错误，且对零手写源码的镜像收益有限。② 只改 `types/jscalendar.ts` 补局部类型瑕疵而不登记决策——生成物下一次重跑即被覆盖，且豁免不落文档等于没有治理口径。
+- **影响**：`AGENTS.md`「未启用的通道」表、`DECISIONS.md` 索引、`docs/decisions/governance.md` D-030；`scripts/verify.ps1`、`.github/workflows/`、`pyproject.toml`、`scripts/generate_types.py` 与 `types/jscalendar.ts` 均不改动。
+- **复审条件**（命中任一条即重新评估并启用 `tsc --noEmit`，届时须同步登记推翻本条的新决策）：① 仓库出现手写 `.ts` / `.tsx` 源码或本地 TS 消费者；② `scripts/generate_types.py` 扩展了 Draft 2020-12 子集（如 `allOf` / `not` / 复杂 `$ref` / 联合类型嵌套），使渲染结果不再能被现有生成测试与漂移门禁充分覆盖；③ 生成漂移门禁（`generate_types.py --check` 或 `code/tests/test_schema_types.py`）被移除或放宽；④ 下游反馈生成类型出现实际编译错误。
