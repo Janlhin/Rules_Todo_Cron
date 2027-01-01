@@ -784,5 +784,103 @@ class TestLegacyShadowTitles(_WorkspaceCase):
         self.assertEqual(stored[0].get("title"), "新标题")
 
 
+class TestEmptyLedgerGuard(_WorkspaceCase):
+    """#442：重建源为空而旧文件仍在时，``rebuild-ics`` 拒绝重建且不删 ``calendar/*.ics``。
+
+    现场：已迁移（manifest 在位）但 JSCalendar 账本零条，旧 ``calendar/*.ics`` /
+    ``state/events.json`` 还在磁盘上。修复前重建写出 0 条后顺手把陈旧年份文件全删，
+    命令还返回 0。
+    """
+
+    UID = "cccccccc-3333-4ccc-8ccc-000000000003@rtc-kit"
+
+    def _seed_calendar(self) -> Path:
+        ics.write_events(self.ws, [_event(uid=self.UID, title="看牙")])
+        return ics.calendar_dir(self.ws) / "2026.ics"
+
+    def _seed_shadow_file(self, items: list[dict]) -> Path:
+        """直接写旧影子账本文件：已迁移工作区走 ``save_events`` 会改写到 JSC 账本。"""
+        path = self.ws / "state" / "events.json"
+        envelope = {"version": 1, "events": items, "aliases": {}}
+        path.write_text(json.dumps(envelope, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return path
+
+    def _migrated_with_empty_ledger(self) -> None:
+        self.write_routine()
+        migrate.jsc_apply_migration(self.ws)
+        self.assertTrue(store.is_migrated(self.ws))
+        self.assertEqual(store.load_catalog(self.ws), [])
+
+    def test_rebuild_refuses_when_ledger_empty_and_ics_kept(self):
+        self._migrated_with_empty_ledger()
+        ics_file = self._seed_calendar()
+        before = ics_file.read_bytes()
+        with self.assertRaises(ics.IcsError):
+            sync.rebuild_ics_from_shadow(self.ws)
+        self.assertEqual(ics_file.read_bytes(), before)
+        self.assertEqual(len(ics.load_all_events(self.ws)), 1)
+
+    def test_legacy_workspace_without_ledger_keeps_ics(self):
+        """旧工作区（无 JSC 账本、无影子账本）只有 ``calendar/*.ics``：不得被清。"""
+        ics_file = self._seed_calendar()
+        before = ics_file.read_bytes()
+        self.assertFalse(store.is_migrated(self.ws))
+        with self.assertRaises(ics.IcsError):
+            sync.rebuild_ics_from_shadow(self.ws)
+        self.assertEqual(ics_file.read_bytes(), before)
+        self.assertEqual(len(ics.load_all_events(self.ws)), 1)
+
+    def test_cli_refuses_with_nonzero_and_stderr_and_bytes_unchanged(self):
+        self._migrated_with_empty_ledger()
+        ics_file = self._seed_calendar()
+        shadow_file = self._seed_shadow_file([_event(uid=self.UID, title="看牙")])
+        ics_before, shadow_before = ics_file.read_bytes(), shadow_file.read_bytes()
+
+        rc, out, err = self.cli("rebuild-ics")
+
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(out, "")
+        self.assertIn("rebuild-ics: 重建失败", err)
+        self.assertIn("JSCalendar 账本为空", err)
+        self.assertIn("calendar/2026.ics", err)
+        self.assertIn("state/events.json", err)
+        self.assertEqual(ics_file.read_bytes(), ics_before)
+        self.assertEqual(shadow_file.read_bytes(), shadow_before)
+        self.assertEqual(len(ics.load_all_events(self.ws)), 1)
+
+    def test_refuses_when_only_legacy_shadow_nonempty(self):
+        """只有 ``state/events.json`` 非空（无 ``calendar/``）同样拒绝，不造空日历目录。"""
+        self._migrated_with_empty_ledger()
+        shadow_file = self._seed_shadow_file([_event(uid=self.UID, title="看牙")])
+        before = shadow_file.read_bytes()
+        with self.assertRaises(ics.IcsError):
+            sync.rebuild_ics_from_shadow(self.ws)
+        self.assertEqual(shadow_file.read_bytes(), before)
+        self.assertFalse(ics.calendar_dir(self.ws).exists())
+
+    def test_empty_ledger_without_leftovers_builds_empty(self):
+        """确实没有任何旧数据时，空重建照常放行，不误伤合法清空。"""
+        self._migrated_with_empty_ledger()
+        self.assertEqual(sync.rebuild_ics_from_shadow(self.ws), 0)
+        self.assertEqual(ics.load_all_events(self.ws), [])
+
+    def test_migrated_ledger_with_events_still_rebuilds(self):
+        """账本非空时旧文件同在也照常重建（守门只拦「空账本 + 旧文件在」）。"""
+        self.write_routine()
+        ics.write_events(self.ws, [_event(uid=self.UID, title="看牙")])
+        migrate.jsc_apply_migration(self.ws)
+        ics_file = ics.calendar_dir(self.ws) / "2026.ics"
+        self.assertEqual(sync.rebuild_ics_from_shadow(self.ws), 1)
+        self.assertTrue(ics_file.exists())
+        self.assertEqual(len(ics.load_all_events(self.ws)), 1)
+
+    def test_empty_envelope_sync_never_deletes_calendar(self):
+        """第二道拦截：本轮一个年份文件都没写时，陈旧年份清理不动任何文件。"""
+        ics_file = self._seed_calendar()
+        sync.sync_envelope_to_ics(self.ws, events.empty_envelope())
+        self.assertTrue(ics_file.exists())
+        self.assertEqual(len(ics.load_all_events(self.ws)), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

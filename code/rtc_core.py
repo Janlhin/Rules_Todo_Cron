@@ -5799,7 +5799,12 @@ def _now_allowed(args: argparse.Namespace) -> bool:
 
 
 def cmd_rebuild_ics(args: argparse.Namespace) -> int:
-    """从影子账本幂等重建 ``calendar/<YYYY>.ics``；对账漂移或陈旧年份文件都用它收口。"""
+    """从影子账本幂等重建 ``calendar/<YYYY>.ics``；对账漂移或陈旧年份文件都用它收口。
+
+    重建源为空而旧文件仍在时（#442）``rebuild_ics_from_shadow`` 抛 ``IcsError``，
+    这里转成退出码 3 + stderr 原因；拒绝时 ``calendar/*.ics`` 与 ``state/events.json``
+    一个字节都不动。
+    """
     try:
         count = ics_sync.rebuild_ics_from_shadow(WORKSPACE)
     except (ics.IcsError, ics.IcsConflict, OSError, ValueError) as e:
