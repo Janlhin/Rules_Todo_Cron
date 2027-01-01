@@ -2,9 +2,8 @@
 """rtc_ics_sync.py — 写路径与日历真相层同步。
 
 D-030（L1 #414）起事件定义唯一真相是 JSCalendar 对象账本（``rtc.db`` 的
-``events`` / ``event_aliases`` 表）：事件命令落账后刷新派生日历索引，窗口级
-时刻表命令把 ``rules/routines.json`` 的窗口投影进 JSC 账本（``list`` / ``show`` /
-``export`` 依赖它看到窗口）。
+``events`` / ``event_aliases`` 表）：窗口级时刻表命令把 ``rules/routines.json``
+的窗口投影进 JSC 账本（``list`` / ``show`` / ``export`` 依赖它看到窗口）。
 
 - 默认路径不再读写 ``state/events.json`` 影子账本，也不再双写 ``calendar/*.ics``；
   ``.ics`` 只是按需再生成的导出出口（``export --ics``）。旧 ``.ics`` 同步分支与
@@ -21,7 +20,6 @@ import sys
 from collections.abc import Iterator
 from datetime import date
 from pathlib import Path
-from types import ModuleType
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -31,18 +29,8 @@ import rtc_ics as ics  # noqa: E402
 import rtc_jscalendar as jsc  # noqa: E402
 import rtc_jscalendar_store as store  # noqa: E402
 
-# 与 ``rtc_migrate`` 保持一致的相对路径；不在模块级 import migrate，避免
-# migrate → ics → core → event_cmd → sync 的环（日历索引已并入 rtc_migrate，
-# 同样只允许函数内懒加载）。
 ROUTINE_REL = Path("rules") / "routines.json"
 STATE_REL = Path("state") / "alarms.json"
-
-
-def _calindex() -> ModuleType:
-    """日历索引入口（已并入 rtc_migrate）：函数内懒加载，避免模块级 import 环。"""
-    import rtc_migrate as calindex  # noqa: PLC0415
-
-    return calindex
 
 
 def _read_json(path: Path) -> dict[str, Any] | None:
@@ -115,14 +103,12 @@ def _remove_stale_year_files(workspace: Path, written: list[Path]) -> None:
 
 
 def sync_envelope_to_ics(workspace: Path, envelope: dict[str, Any]) -> int:
-    """事件命令落账后刷新派生日历索引；返回事件定义条数。
+    """事件命令落账后返回 JSCalendar 账本的事件定义条数。
 
     JSC 账本是事件定义唯一真相，``.ics`` 只是按需再生成的导出出口，运行时不再
-    双写 ``calendar/*.ics``；这里只重建日历索引（派生缓存）。
+    双写 ``calendar/*.ics``，也不再维护派生日历索引。
     """
-    catalog = store.load_catalog(workspace)
-    _calindex().rebuild(workspace)
-    return len(catalog)
+    return len(store.load_catalog(workspace))
 
 
 def _routine_events(
@@ -211,7 +197,7 @@ def _sync_routine_to_jsc(workspace: Path, routine: dict[str, Any], ref_day: date
         if core.file_digest(path) != digest:
             raise core.Conflict(f"{path.name} 在读取之后被改动过")
         store.save_store(workspace, envelope)
-    return int(_calindex().rebuild(workspace))
+        return len(envelope["events"])
 
 
 def _backfill_titles(envelope: dict[str, Any], truth_by_uid: dict[str, dict[str, Any]]) -> int:
@@ -238,7 +224,7 @@ def rebuild_ics_from_shadow(workspace: Path) -> int:
     - 沿用既有 ``uid`` / 别名 / 扩展字段（按 uid 命中旧记录保留身份），不重生。
     - 序列化仍走 ``write_events``：临时文件 + ``os.replace`` + 快照 CAS；中途失败
       不留半截 ``.ics``。
-    - 重建后刷新索引；连跑两次产出的年份文件字节完全一致。
+    - 连跑两次产出的年份文件字节完全一致。
     """
     envelope = events.load_events(workspace, strict=True)
     existing, snapshot = ics.load_all_events_with_snapshot(workspace)
@@ -249,7 +235,6 @@ def rebuild_ics_from_shadow(workspace: Path) -> int:
     merged = [_shadow_to_ics(ev, by_uid.get(str(ev["uid"]))) for ev in events.all_events(envelope)]
     written = ics.write_events(workspace, merged, expected_snapshot=snapshot)
     _remove_stale_year_files(workspace, written)
-    _calindex().rebuild(workspace)
     return len(merged)
 
 
