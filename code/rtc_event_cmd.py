@@ -8,14 +8,14 @@
 
 边界（P5，不越界到其它 phase）：
 
-- 落事件账本：已迁移工作区的事件定义真相是 JSCalendar 对象账本（#182 P4；现统一收
-  ``state/rtc.db``，``state/jscalendar.json`` 为兼容镜像），未迁移回退 ``state/events.json``
-  影子视图；写后刷新派生日历索引。
-  ``calendar/*.ics`` 只是按需再生成的导出出口，运行时不双写。occurrence 展开
-  仍归 P3。NLU 短语经 ``--when`` 交 ``rtc_nlu`` 确定性解析（零模型、零第三方），
-  解析器模块按函数内惰性 import 加载，不进 tick 链路依赖图。
+- 落事件账本：事件定义唯一真相是 JSCalendar 对象账本（D-030；``state/rtc.db`` 的
+  ``events`` / ``event_aliases`` 表，``state/jscalendar.json`` 为兼容镜像），全新
+  工作区默认直接写它（L1 #414）；写后刷新派生日历索引。``calendar/*.ics`` 只是
+  按需再生成的导出出口，运行时不双写。occurrence 展开仍归 P3。NLU 短语经 ``--when``
+  交 ``rtc_nlu`` 确定性解析（零模型、零第三方），解析器模块按函数内惰性 import
+  加载，不进 tick 链路依赖图。
 - 旧 ``rules/routines.json`` / ``state/alarms.json`` 全程只读；事件命令只碰
-  事件账本（JSC 对象 / 影子视图），不写 ``.ics`` 真相层。
+  事件账本（JSC 对象），不写 ``.ics``。
 - 并发：读账本时记内容摘要，写盘前在排他锁内复核摘要，被别人改过就抛
   ``Conflict``（退出 2），绝不静默覆盖。
 - 审计 / history 失败不阻断主流程，沿用 #110 口径：只打 stderr 一行。
@@ -254,12 +254,14 @@ def _resolve_event(envelope: dict[str, Any], uid: str | None, alias: str | None)
 
 
 def _truth_path(ws: Path) -> Path:
-    """事件定义真相文件：已迁移工作区是 JSC 账本，未迁移是旧影子账本。"""
+    """事件定义真相镜像路径（``state/jscalendar.json``）：锁与摘要 CAS 都挂在它上面。
+
+    L1（#414）起全新工作区默认写 JSC 账本（``rtc.db`` 的 ``events`` 表为真相，本镜像
+    由 ``write_jsc_store`` 同步出来）；换库级 CAS 是 L3b 的事，本层沿用文件锁 + 摘要。
+    """
     import rtc_jscalendar_store as store
 
-    if store.is_migrated(ws):
-        return store.store_path(ws)
-    return events.events_path(ws)
+    return store.store_path(ws)
 
 
 def _load_envelope_for_write(ws: Path) -> dict[str, Any]:
@@ -290,11 +292,10 @@ def _save_envelope(ws: Path, envelope: dict[str, Any], digest: str | None) -> No
 
 
 def _sync_ics(ws: Path, envelope: dict[str, Any]) -> None:
-    """事件账本落账后刷新派生索引；失败不回滚账本，下一次写命令自愈。
+    """事件账本落账后刷新派生日历索引；失败不回滚账本，下一次写命令自愈。
 
-    已迁移（#182 P4）工作区：JSC 账本是真相，``.ics`` 只是按需再生成的出口，
-    运行时不再双写 ``.ics``；这里只重建日历索引（派生缓存）。未迁移工作区沿用
-    旧口径：把信封合并进 ``.ics`` 真相层再重建索引。
+    JSC 账本是真相，``.ics`` 只是按需再生成的导出出口，运行时不再双写 ``.ics``；
+    这里只重建日历索引（派生缓存）。L2b 随旧分支一起删除本调用。
     """
     try:
         ics_sync.sync_envelope_to_ics(ws, envelope)
@@ -346,7 +347,7 @@ def _create_from_phrase(
 
 
 def cmd_event_create(args: argparse.Namespace) -> int:
-    """新建一条事件；写 events.json，``.ics`` 接管留 P2。"""
+    """新建一条事件，落 JSC 事件账本（``rtc.db`` 的 ``events`` 表）。"""
     routine = _load_routine_raw()
     tz = core.resolve_tz(routine)
     now = _resolve_now(args, tz)

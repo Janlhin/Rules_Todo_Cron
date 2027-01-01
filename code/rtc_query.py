@@ -4,8 +4,8 @@
 定位：**只读视图**，不写任何状态文件，不接 plan/due/ack 判定。回答「某段时间
 有什么安排」，两条来源并排呈现、用 ``source`` 列区分：
 
-- ``event``：影子账本 ``state/events.json`` 里的一等公民事件（P1 投影；P2 起
-  真相源切到 ``.ics``，本模块读路径随之切换，见 D-020）。
+- ``event``：事件定义唯一真相 JSCalendar 对象账本（``state/rtc.db`` 的 ``events``
+  表）里的一等公民事件（P1 投影形状；窗口经 ``rules/routines.json`` 投影进同一账本）。
 - ``window``：既有 history.db / 快照里的旧窗口执行行（沿用 ``rtc_history``
   读路径，旧命令输出一字不动）。
 
@@ -418,7 +418,7 @@ def cmd_show(args: argparse.Namespace) -> int:
 
 
 def _export_events() -> list[dict[str, Any]]:
-    """导出事件清单：与 list 同一条读路径（真相层在就直扫 ``.ics``，否则回退影子账本）。"""
+    """导出事件清单：与 list 同一条读路径（JSCalendar 账本，含窗口投影事件）。"""
     return sync.load_view(core.WORKSPACE)
 
 
