@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Collection
 from datetime import date, datetime, time, timedelta, tzinfo
 from pathlib import Path
 from typing import Any
@@ -120,11 +121,14 @@ def occurrence_windows(
     now: datetime,
     *,
     errors: list[str] | None = None,
+    window_ids: Collection[str] = (),
 ) -> list[dict[str, Any]]:
     """展开影子账本里 recurring 事件在 ``day`` 当天的 occurrence 窗口。
 
     - ``errors`` 传入后：单条事件解析/展开失败只跳过它自己并记一条诊断，
       不拖垮整天计划；不传则异常向上冒泡。
+    - ``window_ids``：时刻表里现有窗口的 id。这些窗口的事件副本不展开——响不响由时刻表
+      决定，否则停用的窗口、法定节假日的工作日窗口会以副本的身份照响。
     - 返回列表按起点升序；事件账本缺失或为空时返回 ``[]``。
     """
     envelope = events.load_events(workspace)
@@ -138,6 +142,8 @@ def occurrence_windows(
         uid = str(ev.get("uid") or "")
         try:
             if ev.get("status") not in _ACTIVE_STATUS:
+                continue
+            if not set(window_ids).isdisjoint(ev.get("aliases") or []):
                 continue
             dtstart = _parse_dt(ev.get("start"), tz, "事件 start")
             duration = _duration_minutes(dtstart, ev.get("end"))
