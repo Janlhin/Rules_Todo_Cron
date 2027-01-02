@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import contextlib
 import json
+import sqlite3
 
 from test_rtc import RtcCase, base_routine
 
@@ -55,3 +57,36 @@ class TestCheckup(RtcCase):
         self.assertEqual(rc, 0, err)
         self.assertIn("history.db", out)
         self.assertIn("⚠", out)
+
+    def rtc_db_status(self):
+        rc, out, err = self.cli("checkup", "--json", now="2026-11-13T09:00:00+08:00")
+        self.assertEqual(rc, 0, err)
+        data = json.loads(out)
+        flagged = any("数据库异常" in w and "rtc.db" in w for w in data["warnings"])
+        return next(d["status"] for d in data["databases"] if d["name"] == "rtc.db"), flagged
+
+    def test_damaged_state_database_is_reported(self):
+        """rtc.db 是唯一真相；旧镜像完好不代表它完好。各版 SQLite 报法不同，结论必须一样。"""
+        self.cli("plan", now="2026-11-13T06:00:00+08:00")
+        self.assertEqual(self.rtc_db_status(), ("ok", False))
+        db = self.ws / "state" / "rtc.db"
+        with contextlib.closing(sqlite3.connect(db)) as con:
+            size = con.execute("PRAGMA page_size").fetchone()[0]
+            root = con.execute("SELECT rootpage FROM sqlite_master WHERE name='audit_events'").fetchone()[0]
+        good = db.read_bytes()
+        page = (root - 1) * size
+        for name, bad in {
+            "一张表的页": good[:page] + b"\xff" * size + good[page + size :],
+            "表目录": good[:100] + b"\xff" * (size - 100) + good[size:],
+            "不是数据库": b"x" * len(good),
+        }.items():
+            with self.subTest(name):
+                db.write_bytes(bad)
+                self.assertEqual(self.rtc_db_status(), ("corrupt", True))
+
+    def test_locked_database_is_not_called_corrupt(self):
+        self.cli("plan", now="2026-11-13T06:00:00+08:00")
+        with contextlib.closing(sqlite3.connect(self.ws / "state" / "rtc.db")) as con:
+            con.execute("PRAGMA locking_mode=EXCLUSIVE")
+            con.execute("BEGIN EXCLUSIVE")
+            self.assertEqual(self.rtc_db_status(), ("error", True))

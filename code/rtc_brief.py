@@ -9,7 +9,7 @@ import os
 import re
 import sqlite3
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
@@ -1071,7 +1071,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
-_CHECKUP_DBS = ("history.db", "tasks.db", "metrics.db")
+_CHECKUP_DBS = ("rtc.db", "history.db", "tasks.db", "metrics.db")
 
 
 def _db_health() -> list[dict[str, Any]]:
@@ -1104,7 +1104,12 @@ def _db_health() -> list[dict[str, Any]]:
                 }
             )
         except sqlite3.Error as e:
-            out.append({"name": name, "status": "error", "size_bytes": size, "detail": str(e)})
+            # 同一处损坏，旧版 SQLite 由 quick_check 返回一行描述，新版直接抛错；都算 corrupt。
+            # 被锁、打不开等其它错误不代表文件坏了，仍是 error。
+            code = getattr(e, "sqlite_errorcode", 0) & 0xFF
+            damaged = code in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)
+            status = "corrupt" if damaged else "error"
+            out.append({"name": name, "status": status, "size_bytes": size, "detail": str(e)})
     return out
 
 
@@ -1125,11 +1130,20 @@ def _checkup_payload_inner(now_override: str | None) -> tuple[dict[str, Any], li
     routine, _tz, now, warnings = core.effective_now(now_override)
     clock_info = _clock_info()
     badge = core.zone_badge(routine, now)
-    violations_today = timeread.violation_count_today(now)
+
+    def read(what: str, load: Callable[[], Any], fallback: Any) -> Any:
+        """库坏了正是要报告的事：读不出的一项记告警、用空值顶上，其余照常列出。"""
+        try:
+            return load()
+        except sqlite3.Error as e:
+            warnings.append(f"{what}读不出来（{e}）")
+            return fallback
+
+    violations_today = read("时基违规", lambda: timeread.violation_count_today(now), 0)
     state: dict[str, Any] | None
     try:
         state = core.load_state()
-    except (core.Validation, OSError, ValueError, TypeError) as e:
+    except (core.Validation, OSError, ValueError, TypeError, sqlite3.Error) as e:
         state = None
         warnings.append(core.ledger_unavailable_warning(e))
 
@@ -1162,11 +1176,12 @@ def _checkup_payload_inner(now_override: str | None) -> tuple[dict[str, Any], li
             expected = core.expected_today_ids(routine, now)
             if expected is not None:
                 missing = sorted(expected - {w.get("id") for w in state.get("windows", [])})
-        stuck_ids = [it["window"] for it in core.pending_intents(state, day)]
+        stuck_ids = [it["window"] for it in read("意图", lambda: core.pending_intents(state, day), [])]
     else:
         paused = None
 
-    delivery = core.delivery_summary(day)
+    no_delivery = {"date": day, "total": 0, "ok": 0, "failed": 0, "failures": []}
+    delivery = read("回执", lambda: core.delivery_summary(day), no_delivery)
     backup = _backup_status()
     dbs = _db_health()
     if ledger_stale and state:
@@ -1180,7 +1195,7 @@ def _checkup_payload_inner(now_override: str | None) -> tuple[dict[str, Any], li
     bad_dbs = [d for d in dbs if d["status"] not in {"ok", "absent"}]
     if bad_dbs:
         warnings.append("数据库异常：" + "、".join(str(d["name"]) for d in bad_dbs))
-    warnings.extend(core.escalation_notices(state, now))
+    warnings.extend(read("告警记录", lambda: core.escalation_notices(state, now), []))
 
     payload = {
         "date": day,
