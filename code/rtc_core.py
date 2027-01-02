@@ -2625,6 +2625,10 @@ def _drop_duplicate_event_windows(
     return kept
 
 
+def _window_ids(routine: dict[str, Any]) -> set[str]:
+    return {str(w["id"]) for w in routine["alarmWindows"]}
+
+
 def _build_prebuilt_state(
     routine: dict[str, Any],
     target: date,
@@ -2637,7 +2641,12 @@ def _build_prebuilt_state(
     errors: list[str] = []
     fresh = [] if day_disabled(routine, kind) else build_windows(routine, target, kind, now, errors=errors)
     event_windows = occurrence.occurrence_windows(
-        WORKSPACE, now.tzinfo or resolve_tz(routine), target, now, errors=errors
+        WORKSPACE,
+        now.tzinfo or resolve_tz(routine),
+        target,
+        now,
+        errors=errors,
+        window_ids=_window_ids(routine),
     )
     fresh += _drop_duplicate_event_windows(fresh, event_windows)
     windows = _carry_windows_from_previous(old, fresh)
@@ -2826,7 +2835,9 @@ def cmd_plan(args: argparse.Namespace) -> int:
         if day_disabled(routine, kind)
         else build_windows(routine, now.date(), kind, now, errors=plan_errors)
     )
-    event_windows = occurrence.occurrence_windows(WORKSPACE, tz, now.date(), now, errors=plan_errors)
+    event_windows = occurrence.occurrence_windows(
+        WORKSPACE, tz, now.date(), now, errors=plan_errors, window_ids=_window_ids(routine)
+    )
     event_windows = _drop_duplicate_event_windows(fresh, event_windows)
     fresh += event_windows
 
